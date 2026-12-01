@@ -13,6 +13,7 @@ import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { e2bProvider } from "./e2b.ts";
 import { kubiProvider } from "./kubi.ts";
+import { sandboxpleaseProvider } from "./sandboxplease.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
@@ -313,6 +314,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   instabox: instaboxProvider,
   kubi: kubiProvider,
   railway: railwayProvider,
+  sandboxplease: sandboxpleaseProvider,
   superserve: superserveProvider,
   vast: vastProvider,
 };

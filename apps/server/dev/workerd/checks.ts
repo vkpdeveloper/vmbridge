@@ -13,6 +13,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   instabox: { apiKey: "ib_fake" },
   kubi: { apiKey: "kubi_fake" },
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },
+  sandboxplease: { apiKey: "sp-v1-fake" },
   superserve: { apiKey: "ss_live_fake" },
   vast: { apiKey: "vast_fake" },
 };

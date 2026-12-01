@@ -11,7 +11,8 @@ you pay only your cloud provider for the VMs.
 Website and docs: [vmbridge.ordinity.com](https://vmbridge.ordinity.com)
 
 - Use several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle,
-  Superserve, Kubi and Vast.ai. New VMs go to your default provider, or to the one you pick for a repository.
+  Superserve, Kubi, Vast.ai and SandboxPlease (one key for several sandbox providers). New VMs go to your
+  default provider, or to the one you pick for a repository.
 - `vb opencode` opens OpenCode in your terminal while the agent works in its own worktree on a VM,
   with the branch, its pull request and the VM in OpenCode's sidebar. See [OpenCode](#opencode).
 - A VM sleeps when it sits idle and wakes when you send a message or an OpenCode prompt. Opening a

@@ -132,6 +132,19 @@ const published: Record<ProviderId, Published> = {
     plans: "Hobby $5 a month with $5 usage included, Pro $20. Trial: $5 credit, 2 vCPU and 2 GB at most.",
     caveat: "Railway bills CPU actually used, so the estimate is the most it could cost.",
   },
+  // SandboxPlease bills the routed provider's list price, with no markup. These are Instabox's, its first choice.
+  sandboxplease: {
+    currency: "USD",
+    source: "https://sandboxplease.com/pricing",
+    asOf: "2026-12-01",
+    running: { vcpuHour: 0.004, gibHour: 0.00225 },
+    asleep: 0,
+    storageGibMonth: null,
+    sleeping: "Paused sandboxes are not billed. A sandbox still ends 24 hours after it started, paused or not, or 1 hour on SandboxPlease accounts younger than 7 days.",
+    snapshots: "Not used by VM Bridge here.",
+    plans: "Prepaid credits, or your own provider keys. Each provider's list price, no markup.",
+    caveat: "The estimate uses Instabox's rates, the first provider SandboxPlease routes to. After a fallback, the actual price can differ.",
+  },
   superserve: {
     currency: "USD",
     source: "https://superserve.ai/pricing",

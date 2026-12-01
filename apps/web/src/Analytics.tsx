@@ -20,6 +20,7 @@ const providerColors: Record<ProviderId, string> = {
   instabox: "#0ca30c",
   kubi: "#4ca464",
   railway: "#9085e9",
+  sandboxplease: "#ff6a45",
   superserve: "#e66767",
   vast: "#315fff",
 };

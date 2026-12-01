@@ -2,18 +2,18 @@
 
 VM Bridge runs every VM through `@opencoredev/sandbox-sdk` 1.2.0. You can add several providers and use them at once.
 
-| | Boat | boxd | Daytona | E2B | Freestyle | Instabox | Railway | Superserve | Kubi | Vast.ai |
-|---|---|---|---|---|---|---|---|---|---|---|
-| Sizes (small / medium / large) | 2/4 GB, 4/8 GB, 8/16 GB | 1/4 GB, 2/8 GB, 4/16 GB | 1/1 GB, 2/4 GB, 4/8 GB | 2/2 GB, 4/4 GB, 8/8 GB | 4/8 GB for all three | 2/4 GB, 4/8 GB, 8/16 GB | 1/2 GB, 2/4 GB, 4/8 GB | 2/4 GB for all three | 4/8 GB for all three | 1 GPU with 4+/8+ GB, 8+/16+ GB, 16+/32+ GB |
-| Idle sleep | stop (disk kept) | pause (memory kept) | stop (disk kept) | pause (memory kept) | pause (memory kept) | pause (memory kept) | checkpoint, then destroy | pause (memory kept) | stop (disk kept) | stop (disk kept) |
-| Wake | resume | resume | start | resume | resume | resume | new VM from checkpoint (new sandbox ID) | resume | start (a full reboot) | start (a reboot, and only if the host's GPU is free) |
-| Default size | small | medium | medium | medium | medium | medium | medium | medium | medium | small |
-| Snapshot | yes, and delete | yes | yes (files only) | yes, and delete | yes (memory and disk) | yes, and delete | checkpoint (files only) | yes | not used | not available |
-| T3 port reachable through | preview host, `_port_auth` cookie | public default proxy | private preview, `X-Daytona-Preview-Token` header | public URL | public `*.style.dev` domain | public published port | public domain declared at create | private preview, token header | private port, `Kubi-Port-Token` header | SSH tunnel |
-| Agent sign-ins | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge |
-| GitHub | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge |
-| Provider safety net if VM Bridge is down | auto-stop 12 h after start, pushed back while agents work | auto-suspend after 60 min idle | auto-stop after 60 min without preview or toolbox traffic | auto-pause 60 min after start or wake, pushed back while agents work | auto-pause after 60 min without network traffic | auto-suspend after 30 min idle | none | auto-pause after 12 h awake | none | stops itself after 60 min with no SSH connection |
-| Extra package | none | `@boxd-sh/sdk` | none | none | none | none | `railway` | none | none | none (needs the `ssh` command) |
+| | Boat | boxd | Daytona | E2B | Freestyle | Instabox | Railway | Superserve | Kubi | Vast.ai | SandboxPlease |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Sizes (small / medium / large) | 2/4 GB, 4/8 GB, 8/16 GB | 1/4 GB, 2/8 GB, 4/16 GB | 1/1 GB, 2/4 GB, 4/8 GB | 2/2 GB, 4/4 GB, 8/8 GB | 4/8 GB for all three | 2/4 GB, 4/8 GB, 8/16 GB | 1/2 GB, 2/4 GB, 4/8 GB | 2/4 GB for all three | 4/8 GB for all three | 1 GPU with 4+/8+ GB, 8+/16+ GB, 16+/32+ GB | 2/4 GB, 4/8 GB, 8/16 GB |
+| Idle sleep | stop (disk kept) | pause (memory kept) | stop (disk kept) | pause (memory kept) | pause (memory kept) | pause (memory kept) | checkpoint, then destroy | pause (memory kept) | stop (disk kept) | stop (disk kept) | pause (memory kept) |
+| Wake | resume | resume | start | resume | resume | resume | new VM from checkpoint (new sandbox ID) | resume | start (a full reboot) | start (a reboot, and only if the host's GPU is free) | resume |
+| Default size | small | medium | medium | medium | medium | medium | medium | medium | medium | small | medium |
+| Snapshot | yes, and delete | yes | yes (files only) | yes, and delete | yes (memory and disk) | yes, and delete | checkpoint (files only) | yes | not used | not available | not used |
+| T3 port reachable through | preview host, `_port_auth` cookie | public default proxy | private preview, `X-Daytona-Preview-Token` header | public URL | public `*.style.dev` domain | public published port | public domain declared at create | private preview, token header | private port, `Kubi-Port-Token` header | SSH tunnel | public per-port URL of the provider it routes to |
+| Agent sign-ins | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge |
+| GitHub | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge | VM Bridge |
+| Provider safety net if VM Bridge is down | auto-stop 12 h after start, pushed back while agents work | auto-suspend after 60 min idle | auto-stop after 60 min without preview or toolbox traffic | auto-pause 60 min after start or wake, pushed back while agents work | auto-pause after 60 min without network traffic | auto-suspend after 30 min idle | none | auto-pause after 12 h awake | none | stops itself after 60 min with no SSH connection | none (every sandbox ends 24 h after it starts, 1 h on accounts younger than 7 days) |
+| Extra package | none | `@boxd-sh/sdk` | none | none | none | none | `railway` | none | none | none (needs the `ssh` command) | none |
 
 Public previews (boxd, E2B, Freestyle, Instabox, Railway) expose the T3 server port. The T3 server requires its own bearer session token on every route, and only VM Bridge holds it. Each VM also opens OpenCode's server on port 4096 and a relay to dev servers on port 4797, both through the same route as T3. OpenCode answers only with the VM's OpenCode password, and the relay only with a header carrying that password.
 
@@ -31,11 +31,12 @@ The default size is what new VMs get unless **Settings**, **VMs** or a repositor
 - **Kubi**: one machine for every size: 4 vCPU, 8 GB and 50 GB of disk, Debian 13 with Node 20.19, in `eu-1`. VM Bridge calls Kubi's API with `fetch` (the `@trykubi/sdk` package has no ports). A VM is a Kubi screen labelled with VM Bridge's labels and its key. Sleep is a stop (disk kept) and wake is a start, which reboots the VM, so T3 starts again on every wake like on Daytona. Processes do not survive a stop. T3 is reached through a token port (`PUT /screens/{id}/ports/3773`), whose token goes in a `Kubi-Port-Token` header; Kubi closes idle HTTP connections after 5 minutes and WebSockets after 1 hour, and VM Bridge's 5 s ping keeps the socket busy. Exec takes at most 10000 characters of command and 64 KiB of stdin, so longer commands and all stdin go up as files only the VM's user can read, removed as the command starts. A persistent screen ($20 a month, kept until deleted) is the default. Kubi settings can pick disposable instead ($0.035 an hour running, $0.003 an hour stopped), which Kubi deletes 7 days after it stops. The API key needs `read`, `exec`, `power` and `network`; adding the provider checks the key with `GET /me` and names any that are missing. A full account (`402 QUOTA_EXCEEDED`) names its screen limit. Kubi has no idle timer, so there is no safety net.
 - **Vast.ai**: every VM gets one NVIDIA GPU. VM Bridge rents the cheapest verified, on-demand machine from Vast.ai's marketplace that fits the size (small: 4+ vCPU, 8+ GB, 40 GB disk; medium: 8+ vCPU, 16+ GB, 60 GB; large: 16+ vCPU, 32+ GB, 100 GB), and only machines its host offers for at least 14 days. The optional GPU model setting narrows the search and costs more than "Cheapest available". The optional max price per hour, in dollars, leaves out every offer that costs more. The search asks for hosts with at least 500 Mbps down, since every new VM downloads its image, Node, T3 and the agents. A machine whose container fails to start, or that never lets VM Bridge in over SSH, is left out of searches for a day, so the next VM does not rent the same broken machine first. VM Bridge remembers those machines until it restarts. The API key comes from https://cloud.vast.ai/manage-keys/. VM Bridge reaches each VM with the `ssh` command from the computer it runs on, so Vast.ai cannot run on Cloudflare Workers. It makes its own SSH key and adds it to the Vast.ai account. T3 and OpenCode are reached through SSH tunnels, so no ports are open to the internet. Sleep is a stop (disk kept, memory gone) and wake is a start, which reboots the VM. Asleep it pays only for its disk. Vast.ai bills per second from prepaid credit and stops instances at zero credit. Limits: a sleeping VM wakes only if its host's GPU is still free, so if someone else rented it meanwhile the wake fails and the VM has to wait or be deleted. Each host sets an end date on its machines (usually weeks to months), and a VM can be lost when it passes. Hosts are independent and can go offline. There are no snapshots, so base snapshots are not available. Containers have no systemd or Docker. Safety net: a small script in each VM stops it after 60 minutes with no SSH connection, using the key Vast.ai gives each container for itself, so a VM left awake while VM Bridge is down stops paying for its GPU within the hour.
 - **Kubi watch links**: every Kubi VM gets a link, `/watch/<token>` on VM Bridge's address, that shows its screen live and view-only in any browser, with no dashboard login. The VM's details in the dashboard copy it, make a new one (the old one stops working at once) or turn it off. The token is 32 random bytes, looked up by its SHA-256 hash and stored encrypted, and a wrong or old token gets the same 404 as any unknown path. The page's stream goes through VM Bridge, which asks Kubi for a fresh view-only ticket (`POST /screens/{id}/viewer`) on every connect, so the browser never sees the Kubi key, ticket or address. VM Bridge only passes on the bytes a viewer sends to ask for frames; anything else, such as keys or the mouse, ends the stream. Opening the link never wakes the VM: while it sleeps the page says so and connects when it wakes. VM Bridge also keeps the link in `/workspace/.vmbridge/watch-url` on the VM (readable only by its user), written on every wake and whenever the link or VM Bridge's address changes, and removed while the link is off. On Cloudflare Workers the link uses the Worker's address.
+- **SandboxPlease**: SandboxPlease (sandboxplease.com) is one API key and one prepaid balance for several sandbox providers, at each provider's list price. VM Bridge calls its HTTP API with `fetch` (`providers/sandboxplease.ts`) and asks for a sandbox that can pause and open ports, trying Instabox first, then Tensorlake (the key's settings can change the order). Blaxel and Freestyle are left out: Blaxel refuses a pause on SandboxPlease credits, and Freestyle ends a command after 5 minutes, shorter than VM Bridge's setup. A VM's key goes in the create's `Idempotency-Key`, so a retried create returns the same sandbox. SandboxPlease has no labels, so `find` and `list` return nothing and VM Bridge does not clean up sandboxes it lost track of. Exec takes no stdin, so stdin and long command lines go up as files only the VM's user can read, removed as the command starts, as on Kubi. Ports are public URLs on their own hostname; T3's own session token guards them. The SDK checks T3 is up by fetching its port with 1 s per attempt, and a new TLS connection from Europe to Instabox's US edge took 0.8 to 1.4 s, so `previewUrl` makes one full request first and the attempts reuse that connection (about 0.3 s). Every sandbox ends 24 hours after it starts, paused or not (1 hour on SandboxPlease accounts younger than 7 days, and VM Bridge retries a refused create with that). No idle timeout is set: SandboxPlease's kills a sandbox rather than pausing it.
 - **Railway**: no pause, and Railway's own idle timeout destroys the VM, so VM Bridge sets none. CPU and memory are fixed per client, so VM Bridge opens one client per size. Railway keeps checkpoints until they are deleted and the SDK has no delete, so VM Bridge deletes them with Railway's own SDK (`Sandbox.checkpoints` to find one by key, then `Sandbox.deleteCheckpoint`): after a wake from the checkpoint, and when a VM asleep as a checkpoint is deleted.
 
 ## Status
 
-All ten drivers are built. All but Kubi have passed a full `scripts/live.ts` run; Kubi's live check is below. E2B, Freestyle and Superserve ran `scripts/live.ts <provider> --agent` on 2026-11-21 with the same steps as below. On 2026-11-21, Boat, boxd, Instabox and Railway each ran `scripts/live.ts <provider> --agent` at medium size: create, clone, one short Codex turn, sleep, reads while asleep, a new message that wakes the VM, a second turn, the checkout still there, delete. Daytona was not set up for that round, so its results below are from its own earlier runs without an agent turn.
+All eleven drivers are built. All but Kubi have passed a full `scripts/live.ts` run; Kubi's live check is below. E2B, Freestyle and Superserve ran `scripts/live.ts <provider> --agent` on 2026-11-21 with the same steps as below. On 2026-11-21, Boat, boxd, Instabox and Railway each ran `scripts/live.ts <provider> --agent` at medium size: create, clone, one short Codex turn, sleep, reads while asleep, a new message that wakes the VM, a second turn, the checkout still there, delete. Daytona was not set up for that round, so its results below are from its own earlier runs without an agent turn.
 
 Verified live:
 
@@ -156,6 +157,28 @@ Still unverified:
 | VM `vcs.refreshStatus` | 965 | 1377 |
 | VM `orchestration.getThreadProjection` | 237 | 243 |
 | Asleep: `getThreadProjection` from VM Bridge's copy | 0.4 | 2.0 |
+
+### SandboxPlease live results (2026-12-01, medium size: 4 vCPU, 8 GB, routed to Instabox)
+
+`scripts/live.ts sandboxplease --agent`, against SandboxPlease's staging API, one run with a Claude turn. Everything listed under Status passed.
+
+| Step | Time |
+|---|---|
+| First VM ready (create, install, start T3) | 23.1 s |
+| Clone and register project | 1.4 s |
+| First agent turn | 6.1 s |
+| Sleep (pause) | 2.3 s |
+| Wake on a new message (resume, until T3 took the message) | 3.8 s |
+| Second agent turn | 2.5 s |
+
+| Latency (ms) | p50 | p95 |
+|---|---|---|
+| Bridge-local `server.getConfig` | 0.8 | 1.7 |
+| Bridge-local `GET /api/orchestration/shell` | 0.1 | 0.3 |
+| VM `filesystem.browse` | 163 | 168 |
+| VM `vcs.refreshStatus` | 263 | 314 |
+| VM `orchestration.getThreadProjection` | 174 | 180 |
+| Asleep: `getThreadProjection` from VM Bridge's copy | 0.2 | 0.5 |
 
 ### Superserve live results (2026-11-21, 2 vCPU, 4 GB, `superserve/python-3.11`)
 

@@ -11,6 +11,7 @@ import freestyle from "./assets/providers/freestyle.png";
 import instabox from "./assets/providers/instabox.svg";
 import kubi from "./assets/providers/kubi.svg";
 import railway from "./assets/providers/railway.svg";
+import sandboxplease from "./assets/providers/sandboxplease.svg";
 import superserve from "./assets/providers/superserve.svg";
 import vast from "./assets/providers/vast.svg";
 
@@ -36,6 +37,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   instabox: { src: instabox, tile: "bg-black", inset: "" },
   kubi: { src: kubi, tile: "bg-black", inset: "p-[18%]" },
   railway: { src: railway, tile: "bg-[#13111c]", inset: "p-[20%]" },
+  sandboxplease: { src: sandboxplease, tile: "bg-[#0b0d0e]", inset: "p-[16%]" },
   daytona: { src: daytona, tile: "bg-black", inset: "" },
   e2b: { src: e2b, tile: "bg-black", inset: "" },
   freestyle: { src: freestyle, tile: "bg-white", inset: "p-[18%]" },
