@@ -1,6 +1,6 @@
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, VmSize } from "@vmbridge/contracts";
-import { providers, type Driver } from "../providers/index.ts";
+import { providers, sizesOf, type Driver } from "../providers/index.ts";
 import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
@@ -14,6 +14,13 @@ export const baseRetryMs = 10 * 60_000;
  * cannot hold its provider back, and Retry or a new key can start another.
  */
 export const baseSetupLimitMs = 15 * 60_000;
+
+/**
+ * What a base snapshot must match: what setup installs, and on providers with sizes set in their options the machine,
+ * since a snapshot fixes it (a changed size builds a new base).
+ */
+export const baseStamp = (provider: ProviderId, size: VmSize, t3Version: string) =>
+  providers[provider].customSizes ? `${setupStamp(t3Version)}:${sizesOf(provider)[size]}` : setupStamp(t3Version);
 
 /**
  * The snapshot a new VM starts from: the saved one when it holds what setup installs now (same stamp) and is
@@ -70,7 +77,7 @@ export class Bases {
    */
   choose(provider: ProviderId, size: VmSize, t3Version: string): { from: string | null; rebuild: boolean } {
     if (!this.driver(provider).snapshot) return { from: null, rebuild: false };
-    return chooseBase(this.store.base(provider, size), setupStamp(t3Version), Date.now());
+    return chooseBase(this.store.base(provider, size), baseStamp(provider, size, t3Version), Date.now());
   }
 
   /** Forgets a snapshot a VM could not start from, which may be gone or belong to another account. */
@@ -247,7 +254,7 @@ export class Bases {
         );
       }
       const replaced = this.store.base(provider, size)?.snapshot;
-      this.store.saveBase(provider, size, { snapshot, stamp: setupStamp(t3Version), createdAt: Date.now() });
+      this.store.saveBase(provider, size, { snapshot, stamp: baseStamp(provider, size, t3Version), createdAt: Date.now() });
       if (replaced && replaced !== snapshot) this.store.retireSnapshot(provider, replaced);
       await this.sweep(provider);
       this.record(provider, `build ${size} base snapshot`, "ok", Math.round(performance.now() - started));

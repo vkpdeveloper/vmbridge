@@ -5,7 +5,7 @@ import { message, NoProvider, type Fleet } from "../fleet.ts";
 import { providers } from "../providers/index.ts";
 import { primaryVm, type Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
-import { previewTarget } from "../vm/backend.ts";
+import { previewTarget, relayedAuthorization, setAuthorization } from "../vm/backend.ts";
 import { openCodeCliVersion } from "../vm/runtime.ts";
 import { NoOpenCodeKey, OpenCodeUnreachable, worktreeName, worktreePath, type OpenCodeServer } from "../vm/opencode.ts";
 import type { Viewer, WatchUpgrade } from "../watch/watch.ts";
@@ -102,6 +102,7 @@ const protocolsHeader = "x-vmbridge-protocols";
  */
 const droppedRequestHeaders = [
   "authorization",
+  relayedAuthorization,
   "cookie",
   "host",
   "connection",
@@ -648,7 +649,7 @@ export class OpenCodeGateway {
     // instead so an app's own `Authorization` reaches it.
     const ownAuthorization = headers.get("authorization");
     for (const name of droppedRequestHeaders) if (name !== "cookie") headers.delete(name);
-    if (ownAuthorization && !/^Basic\s/i.test(ownAuthorization)) headers.set("authorization", ownAuthorization);
+    if (ownAuthorization && !/^Basic\s/i.test(ownAuthorization)) setAuthorization(headers, ownAuthorization);
     headers.delete(protocolsHeader);
     headers.set("accept-encoding", "identity");
     for (const [name, value] of own) {

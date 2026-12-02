@@ -2,6 +2,7 @@ import { buildTemplate } from "@opencoredev/sandbox-sdk";
 import { e2b, type E2BOptions } from "@opencoredev/sandbox-sdk/e2b";
 import type { VmSize } from "@vmbridge/contracts";
 import { sdkDriver } from "./sdk.ts";
+import { machines, sizeFields, type Machine } from "./sizes.ts";
 import { required, type ProviderDefinition } from "./types.ts";
 
 interface E2BTemplate {
@@ -10,12 +11,11 @@ interface E2BTemplate {
   aliases?: string[];
 }
 
-/** E2B's template fixes CPU and memory, and its `base` has 512 MB. VM Bridge builds one template per size from `base`. */
-const machines = {
-  small: { cpu: 2, memoryMb: 2048 },
-  medium: { cpu: 4, memoryMb: 4096 },
-  large: { cpu: 8, memoryMb: 8192 },
-} as const;
+/**
+ * E2B's template fixes CPU and memory, and its `base` has 512 MB. VM Bridge builds one template per machine from `base`.
+ * The machines are the sizes saved in the provider's options (see sizes.ts), up to what the E2B plan allows.
+ */
+const defaultSizes = { small: "2 vCPU, 2 GB", medium: "4 vCPU, 4 GB", large: "8 vCPU, 8 GB" };
 
 /**
  * E2B pauses a VM this long after it starts or wakes, in case VM Bridge is down. Without `autoPause` the same
@@ -27,25 +27,27 @@ export const e2bProvider: ProviderDefinition = {
   id: "e2b",
   label: "E2B",
   website: "https://e2b.dev",
-  fields: [{ key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "e2b_..." }],
+  fields: [{ key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "e2b_..." }, ...sizeFields(defaultSizes, false)],
   features: {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
   },
-  sizes: { small: "2 vCPU, 2 GB", medium: "4 vCPU, 4 GB", large: "8 vCPU, 8 GB" },
+  sizes: defaultSizes,
+  customSizes: { disk: false },
   // 2 GB, the only 2 vCPU size, runs out of memory with two turns installing and building.
   defaultSize: "medium",
 
   open(config) {
     const options: E2BOptions = { apiKey: required(config, "apiKey", "E2B API key"), autoPause: true };
     const provider = e2b(options);
-    const templates = new Map<VmSize, Promise<string>>();
+    const templates = new Map<string, Promise<string>>();
 
-    // The name carries the machine, so changing a size above builds a new template instead of reusing the old one.
-    async function findOrBuild(size: VmSize) {
-      const machine = machines[size];
-      const name = `vmbridge-${machine.cpu}cpu-${machine.memoryMb / 1024}gb`;
+    // The name carries the machine, so changing a size builds a new template instead of reusing the old one.
+    const templateName = ({ cpu, memoryMb }: Machine) =>
+      memoryMb % 1024 === 0 ? `vmbridge-${cpu}cpu-${memoryMb / 1024}gb` : `vmbridge-${cpu}cpu-${memoryMb}mb`;
+
+    async function findOrBuild(name: string, machine: Machine) {
       const existing = (await provider.api.request<E2BTemplate[]>("GET", "/templates")).find((template) =>
         [...(template.names ?? []), ...(template.aliases ?? [])].some((entry) => entry === name || entry.endsWith(`/${name}`)),
       );
@@ -54,11 +56,15 @@ export const e2bProvider: ProviderDefinition = {
     }
 
     const template = (size: VmSize) => {
-      let pending = templates.get(size);
+      // Read at create time, so a size changed in the dashboard applies to the next VM without reopening the driver.
+      const machine = machines(defaultSizes, config.latest?.() ?? config.values)[size];
+      if (!Number.isInteger(machine.cpu)) throw new Error(`E2B needs a whole number of vCPUs, not ${machine.cpu}.`);
+      const name = templateName(machine);
+      let pending = templates.get(name);
       if (!pending) {
-        pending = findOrBuild(size);
-        pending.catch(() => templates.delete(size));
-        templates.set(size, pending);
+        pending = findOrBuild(name, machine);
+        pending.catch(() => templates.delete(name));
+        templates.set(name, pending);
       }
       return pending;
     };

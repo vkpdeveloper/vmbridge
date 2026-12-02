@@ -16,6 +16,18 @@ const disconnected = (requestId: string): Exit => ({
   exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: "The VM disconnected. Retry once it is back." }] },
 });
 
+/**
+ * A copy of `Authorization` for previews whose proxy removes every credential header before the VM, as Daytona's
+ * does. A relay in the VM puts it back (see providers/daytona.ts); elsewhere the VM ignores it.
+ */
+export const relayedAuthorization = "x-vmbridge-authorization";
+
+/** Sets `Authorization` and its relayed copy. */
+export function setAuthorization(headers: Headers, value: string) {
+  headers.set("authorization", value);
+  headers.set(relayedAuthorization, value);
+}
+
 /** `path`, with any query, on a VM's preview. */
 export function previewTarget(preview: Preview, path: string) {
   const base = new URL(preview.url);
@@ -57,7 +69,7 @@ export class Backend {
   private headers(extra?: RequestInit["headers"]) {
     const headers = new Headers(extra);
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
-    headers.set("authorization", `Bearer ${this.token}`);
+    setAuthorization(headers, `Bearer ${this.token}`);
     headers.set("x-t3-orchestration-protocol", "2");
     return headers;
   }

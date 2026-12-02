@@ -74,7 +74,13 @@ export interface ProviderDefinition {
   website: string;
   fields: ProviderField[];
   features: ProviderFeatures;
+  /** Default size labels. Read them through `sizesOf`, which applies sizes saved for `customSizes` providers. */
   sizes: Record<VmSize, string>;
+  /**
+   * It creates any machine asked for, so each size can be set in its options (see sizes.ts). `disk`: a size may set
+   * disk too.
+   */
+  customSizes?: { disk: boolean };
   /** The size new VMs get unless a setting or repository rule picks one: the closest to 2 vCPU and 8 GB. */
   defaultSize: VmSize;
   /** Its VMs have a desktop VM Bridge can stream to a watch link (see watch/). */

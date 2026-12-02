@@ -1,5 +1,5 @@
 import { vmSizes, type Currency, type Estimate, type ProviderId, type ProviderPricing, type VmSize } from "@vmbridge/contracts";
-import { providers } from "./providers/index.ts";
+import { providers, sizesOf } from "./providers/index.ts";
 
 /**
  * Each provider's published prices for the machines VM Bridge creates, read from its pricing page on `asOf`.
@@ -31,7 +31,8 @@ export const eurUsd = {
 const hoursPerMonth = 730;
 
 // Daytona's built-in snapshots VM Bridge creates from (see providers/daytona.ts) fix the reserved disk.
-const daytonaDisk = { small: 3, medium: 8, large: 10 };
+// Daytona guarantees 10 GiB of disk once CPU or memory is set; more is billed only as it fills.
+const daytonaDisk = { small: 10, medium: 10, large: 10 };
 
 // Disk sizes of the Vast.ai sizes (see providers/vast.ts).
 const vastDisk = { small: 40, medium: 60, large: 100 };
@@ -63,15 +64,17 @@ const published: Record<ProviderId, Published> = {
   },
   daytona: {
     currency: "USD",
-    source: "https://www.daytona.io/pricing",
+    source: "https://www.daytona.com/pricing",
     asOf,
-    running: { vcpuHour: 0.0504, gibHour: 0.0162, diskGibHour: 0.000108, diskGib: daytonaDisk },
+    // $0.101 per core-hour on the base CPU tier, and a core is 2 vCPUs. CPU and memory bill at the larger of the
+    // guarantee and use, and VM Bridge sets only the maximums, so a quiet VM costs less than this.
+    running: { vcpuHour: 0.101 / 2, gibHour: 0.0162, diskGibHour: 0.000108, diskGib: daytonaDisk },
     asleep: { diskGibHour: 0.000108, diskGib: daytonaDisk },
     storageGibMonth: 0.0788,
-    sleeping: "Stopped sandboxes pay for their reserved disk only.",
-    snapshots: "Billed for storage, rate not published.",
-    plans: "$200 free credit, no card. First 5 GiB of disk free.",
-    caveat: "The estimate leaves out Daytona's first 5 GiB of free disk.",
+    sleeping: "Paused sandboxes pay for their disk and saved memory as storage only.",
+    snapshots: "Base images bill as storage, $0.000108 per GiB-hour.",
+    plans: "Starter: $200 one-time free credit, no card. Up to 64 cores and 128 GiB per sandbox.",
+    caveat: "An upper bound: Daytona bills CPU and memory as used. Regions other than the default cost 1.15 to 2 times more.",
   },
   e2b: {
     currency: "USD",
@@ -162,7 +165,7 @@ const published: Record<ProviderId, Published> = {
  * "1 GPU, 4+ vCPU, 8+ GB, 40 GB disk". Memory is taken as GiB, as the pricing pages bill it.
  */
 export function machine(provider: ProviderId, size: VmSize) {
-  const match = /(?:^|, )(\d+)\+? vCPU, (\d+)\+? GB(?:,|$)/.exec(providers[provider].sizes[size]);
+  const match = /(?:^|, )(\d+(?:\.\d+)?)\+? vCPU, (\d+(?:\.\d+)?)\+? GB(?:,|$)/.exec(sizesOf(provider)[size]);
   if (!match) throw new Error(`Unreadable size label for ${provider} ${size}.`);
   return { vcpu: Number(match[1]), gib: Number(match[2]) };
 }
@@ -190,7 +193,7 @@ export function pricing(provider: ProviderId): ProviderPricing {
     ...rest,
     provider,
     label: providers[provider].label,
-    machines: providers[provider].sizes,
+    machines: sizesOf(provider),
     runningHourly: perSize((size) => runningHourly(provider, size)),
     asleepHourly: perSize((size) => asleepHourly(provider, size)),
   };
