@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
-import { hasScreen, providers, type Box, type Driver } from "./providers/index.ts";
+import { hasScreen, providers, sizesOf, type Box, type Driver } from "./providers/index.ts";
+import { useSizeOptions } from "./providers/sizes.ts";
 import type { CreateVm, SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
@@ -176,7 +177,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     vmId: vm.id,
     awake: Boolean(this.backend(vm.id)),
     turns: 0,
-    vcpus: labelVcpus(providers[vm.provider].sizes[vm.size]),
+    vcpus: labelVcpus(sizesOf(vm.provider)[vm.size]),
     memory: null,
     disk: null,
   });
@@ -199,6 +200,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     readonly openSocket: OpenSocket,
   ) {
     super();
+    useSizeOptions((provider) => this.settings.get("providerOptions")[provider] ?? {});
     this.on("offline", (vmId) => this.opencodes.delete(vmId));
     this.bases = new Bases(
       store,

@@ -32,7 +32,8 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { hasScreen, providers } from "./providers/index.ts";
+import { hasScreen, providers, sizesOf } from "./providers/index.ts";
+import { checkSizeField } from "./providers/sizes.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
@@ -315,7 +316,8 @@ export class Admin {
           const value = (values as Record<string, unknown>)[field.key];
           if (value === undefined) continue;
           if (value !== null && typeof value !== "string") throw new BadRequest(`${field.label} must be text.`);
-          const problem = field.kind === "secret" && value?.trim() ? await definition.check?.(field.key, value.trim()) : null;
+          const sizeProblem = definition.customSizes && value?.trim() ? checkSizeField(field.key, value, definition.customSizes.disk) : null;
+          const problem = sizeProblem ?? (field.kind === "secret" && value?.trim() ? await definition.check?.(field.key, value.trim()) : null);
           if (problem) throw new BadRequest(problem);
         }
         for (const field of definition.fields) {
@@ -690,7 +692,7 @@ export class Admin {
       website: definition.website,
       fields: definition.fields,
       features: definition.features,
-      sizes: definition.sizes,
+      sizes: sizesOf(id),
       defaultSize: definition.defaultSize,
       values,
       secretsSet,
@@ -812,7 +814,7 @@ export class Admin {
           providerLabel: providers[vm.provider].label,
           sandboxId: vm.sandboxId,
           size: vm.size,
-          sizeLabel: providers[vm.provider].sizes[vm.size],
+          sizeLabel: sizesOf(vm.provider)[vm.size],
           state: vm.state === "ready" && openCodeWorking ? "busy" : vm.state,
           error: vm.error,
           createdAt: vm.createdAt,

@@ -2,7 +2,7 @@
 import type { Preview } from "@opencoredev/sandbox-sdk";
 import type { Box } from "../providers/index.ts";
 import type { OpenSocket } from "../runtime.ts";
-import { previewTarget } from "./backend.ts";
+import { previewTarget, setAuthorization } from "./backend.ts";
 import { installOpenCodeCli, openCodeCli, openCodeDir, put, quote, root, runProgram, writes } from "./runtime.ts";
 
 export const opencodePort = 4096;
@@ -346,7 +346,7 @@ export class OpenCodeServer {
   private headers(extra?: Headers) {
     const headers = new Headers(extra);
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
-    headers.set("authorization", `Basic ${btoa(`opencode:${this.password}`)}`);
+    setAuthorization(headers, `Basic ${btoa(`opencode:${this.password}`)}`);
     return headers;
   }
 

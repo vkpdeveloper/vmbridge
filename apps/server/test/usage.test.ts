@@ -190,8 +190,8 @@ describe("costs", () => {
     expect(pricing("boxd").runningHourly.medium).toBeCloseTo(2 * 0.039 + 8 * 0.012, 6);
     // Boat prices machines flat.
     expect(pricing("boat").runningHourly.large).toBe(0.072);
-    // Daytona medium: 2 vCPU, 4 GiB, and its 8 GiB reserved disk.
-    expect(pricing("daytona").runningHourly.medium).toBeCloseTo(2 * 0.0504 + 4 * 0.0162 + 8 * 0.000108, 6);
+    // Daytona medium: 4 vCPU (2 cores at $0.101), 8 GiB, and its 10 GiB guaranteed disk.
+    expect(pricing("daytona").runningHourly.medium).toBeCloseTo(4 * (0.101 / 2) + 8 * 0.0162 + 10 * 0.000108, 6);
   });
 
   test("estimates charge awake and asleep time in US dollars, and flag asleep time without a price", () => {

@@ -6,7 +6,8 @@ import { freestyle } from "@opencoredev/sandbox-sdk/freestyle";
 import { instabox } from "@opencoredev/sandbox-sdk/instabox";
 import { railway } from "@opencoredev/sandbox-sdk/railway";
 import { superserve } from "@opencoredev/sandbox-sdk/superserve";
-import type { ProviderId } from "@vmbridge/contracts";
+import type { ProviderId, VmSize } from "@vmbridge/contracts";
+import { savedSizeOptions, sizeLabels } from "./sizes.ts";
 import { Sandbox } from "railway";
 import { boatProvider } from "./boat.ts";
 import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
@@ -316,6 +317,12 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   superserve: superserveProvider,
   vast: vastProvider,
 };
+
+/** A provider's size labels, with sizes saved in its options in place of the defaults. */
+export function sizesOf(provider: ProviderId): Record<VmSize, string> {
+  const definition = providers[provider];
+  return definition.customSizes ? sizeLabels(definition.sizes, savedSizeOptions(provider)) : definition.sizes;
+}
 
 /** Whether VMs on this provider have a screen to watch (see watch/). */
 export const hasScreen = (provider: ProviderId) => providers[provider].screen === true;

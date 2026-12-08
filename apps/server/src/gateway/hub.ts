@@ -3,7 +3,7 @@ import { EventEmitter, once } from "node:events";
 import type { AgentFeedbackMode } from "@vmbridge/contracts";
 import { median } from "../analytics.ts";
 import type { Budget } from "../budget.ts";
-import { providers } from "../providers/index.ts";
+import { providers, sizesOf } from "../providers/index.ts";
 import { mayBeAwake, message, type Fleet } from "../fleet.ts";
 import { labelVcpus, type VmLoad } from "../placement.ts";
 import type { Settings } from "../settings.ts";
@@ -1167,7 +1167,7 @@ export class Hub extends EventEmitter<HubEvents> {
       vmId: vm.id,
       awake,
       turns: running + launched,
-      vcpus: stats?.cpu?.cores ?? labelVcpus(providers[vm.provider].sizes[vm.size]),
+      vcpus: stats?.cpu?.cores ?? labelVcpus(sizesOf(vm.provider)[vm.size]),
       memory: stats?.memory ?? null,
       disk: stats?.disk ?? this.stats.lastDisk(vm.id),
     };
