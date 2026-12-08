@@ -246,6 +246,13 @@ describe("claiming instances", () => {
     expect(commands.filter((command) => command.includes("authorized_keys"))).toHaveLength(1);
   });
 
+  test("an instance terminated outside VM Bridge reads as gone, so its VM is too", async () => {
+    const instances: FakeInstance[] = [{ id: "i-a", state: "terminated", tags: { vmbridge: JSON.stringify({ ...labels, "sandbox-sdk-key": "vm-1" }) } }];
+    const { provider } = setup(instances);
+    const error = await provider.connect("i-a").catch((caught: unknown) => caught);
+    expect((error as SandboxError).code).toBe("not_found");
+  });
+
   test("lists and finds the instances it holds by label", async () => {
     const instances: FakeInstance[] = [
       { id: "i-a", state: "stopped", tags: { vmbridge: JSON.stringify({ ...labels, "sandbox-sdk-key": "vm-1" }) } },
@@ -313,6 +320,16 @@ describe("SSH access", () => {
     expect(api.groups.get("sg-vmbridge")!.rules).toEqual(onlyHere("198.51.100.8"));
     expect(api.actions.map((entry) => entry.action)).not.toContain("CreateSecurityGroup");
     expect(api.actions.map((entry) => entry.action)).not.toContain("ModifyNetworkInterfaceAttribute");
+  });
+
+  test("a reconnect after this computer moved to another network lets its new address in instead", async () => {
+    here = "198.51.100.7";
+    const instances: FakeInstance[] = [{ id: "i-a", state: "stopped", publicIp: "203.0.113.9", tags: {} }];
+    const { api, provider } = setup(instances);
+    await provider.create({ key: "vm-1", labels });
+    here = "192.0.2.44";
+    await provider.connect("i-a");
+    expect(api.groups.get("sg-vmbridge")!.rules).toEqual(onlyHere("192.0.2.44"));
   });
 
   test("when port 22 cannot be opened, VM Bridge still tries SSH and says why it failed", async () => {

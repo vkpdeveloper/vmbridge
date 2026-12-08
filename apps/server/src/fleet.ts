@@ -287,6 +287,16 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return this.bases.status(provider, this.defaultSize(provider));
   }
 
+  /**
+   * Whether every machine the user picked for a provider of their own machines (AWS) has a VM, so a new one could not
+   * start. A VM that failed after claiming its machine still holds it.
+   */
+  private full(provider: ProviderId | undefined) {
+    const count = provider && providers[provider].machineCount?.(providerValues(this.settings, this.secrets, provider));
+    if (count === undefined) return false;
+    return this.store.vms().filter((vm) => vm.provider === provider && vm.state !== "gone" && vm.sandboxId).length >= count;
+  }
+
   /** No VM is created on a provider while its first base snapshot builds, so none starts the slow way meanwhile. */
   private settingUp(provider: ProviderId) {
     return this.setup(provider).state === "building";
@@ -1070,7 +1080,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
         const loads = (holders.length ? holders : vms).map(this.load);
         const retryAt = (this.overflowFailedAt.get(projectId) ?? -Infinity) + overflowRetryMs;
         // A new VM would not have the branch either.
-        const choice = choose(loads, !holders.length && project.vms.length < maxVmsPerProject && Date.now() >= retryAt);
+        const canCreate = !holders.length && project.vms.length < maxVmsPerProject && Date.now() >= retryAt && !this.full(this.store.vm(primary)?.provider);
+        const choice = choose(loads, canCreate);
         if (!choice) throw new Error("None of this project's VMs could start, and VM Bridge could not add one.");
         if (choice.kind === "create") {
           const like = this.store.vm(primary);
@@ -1147,6 +1158,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
       );
     const loads = candidates.map(this.load);
     let vmId = roomiest(loads)?.vmId;
+    // Every machine picked is in use: share the least busy VM rather than ask for one that cannot start.
+    const busy = choose(loads, false);
+    if (!vmId && busy?.kind === "use" && this.full(target.provider)) vmId = busy.load.vmId;
     if (!vmId) {
       progress(definition.existingMachines ? `Starting one of your ${definition.label} instances` : `Creating a VM on ${definition.label}`);
       try {
@@ -1154,7 +1168,6 @@ export class Fleet extends EventEmitter<FleetEvents> {
         vmId = (await this.create({ ...target, discardOnError: target.discardOnError || loads.length > 0 })).id;
       } catch (error) {
         // The least loaded VM there is, busy or asleep, rather than none. A spent budget refuses every VM.
-        const busy = choose(loads, false);
         if (busy?.kind !== "use" || error instanceof BudgetReached) throw error;
         vmId = busy.load.vmId;
       }

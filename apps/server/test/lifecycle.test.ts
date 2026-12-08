@@ -603,6 +603,26 @@ describe("placing new threads", () => {
     }
   });
 
+  test("with every machine the user picked in use, nothing asks for another: threads and repositories share the busy VM", async () => {
+    const { primary, turns, fleet, store, events, placeThread } = await placed();
+    const definition = providers.boxd;
+    definition.existingMachines = true;
+    definition.machineCount = () => 1;
+    try {
+      turns.set(primary, 4);
+      events.length = 0;
+      const placement = await placeThread();
+      expect(placement.vmId).toBe(primary);
+      expect(placement.notice).not.toBeNull();
+      store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+      expect(await fleet.place("p2")).toBe(primary);
+      expect(events).not.toContain("create");
+    } finally {
+      delete definition.existingMachines;
+      delete definition.machineCount;
+    }
+  });
+
   test("when no new VM can be made, a new repository shares a busy one, and leaves no error card", async () => {
     const { primary, turns, fleet, store, driver } = await placed();
     turns.set(primary, 4);

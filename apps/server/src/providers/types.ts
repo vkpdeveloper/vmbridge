@@ -99,6 +99,8 @@ export interface ProviderDefinition {
    * stops the machine and frees it instead of deleting it. Sizes mean nothing, so none is asked for.
    */
   existingMachines?: boolean;
+  /** With `existingMachines`: how many VMs its settings allow at once, one for each machine picked. */
+  machineCount?(values: Record<string, string>): number;
   /** Hidden in Accounts unless enabled when VM Bridge starts (see `providerEnabled`) or already added. */
   experimental?: boolean;
   /** It can be connected by signing in, instead of its key field (Boat, see boat-sign-in.ts). */

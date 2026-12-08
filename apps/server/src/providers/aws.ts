@@ -356,6 +356,21 @@ export function aws(options: AwsOptions): AwsProvider {
     opened.set(current.id, here);
   }
 
+  /**
+   * Opens port 22 again for a reconnect, reading this computer's address afresh: a laptop that moved to another network
+   * drops its SSH connections, and the old address would keep the new ones out.
+   */
+  async function reopenSsh(current: Instance) {
+    if (!current.publicIp) return;
+    address = null;
+    try {
+      await openSsh(current);
+      accessProblems.delete(current.id);
+    } catch (error) {
+      accessProblems.set(current.id, error instanceof Error ? error.message : String(error));
+    }
+  }
+
   /** Takes VM Bridge's security group off an instance given back, unless it is the only one, which AWS requires. */
   async function closeSsh(current: Instance) {
     opened.delete(current.id);
@@ -678,7 +693,10 @@ export function aws(options: AwsOptions): AwsProvider {
 
     connect: async (id) => {
       const current = await instance(id);
-      if (current.state === "running" && !booted.has(id)) await boot(current);
+      if (current.state === "running") {
+        if (!booted.has(id)) await boot(current);
+        else await reopenSsh(current);
+      }
       return info(current);
     },
 
@@ -707,6 +725,7 @@ export const awsProvider: ProviderDefinition = {
   website: "https://aws.amazon.com/ec2",
   experimental: true,
   existingMachines: true,
+  machineCount: (values) => pickedInstances(values.instances).length,
   fields: [
     { key: "accessKeyId", label: "Access key ID", kind: "secret", required: true, placeholder: "AKIA..." },
     { key: "secretAccessKey", label: "Secret access key", kind: "secret", required: true },
