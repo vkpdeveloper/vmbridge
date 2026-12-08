@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { maxPrice, parseLabel, skipMachine, skippedMachines, sshTarget, vast } from "../src/providers/vast.ts";
-import type { RunOptions, RunResult, Transport } from "../src/providers/vast-ssh.ts";
+import type { RunOptions, RunResult, Transport } from "../src/providers/ssh.ts";
 
 interface Call {
   method: string;

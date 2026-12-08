@@ -61,6 +61,10 @@ vmbridge login <pairing link>                     Sign this terminal in to anoth
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 
+AWS, which uses EC2 instances you already have, is experimental: it shows under **Accounts** only when
+VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or with
+`VMBRIDGE_ENABLE_AWS_PROVIDER=1` set. See [docs/PROVIDERS.md](docs/PROVIDERS.md).
+
 ## More
 
 - [Docs](https://vmbridge.ordinity.com/docs): shared VMs, sleep, skills, addresses, encryption and

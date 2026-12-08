@@ -1,16 +1,16 @@
 import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
-import { createHttpClient, type ExecInput, type ExecResult, type Fetch, type FileInfo, type Provider, type SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import { createHttpClient, type Fetch, type Provider, type SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { VmSize } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
 import { sdkDriver } from "./sdk.ts";
-import { forgetHost, sshFailed, sshKey, sshProblem, sshTransport, type SshTarget, type Transport } from "./vast-ssh.ts";
+import { forgetHost, sshDir, sshKey, sshProblem, sshReason, sshSandbox, sshTransport, type SshTarget, type Transport } from "./ssh.ts";
 import { required, type ProviderDefinition } from "./types.ts";
 
 /**
  * Vast.ai (vast.ai) over its REST API, as a sandbox-sdk provider. Vast.ai rents GPU machines from independent hosts, and
  * each VM is a Docker container on one: VM Bridge rents the cheapest verified, on-demand offer that fits the size.
  *
- * Commands, files and ports go over SSH (see vast-ssh.ts). Sleep stops the container and wake starts it again on the
+ * Commands, files and ports go over SSH (see ssh.ts). Sleep stops the container and wake starts it again on the
  * same host, keeping the disk: memory and processes go, and T3 starts again on every wake. A host can rent the GPU to
  * someone else meanwhile, and then the VM cannot wake until it is free again.
  */
@@ -21,7 +21,6 @@ const image = "vastai/base-image:@vastai-automatic-tag";
 /** Marks the instances VM Bridge made: their label is this, then the SDK key and labels as JSON. */
 const labelPrefix = "vmbridge:";
 const keyLabel = "sandbox-sdk-key";
-const notFoundExit = 44;
 /** How long an instance runs with no SSH connection from VM Bridge before it stops itself (see `onstart`). */
 const idleStopMinutes = 60;
 
@@ -141,7 +140,7 @@ export interface VastOptions {
   maxPrice?: string;
   /** For tests. Default: the global `fetch`. */
   fetch?: Fetch;
-  /** For tests. Default: SSH (vast-ssh.ts). */
+  /** For tests. Default: SSH (ssh.ts). */
   transport?: Transport;
   /** For tests. Default: VM Bridge's own key. */
   publicKey?: () => Promise<string>;
@@ -175,14 +174,6 @@ function machineFault(message: string, code: ErrorCode, sandboxId: string) {
   return error;
 }
 
-/** ssh's own last line on a failed connection, as ": reason", with any IPv4 address left out. */
-function sshReason(stderr: string) {
-  const line = stderr.trim().split("\n").at(-1)?.trim().replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, "the host");
-  return line ? `: ${line}` : "";
-}
-
-const unreachable = (id: string, stderr: string) => fail(`Could not reach the Vast.ai instance over SSH${sshReason(stderr)}`, "unavailable", id);
-const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 /** Vast.ai's states as the SDK's. A container stopped, starting, or on a host that went offline cannot be used. */
 const stateOf = (instance: Instance): SandboxInfo["state"] => (instance.actual_status === "running" && instance.intended_status !== "stopped" ? "running" : "paused");
@@ -211,21 +202,6 @@ export function sshTarget(instance: Instance): SshTarget | null {
   if (instance.public_ipaddr && direct) return { host: instance.public_ipaddr.trim(), port: Number(direct) };
   if (instance.ssh_host && instance.ssh_port) return { host: instance.ssh_host, port: instance.ssh_port };
   return null;
-}
-
-/**
- * The command line for an SDK exec: in its folder, with its variables, ended by `timeout` in the instance when it runs
- * too long. Its stdin is SSH's. The tag names it, so an abort can end it and its children.
- */
-export function commandLine(input: Pick<ExecInput, "command" | "cwd" | "env" | "timeoutMs">, tag: string) {
-  const exports = Object.entries(input.env).map(([name, value]) => {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw fail(`Invalid environment variable name: ${name}`, "invalid_argument");
-    return `export ${name}=${quote(value)}\n`;
-  });
-  // A missing cwd fails the command (exit 2), not the call.
-  const script = `# ${tag}\ncd -- ${quote(input.cwd)} || exit 2\n${exports.join("")}exec sh -c ${quote(input.command)}`;
-  const seconds = (input.timeoutMs / 1000).toFixed(3);
-  return `if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 ${seconds}s sh -c ${quote(script)}; else exec sh -c ${quote(script)}; fi`;
 }
 
 /**
@@ -311,21 +287,11 @@ export function vast(options: VastOptions): VastProvider {
     return known;
   }
 
-  const transport =
-    options.transport ??
-    sshTransport(
-      (id) => target(id),
-      () => sshKey(),
-    );
-  const publicKey = options.publicKey ?? (async () => (await sshKey()).publicKey);
-
-  /** Runs a short command and returns its stdout. Any failure is the operation's failure. */
-  async function raw(id: string, command: string, stdin?: Uint8Array) {
-    const result = await transport.run(id, command, { stdin, timeoutMs: 120_000 });
-    if (result.exitCode === sshFailed) throw unreachable(id, result.stderr);
-    if (result.exitCode !== 0) throw fail("Guest operation failed", "provider", id);
-    return result.stdout;
-  }
+  const dir = sshDir("vast");
+  const transport = options.transport ?? sshTransport(target, () => sshKey(dir), dir);
+  const publicKey = options.publicKey ?? (async () => (await sshKey(dir)).publicKey);
+  const sandbox = sshSandbox({ transport, fail, machine: "the Vast.ai instance" });
+  const { raw } = sandbox;
 
   /**
    * Waits until the instance runs and answers over SSH. Throws, with the reason, on a state it cannot leave. A stopped
@@ -416,7 +382,7 @@ export function vast(options: VastOptions): VastProvider {
     } catch (error) {
       if (!(error instanceof SandboxError && error.code === "not_found")) throw error;
     }
-    forgetHost(id);
+    forgetHost(id, dir);
   }
 
   async function create(input: Parameters<VastProvider["create"]>[0]): Promise<SandboxInfo> {
@@ -469,49 +435,6 @@ export function vast(options: VastOptions): VastProvider {
     throw lastError ?? fail("Vast.ai did not rent a machine", "provider");
   }
 
-  async function exec(id: string, input: ExecInput): Promise<ExecResult> {
-    if (input.signal?.aborted) return { exitCode: null, timedOut: true };
-    const tag = `vmbridge-exec-${crypto.randomUUID()}`;
-    const stdout = new TextDecoder();
-    const stderr = new TextDecoder();
-    let aborted = false;
-    const onAbort = () => {
-      aborted = true;
-      // `[v]` keeps the pattern from matching the kill itself, and `timeout` leads the command's process group.
-      const pattern = quote(`[v]${tag.slice(1)}`);
-      void transport.run(id, `for p in $(pgrep -f ${pattern}); do kill -9 -"$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; true`, { timeoutMs: 30_000 }).catch(() => {});
-    };
-    input.signal?.addEventListener("abort", onAbort, { once: true });
-    const started = Date.now();
-    try {
-      const result = await transport.run(id, commandLine(input, tag), {
-        stdin: input.stdin === undefined ? undefined : new TextEncoder().encode(input.stdin),
-        signal: input.signal,
-        // The instance's `timeout` ends it first. This only covers SSH hanging.
-        timeoutMs: input.timeoutMs + 30_000,
-        onStdout: (bytes) => input.onChunk({ stream: "stdout", text: stdout.decode(bytes, { stream: true }) }),
-        onStderr: (bytes) => input.onChunk({ stream: "stderr", text: stderr.decode(bytes, { stream: true }) }),
-      });
-      if (aborted || result.exitCode === null) return { exitCode: null, timedOut: true };
-      if (result.exitCode === sshFailed) throw unreachable(id, result.stderr);
-      // 124 is `timeout`'s own exit code, 137 its kill after the grace period.
-      const timedOut = (result.exitCode === 124 || result.exitCode === 137) && Date.now() - started >= input.timeoutMs;
-      return { exitCode: timedOut ? null : result.exitCode, timedOut };
-    } finally {
-      input.signal?.removeEventListener("abort", onAbort);
-    }
-  }
-
-  /** Runs a file command that exits `notFoundExit` when the path does not exist. */
-  async function fileCommand(id: string, command: string, stdin?: Uint8Array) {
-    const result = await transport.run(id, command, { stdin, timeoutMs: 10 * 60_000 });
-    if (result.exitCode === notFoundExit) throw fail("File does not exist", "file_not_found", id);
-    if (result.exitCode === sshFailed) throw unreachable(id, result.stderr);
-    if (result.exitCode !== 0) throw fail("Guest operation failed", "provider", id);
-    return result.stdout;
-  }
-  const exists = (path: string) => `[ -e ${quote(path)} ] || [ -L ${quote(path)} ] || exit ${notFoundExit}`;
-
   async function stop(id: string) {
     transport.close(id);
     targets.delete(id);
@@ -540,7 +463,7 @@ export function vast(options: VastOptions): VastProvider {
     capabilities: new Set(["pause", "size"] as const),
 
     async verify() {
-      const problem = sshProblem();
+      const problem = sshProblem("Vast.ai");
       if (problem) throw fail(problem, "unsupported");
       await json("GET", "/v0/users/current/");
     },
@@ -563,51 +486,9 @@ export function vast(options: VastOptions): VastProvider {
         .map((entry) => info(entry.instance, entry.labels)),
 
     destroy,
-    exec,
-
-    files: {
-      writeCreatesParents: true,
-      writeSupportsMode: true,
-      read: (id, path) => fileCommand(id, `${exists(path)}; exec cat -- ${quote(path)}`),
-      write: async (id, path, data, writeOptions) => {
-        const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) || "/" : ".";
-        const mode = writeOptions?.mode === undefined ? "" : ` && chmod ${writeOptions.mode.toString(8)} -- ${quote(path)}`;
-        await fileCommand(id, `mkdir -p -- ${quote(dir)} && cat > ${quote(path)}${mode}`, data);
-      },
-      stat: async (id, path) => {
-        const out = new TextDecoder().decode(await fileCommand(id, `${exists(path)}; stat -c '%F|%s|%Y' -- ${quote(path)}`)).trim();
-        const [type = "", size = "0", modified = "0"] = out.split("|");
-        return {
-          path,
-          type: type === "directory" ? "directory" : type === "symbolic link" ? "symlink" : "file",
-          size: Number(size),
-          modifiedAt: Number(modified) * 1000,
-        };
-      },
-      list: async (id, path) => {
-        const out = new TextDecoder().decode(
-          await fileCommand(id, `${exists(path)}; find ${quote(path)} -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0'`),
-        );
-        const base = path.replace(/\/+$/, "");
-        return out
-          .split("\0")
-          .filter(Boolean)
-          .map((line): FileInfo => {
-            const [type = "f", size = "0", modified = "0", ...name] = line.split("\t");
-            return {
-              path: `${base}/${name.join("\t")}`,
-              type: type === "d" ? "directory" : type === "l" ? "symlink" : "file",
-              size: Number(size),
-              modifiedAt: Math.round(Number(modified) * 1000),
-            };
-          });
-      },
-      mkdir: async (id, path) => void (await raw(id, `mkdir -p -- ${quote(path)}`)),
-      remove: async (id, path, { recursive }) => void (await fileCommand(id, `${exists(path)}; rm -f${recursive ? "r" : ""} -- ${quote(path)}`)),
-    },
-
-    // A tunnel from this computer: nothing in the instance is open to the internet, so the URL needs no credential.
-    previewUrl: async (id, port) => ({ url: `http://127.0.0.1:${await transport.forward(id, port)}` }),
+    exec: sandbox.exec,
+    files: sandbox.files,
+    previewUrl: sandbox.previewUrl,
 
     native: () => ({}),
 

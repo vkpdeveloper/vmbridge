@@ -1,6 +1,6 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 
-export const providerIds = ["boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "railway", "superserve", "vast"] as const;
+export const providerIds = ["aws", "boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "railway", "superserve", "vast"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 export const vmSizes = ["small", "medium", "large"] as const;
@@ -21,6 +21,8 @@ export interface ProviderField {
   placeholder?: string;
   /** A `select` field's fixed choices, shown without loading them from the provider. The first is the default. */
   options?: SelectOption[];
+  /** A `select` field that takes several choices, saved comma separated. */
+  multiple?: boolean;
   /** Used only without a sign-in: hidden and ignored while the provider's account is connected. */
   keyOnly?: boolean;
 }
@@ -104,6 +106,35 @@ export interface SelectOption {
   value: string;
   label: string;
   detail?: string;
+  /** Set on AWS's instance picker, which shows each choice as a card. */
+  instance?: AwsInstanceChoice;
+}
+
+/** An EC2 instance VM Bridge may be given, as the AWS instance picker shows it. Null: unknown. */
+export interface AwsInstanceChoice {
+  name: string | null;
+  type: string;
+  vcpus: number | null;
+  memoryGib: number | null;
+  /** Such as "x86_64" or "arm64". */
+  arch: string | null;
+  /** EC2's state: pending, running, stopping or stopped. */
+  state: string;
+  zone: string;
+  publicIp: string | null;
+  privateIp: string | null;
+  ipv6: string | null;
+  /** All its attached disks together. */
+  diskGib: number | null;
+  /** The on-demand price per hour. Null for spot instances, whose price moves. */
+  hourly: number | null;
+  spot: boolean;
+  /** A VM Bridge VM holds it. */
+  inUse: boolean;
+  /** When it last started, while it runs. */
+  runningSince: number | null;
+  /** Why VM Bridge would not work well with it, such as a spot instance AWS cannot stop. */
+  warning: string | null;
 }
 
 /** `worker`: the address a Cloudflare Workers deploy is reached on, its workers.dev name or a custom domain. */
@@ -572,8 +603,8 @@ export interface ProviderPricing {
   source: string;
   /** When they were read from it, YYYY-MM-DD. */
   asOf: string;
-  /** Per hour while running, at full use. */
-  runningHourly: Record<VmSize, number>;
+  /** Per hour while running, at full use. Null: each VM has its own price (AWS), shown with its usage. */
+  runningHourly: Record<VmSize, number | null>;
   /** Per hour while asleep, before storage billed per GiB. */
   asleepHourly: Record<VmSize, number | null>;
   /** Disk or snapshot storage per GiB-month. Null when included or not published. */
@@ -596,6 +627,8 @@ export interface VmUsage {
   name: string;
   provider: ProviderId;
   size: VmSize;
+  /** The machine it ran on, when its provider prices each VM on its own, such as "t3.large, spot". */
+  machine: string | null;
   awakeMs: number;
   asleepMs: number;
   /** The VM was deleted since. */

@@ -352,6 +352,15 @@ export const migrations = [
     FOREIGN KEY (project_id, vm_id) REFERENCES project_vms(project_id, vm_id) ON DELETE CASCADE
   );
   `,
+  // Prices of each VM's own machine, for providers that have no price per size (AWS, see Driver.rates), and the rate
+  // each usage interval was billed at, so a later price change leaves past costs as they were.
+  `
+  ALTER TABLE vms ADD COLUMN machine TEXT;
+  ALTER TABLE vms ADD COLUMN running_hourly REAL;
+  ALTER TABLE vms ADD COLUMN asleep_hourly REAL;
+  ALTER TABLE vm_usage ADD COLUMN machine TEXT;
+  ALTER TABLE vm_usage ADD COLUMN hourly REAL;
+  `,
 ];
 
 /**

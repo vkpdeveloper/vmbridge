@@ -8,6 +8,7 @@ import { railway } from "@opencoredev/sandbox-sdk/railway";
 import { superserve } from "@opencoredev/sandbox-sdk/superserve";
 import type { ProviderId } from "@vmbridge/contracts";
 import { Sandbox } from "railway";
+import { awsProvider } from "./aws.ts";
 import { boatProvider } from "./boat.ts";
 import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
 import { daytonaProvider } from "./daytona.ts";
@@ -305,6 +306,7 @@ const superserveProvider: ProviderDefinition = {
 };
 
 export const providers: Record<ProviderId, ProviderDefinition> = {
+  aws: awsProvider,
   boat: boatProvider,
   boxd: boxdProvider,
   daytona: daytonaProvider,
@@ -316,6 +318,12 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   superserve: superserveProvider,
   vast: vastProvider,
 };
+
+/**
+ * Whether a provider can be added: always, unless it is experimental. Those need VM Bridge started with
+ * `--enable-<id>-provider` (AWS: `--enable-aws-provider`), which sets this variable, or the variable set by hand.
+ */
+export const providerEnabled = (provider: ProviderId) => !providers[provider].experimental || process.env[`VMBRIDGE_ENABLE_${provider.toUpperCase()}_PROVIDER`] === "1";
 
 /** Whether VMs on this provider have a screen to watch (see watch/). */
 export const hasScreen = (provider: ProviderId) => providers[provider].screen === true;

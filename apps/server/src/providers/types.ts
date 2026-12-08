@@ -33,6 +33,16 @@ export interface ScreenStream {
   protocols: string[];
 }
 
+/** What one VM's machine costs, for providers whose VMs each have their own price (AWS). */
+export interface MachineRates {
+  /** Such as "t3.large, spot". */
+  machine: string;
+  /** USD per hour awake, or null when the price could not be read. */
+  runningHourly: number | null;
+  /** USD per hour asleep, for the disk kept. */
+  asleepHourly: number | null;
+}
+
 export interface Driver {
   readonly id: ProviderId;
   /** Throws a readable error when the credentials are missing or rejected. */
@@ -66,6 +76,8 @@ export interface Driver {
    * preview. boxd's preview points the machine's one default route at the port, which would take it from T3.
    */
   preview?(box: Box, port: number): Promise<Preview>;
+  /** This VM's own prices. Absent: the provider's published prices by size (pricing.ts). */
+  rates?(sandboxId: string): Promise<MachineRates>;
 }
 
 export interface ProviderDefinition {
@@ -79,6 +91,8 @@ export interface ProviderDefinition {
   defaultSize: VmSize;
   /** Its VMs have a desktop VM Bridge can stream to a watch link (see watch/). */
   screen?: boolean;
+  /** Hidden in Accounts unless enabled when VM Bridge starts (see `providerEnabled`) or already added. */
+  experimental?: boolean;
   /** It can be connected by signing in, instead of its key field (Boat, see boat-sign-in.ts). */
   signIn?: boolean;
   /** Why a new value for a secret field cannot be saved, or null when it can. Absent: any value can. */

@@ -5,6 +5,7 @@ import { providers } from "../../src/providers/index.ts";
 /** One cheap authenticated call per provider driver, opened the way VM Bridge opens it, with a fake key. */
 
 const fakeValues: Record<ProviderId, Record<string, string>> = {
+  aws: { accessKeyId: "AKIAFAKE", secretAccessKey: "fake" },
   boat: { apiKey: "boat_fake" },
   boxd: { apiKey: "bxd_fake" },
   daytona: { apiKey: "dtn_fake" },
@@ -26,8 +27,8 @@ export interface Result {
 
 function checks() {
   const open = (id: ProviderId) => providers[id].open({ values: fakeValues[id] });
-  // Vast.ai reaches VMs with the `ssh` command, which Workers do not have, so it is not checked here.
-  const verify = Object.keys(providers).filter((id) => id !== "vast").map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
+  // Vast.ai and AWS reach VMs with the `ssh` command, which Workers do not have, so they are not checked here.
+  const verify = Object.keys(providers).filter((id) => id !== "vast" && id !== "aws").map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
   return [
     ...verify,
     // Railway's verify uses the SDK adapter's own fetch. These two go through the `railway` package.

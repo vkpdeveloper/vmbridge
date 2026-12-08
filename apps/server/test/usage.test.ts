@@ -14,7 +14,7 @@ function setup() {
   const store = new Store(db, testEncryption);
   const awake = new Set<string>();
   const usage = new Usage(store, () => awake);
-  const addVm = (id: string, provider: "boat" | "boxd" | "railway" = "boat") =>
+  const addVm = (id: string, provider: "aws" | "boat" | "boxd" | "railway" = "boat") =>
     store.insertVm({ id, provider, name: `vm-${id}`, size: "medium", state: "provisioning", createdAt: 0 });
   // A fleet change: the VM connected, or VM Bridge put it to sleep.
   const wake = (id: string, at: number) => {
@@ -177,7 +177,8 @@ describe("snapshots", () => {
 
 describe("costs", () => {
   test("every size label of every provider is priced", () => {
-    for (const provider of providerIds) {
+    // AWS has no price per size: each VM is priced on its own.
+    for (const provider of providerIds.filter((id) => id !== "aws")) {
       for (const size of vmSizes) {
         expect(machine(provider, size).vcpu).toBeGreaterThan(0);
         expect(pricing(provider).runningHourly[size]).toBeGreaterThan(0);
@@ -203,6 +204,30 @@ describe("costs", () => {
     expect(estimate("railway", "medium", hour, 0).partial).toBe(false);
   });
 
+  test("a VM priced on its own is billed at the price of each wake, and unknown until its price arrives", () => {
+    const { store, usage, addVm, wake, sleep } = setup();
+    addVm("a", "aws");
+    wake("a", 0);
+    // The price arrives after the VM woke, and counts for the whole interval.
+    store.updateVm("a", { machine: "t3.large, on-demand", runningHourly: 0.1, asleepHourly: 0.01 });
+    usage.sync(minute);
+    sleep("a", 2 * hour);
+    // A spot price changed by the next wake: the first two hours keep the old one.
+    store.updateVm("a", { machine: "t3.large, spot", runningHourly: 0.04 });
+    wake("a", 12 * hour);
+    sleep("a", 13 * hour);
+    const [vm] = usage.report(0, 13 * hour, 13 * hour).vms;
+    expect(vm!.machine).toBe("t3.large, spot");
+    expect(vm!.estimate.amount).toBeCloseTo(2 * 0.1 + 10 * 0.01 + 0.04, 6);
+    expect(vm!.estimate.partial).toBe(false);
+
+    addVm("b", "aws");
+    wake("b", 0);
+    sleep("b", hour);
+    const b = usage.report(0, hour, hour).vms.find((entry) => entry.vmId === "b");
+    expect(b!.estimate).toEqual({ amount: 0, partial: true });
+  });
+
   test("the report totals every provider in one US dollar figure", () => {
     const { usage, addVm, wake, sleep } = setup();
     addVm("a", "boat");
@@ -212,7 +237,7 @@ describe("costs", () => {
     sleep("a", hour);
     sleep("b", hour);
     const report = usage.report(0, hour, hour);
-    expect(report.total.amount).toBeCloseTo(0.036 + pricing("boxd").runningHourly.medium * eurUsd.rate, 6);
+    expect(report.total.amount).toBeCloseTo(0.036 + pricing("boxd").runningHourly.medium! * eurUsd.rate, 6);
     expect(report.total.partial).toBe(false);
     expect(report.eurUsd).toEqual(eurUsd);
   });

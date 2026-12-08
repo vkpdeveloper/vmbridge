@@ -12,6 +12,7 @@ import { Section } from "./Page.tsx";
 
 /** One fixed color per provider, so a provider keeps its color in every chart and range. */
 const providerColors: Record<ProviderId, string> = {
+  aws: "#1aa3c9",
   boat: "#3987e5",
   boxd: "#d95926",
   daytona: "#199e70",

@@ -24,6 +24,10 @@ export interface VmRow {
   lastActivityAt: number | null;
   lastConnectedAt: number | null;
   lastSleptAt: number | null;
+  /** The VM's own machine and prices, from providers that price each VM (see Driver.rates). */
+  machine: string | null;
+  runningHourly: number | null;
+  asleepHourly: number | null;
 }
 
 /** One VM holding a project. */
@@ -63,7 +67,7 @@ export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project
 
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
-  last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt`;
+  last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly`;
 
 const projectColumns = `id, url, branch, title, created_at AS createdAt`;
 
@@ -80,6 +84,9 @@ const vmFields = {
   lastActivityAt: "last_activity_at",
   lastConnectedAt: "last_connected_at",
   lastSleptAt: "last_slept_at",
+  machine: "machine",
+  runningHourly: "running_hourly",
+  asleepHourly: "asleep_hourly",
 } as const satisfies Partial<Record<keyof VmRow, string>>;
 
 type VmUpdate = Partial<Pick<VmRow, keyof typeof vmFields>>;

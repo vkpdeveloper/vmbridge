@@ -25,6 +25,7 @@ Usage:
 
 VM Bridge listens on this machine and on Tailscale. Turn on the local network in Settings > Addresses,
 or pass --host (or set VMBRIDGE_HOST) to listen on one address only: --host 0.0.0.0 is every network.
+Add --enable-aws-provider to run or service install (or set VMBRIDGE_ENABLE_AWS_PROVIDER=1) to use AWS, which is experimental.
 The password can also come from VMBRIDGE_PASSWORD. Data lives in ${dataDir()}.
 Saved secrets are encrypted with the key in ${join(dataDir(), "encryption.key")}, or VMBRIDGE_ENCRYPTION_KEY (base64) when set.`;
 
@@ -104,14 +105,17 @@ function keyNotice(location: string) {
   console.log("Back it up. Without it, they have to be entered again.");
 }
 
-function serverOptions(values: { host?: string; port?: string }) {
+function serverOptions(values: { host?: string; port?: string; "enable-aws-provider"?: boolean }) {
   const port = values.port === undefined ? defaultPort : Number(values.port);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("--port must be a port number.");
   const host = values.host || process.env.VMBRIDGE_HOST || undefined;
-  return { host, port };
+  const awsProvider = values["enable-aws-provider"] === true || process.env.VMBRIDGE_ENABLE_AWS_PROVIDER === "1";
+  return { host, port, awsProvider };
 }
 
-async function run(options: { host?: string; port: number }) {
+async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>) {
+  // The server reads only the variable, so the flag and VMBRIDGE_ENABLE_AWS_PROVIDER=1 do the same.
+  if (awsProvider) process.env.VMBRIDGE_ENABLE_AWS_PROVIDER = "1";
   const existing = runningPid();
   // The background service is left running: taken over, it would exit for good, and VM Bridge would stop with this
   // terminal. launchd and systemd only start it again after a crash.
@@ -199,6 +203,7 @@ async function main() {
       port: { type: "string" },
       check: { type: "boolean" },
       branch: { type: "string" },
+      "enable-aws-provider": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },

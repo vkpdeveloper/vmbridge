@@ -2,7 +2,7 @@ import type { Sql } from "./sql.ts";
 import { providerIds, type Estimate, type ProviderId, type SnapshotUsage, type UsageReport, type VmSize } from "@vmbridge/contracts";
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
-import { estimate, eurUsd, pricing } from "./pricing.ts";
+import { cost, estimate, eurUsd, pricing } from "./pricing.ts";
 import type { Store } from "./store.ts";
 
 /**
@@ -21,8 +21,17 @@ export interface VmInterval {
   state: VmUsageState;
   /** URLs of the projects the VM held during it. */
   repos: string[];
+  /** The machine's own price per hour in this state, from providers that price each VM (AWS). Null: published prices. */
+  hourly: number | null;
+  machine: string | null;
   startedAt: number;
   endedAt: number;
+}
+
+/** The cost of part of an interval: at the VM's own price when it has one, else at the provider's published prices. */
+export function intervalCost(interval: Pick<VmInterval, "provider" | "size" | "hourly">, awakeMs: number, asleepMs: number) {
+  if (interval.hourly === null) return estimate(interval.provider, interval.size, awakeMs, asleepMs);
+  return cost(interval.provider, awakeMs, interval.hourly, asleepMs, interval.hourly);
 }
 
 /** How long a base snapshot or sleep checkpoint was kept at its provider. */
@@ -44,6 +53,7 @@ interface OpenInterval {
   vmId: string;
   state: VmUsageState;
   repos: string;
+  hourly: number | null;
 }
 
 interface OpenSpan {
@@ -88,18 +98,19 @@ export class Usage {
   sync(now = Date.now(), heartbeat = false) {
     const awake = new Set(this.awake());
     const projects = this.store.projects();
-    const wanted = new Map<string, { name: string; provider: ProviderId; size: VmSize; state: VmUsageState; repos: string[] }>();
+    const wanted = new Map<string, { name: string; provider: ProviderId; size: VmSize; state: VmUsageState; repos: string[]; hourly: number | null; machine: string | null }>();
     for (const vm of this.store.vms()) {
       let state: VmUsageState | null = null;
       if (vm.state === "sleeping") state = "asleep";
       else if (awake.has(vm.id) || (vm.state !== "gone" && mayBeAwake(vm))) state = "awake";
       if (!state) continue;
       const repos = projects.filter((project) => project.vms.some((entry) => entry.vmId === vm.id)).map((project) => project.url);
-      wanted.set(vm.id, { name: vm.name, provider: vm.provider, size: vm.size, state, repos });
+      const hourly = state === "awake" ? vm.runningHourly : vm.asleepHourly;
+      wanted.set(vm.id, { name: vm.name, provider: vm.provider, size: vm.size, state, repos, hourly, machine: vm.machine });
     }
 
     this.db.transaction(() => {
-      const open = this.db.all<OpenInterval>("SELECT id, vm_id AS vmId, state, repos FROM vm_usage WHERE open = 1");
+      const open = this.db.all<OpenInterval>("SELECT id, vm_id AS vmId, state, repos, hourly FROM vm_usage WHERE open = 1");
       for (const row of open) {
         const next = wanted.get(row.vmId);
         // A project added during the interval counts for all of it.
@@ -111,12 +122,14 @@ export class Usage {
           continue;
         }
         wanted.delete(row.vmId);
+        // The VM's own price arrives a moment after it wakes (see Fleet.saveRates), and then counts for the whole interval.
+        if (row.hourly === null && next.hourly !== null) this.db.run("UPDATE vm_usage SET hourly = ?, machine = ? WHERE id = ?", next.hourly, next.machine, row.id);
         if (heartbeat) this.db.run("UPDATE vm_usage SET ended_at = ? WHERE id = ?", now, row.id);
       }
       for (const [vmId, next] of wanted) {
         this.db.run(
-          "INSERT INTO vm_usage (vm_id, name, provider, size, state, repos, started_at, ended_at, open) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
-          vmId, next.name, next.provider, next.size, next.state, JSON.stringify(next.repos), now, now,
+          "INSERT INTO vm_usage (vm_id, name, provider, size, state, repos, hourly, machine, started_at, ended_at, open) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+          vmId, next.name, next.provider, next.size, next.state, JSON.stringify(next.repos), next.hourly, next.machine, now, now,
         );
       }
       this.syncSnapshots(now, heartbeat);
@@ -159,7 +172,7 @@ export class Usage {
   /** VM intervals overlapping `from` to `to`, clipped to it. Open ones run to `now`. */
   intervals(from: number, to: number, now = Date.now()): VmInterval[] {
     const rows = this.db.all<Omit<VmInterval, "repos"> & { repos: string; open: number }>(
-      `SELECT vm_id AS vmId, name, provider, size, state, repos, started_at AS startedAt, ended_at AS endedAt, open
+      `SELECT vm_id AS vmId, name, provider, size, state, repos, hourly, machine, started_at AS startedAt, ended_at AS endedAt, open
          FROM vm_usage WHERE started_at < ?2 AND (open = 1 OR ended_at > ?1) ORDER BY started_at, id`,
       from, to,
     );
@@ -187,13 +200,17 @@ export class Usage {
     const to = Math.min(until, now);
     const intervals = this.intervals(from, to, now);
 
-    const vms = new Map<string, { name: string; provider: ProviderId; size: VmSize; awakeMs: number; asleepMs: number }>();
+    const vms = new Map<string, { name: string; provider: ProviderId; size: VmSize; machine: string | null; awakeMs: number; asleepMs: number; estimates: Estimate[] }>();
     const repos = new Map<string, { awakeMs: number; vms: Set<string> }>();
     for (const interval of intervals) {
       const length = interval.endedAt - interval.startedAt;
-      const vm = vms.get(interval.vmId) ?? { name: interval.name, provider: interval.provider, size: interval.size, awakeMs: 0, asleepMs: 0 };
+      const vm = vms.get(interval.vmId) ?? { name: interval.name, provider: interval.provider, size: interval.size, machine: null, awakeMs: 0, asleepMs: 0, estimates: [] };
       vms.set(interval.vmId, vm);
-      if (interval.state === "asleep") {
+      // The latest machine, as an AWS VM can claim another instance after its first is released.
+      vm.machine = interval.machine ?? vm.machine;
+      const asleep = interval.state === "asleep";
+      vm.estimates.push(intervalCost(interval, asleep ? 0 : length, asleep ? length : 0));
+      if (asleep) {
         vm.asleepMs += length;
         continue;
       }
@@ -207,11 +224,11 @@ export class Usage {
       }
     }
 
-    const vmUsage = [...vms].map(([vmId, vm]) => ({
+    const vmUsage = [...vms].map(([vmId, { estimates, ...vm }]) => ({
       vmId,
       ...vm,
       deleted: !this.store.vm(vmId),
-      estimate: estimate(vm.provider, vm.size, vm.awakeMs, vm.asleepMs),
+      estimate: combine(estimates),
     }));
     const providers = providerIds.flatMap((provider) => {
       const own = vmUsage.filter((vm) => vm.provider === provider);

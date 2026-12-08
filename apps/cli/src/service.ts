@@ -30,11 +30,20 @@ export function serviceAddresses(log: string) {
 interface ServiceOptions {
   host?: string;
   port: number;
+  awsProvider: boolean;
 }
 
 /** The command that runs VM Bridge: the compiled binary itself, or Bun with this script in development. */
 function command(options: ServiceOptions) {
-  return [process.execPath, ...(compiled ? [] : [Bun.main]), "run", ...(options.host ? ["--host", options.host] : []), "--port", String(options.port)];
+  return [
+    process.execPath,
+    ...(compiled ? [] : [Bun.main]),
+    "run",
+    ...(options.host ? ["--host", options.host] : []),
+    "--port",
+    String(options.port),
+    ...(options.awsProvider ? ["--enable-aws-provider"] : []),
+  ];
 }
 
 /** Variables the service needs: a PATH that finds git and tailscale, and the data directory if it was moved. */

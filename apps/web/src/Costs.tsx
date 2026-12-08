@@ -57,8 +57,10 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
   const awake = report.providers.reduce((total, provider) => total + provider.awakeMs, 0);
   const asleep = report.providers.reduce((total, provider) => total + provider.asleepMs, 0);
   const asOf = report.prices[0]?.asOf;
-  // Providers in use first, then the rest.
-  const prices = [...report.prices].sort((a, b) => Number(added.includes(b.provider)) - Number(added.includes(a.provider)));
+  // Providers in use first, then the rest. One that prices each VM on its own (AWS) has nothing to show until added.
+  const prices = [...report.prices]
+    .filter((price) => added.includes(price.provider) || vmSizes.some((size) => price.runningHourly[size] !== null))
+    .sort((a, b) => Number(added.includes(b.provider)) - Number(added.includes(a.provider)));
   const label = (id: string) => report.prices.find((price) => price.provider === id)?.label ?? id;
 
   return (
@@ -72,8 +74,9 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
           <Tile label="Asleep">{hours(asleep)}</Tile>
         </div>
         <p className="text-xs text-muted-foreground">
-          Estimate from each provider's published prices{asOf && ` as of ${day(asOf)}`}, at full use of each VM's size. Storage billed per GiB is not
-          included{report.total.partial && ", and + marks sleep time on providers that don't publish its price"}.
+          Estimate from each provider's published prices{asOf && ` as of ${day(asOf)}`}, at full use of each VM's size
+          {report.vms.some((vm) => vm.machine) && ", or from each instance's own price at AWS"}. Storage billed per GiB is not included
+          {report.total.partial && ", and + marks time without a known price"}.
           {report.prices.some((price) => price.currency === "EUR") && ` Euro prices convert at €1 = ${usd(report.eurUsd.rate)}, the European Central Bank rate of ${day(report.eurUsd.asOf)}.`}
         </p>
       </div>
@@ -119,7 +122,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
                       {vm.deleted && <Badge variant="secondary">Deleted</Badge>}
                     </>
                   ),
-                  detail: `${label(vm.provider)}, ${vm.size}, asleep ${hours(vm.asleepMs)}`,
+                  detail: `${label(vm.provider)}, ${vm.machine ?? vm.size}, asleep ${hours(vm.asleepMs)}`,
                   value: vm.awakeMs,
                   figure: `${hours(vm.awakeMs)} awake`,
                   extra: money(vm.estimate),
@@ -260,21 +263,24 @@ function PriceCard({ price, eurUsd }: { price: ProviderPricing; eurUsd: Exchange
           Prices as of {day(price.asOf)}
         </a>
       </div>
-      <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-4 gap-y-2 text-sm sm:gap-x-8">
-        <span className="text-xs text-muted-foreground">Size</span>
-        <span className="text-right text-xs text-muted-foreground">Running</span>
-        <span className="text-right text-xs text-muted-foreground">Asleep</span>
-        {vmSizes.map((size) => (
-          <div key={size} className="contents">
-            <span className="flex min-w-0 flex-col sm:flex-row sm:items-baseline sm:gap-1.5">
-              <span className="capitalize">{size}</span>
-              <span className="text-xs whitespace-nowrap text-muted-foreground">{price.machines[size]}</span>
-            </span>
-            <span className="text-right tabular-nums">{rate(price.runningHourly[size])}</span>
-            <span className={cn("text-right tabular-nums", price.asleepHourly[size] === null && "text-muted-foreground")}>{rate(price.asleepHourly[size])}</span>
-          </div>
-        ))}
-      </div>
+      {/* Providers that price each VM on its own (AWS) have no prices by size. */}
+      {vmSizes.some((size) => price.runningHourly[size] !== null) && (
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-4 gap-y-2 text-sm sm:gap-x-8">
+          <span className="text-xs text-muted-foreground">Size</span>
+          <span className="text-right text-xs text-muted-foreground">Running</span>
+          <span className="text-right text-xs text-muted-foreground">Asleep</span>
+          {vmSizes.map((size) => (
+            <div key={size} className="contents">
+              <span className="flex min-w-0 flex-col sm:flex-row sm:items-baseline sm:gap-1.5">
+                <span className="capitalize">{size}</span>
+                <span className="text-xs whitespace-nowrap text-muted-foreground">{price.machines[size]}</span>
+              </span>
+              <span className="text-right tabular-nums">{rate(price.runningHourly[size])}</span>
+              <span className={cn("text-right tabular-nums", price.asleepHourly[size] === null && "text-muted-foreground")}>{rate(price.asleepHourly[size])}</span>
+            </div>
+          ))}
+        </div>
+      )}
       <dl className="grid gap-x-4 gap-y-1.5 text-xs sm:grid-cols-[7rem_minmax(0,1fr)]">
         <dt className="text-muted-foreground">Storage</dt>
         <dd>

@@ -13,9 +13,8 @@ import {
 } from "@vmbridge/contracts";
 import { agentName } from "./gateway/agents.ts";
 import { githubName } from "./gateway/repos.ts";
-import { estimate } from "./pricing.ts";
 import type { Store, VmEvent } from "./store.ts";
-import type { Usage } from "./usage.ts";
+import { intervalCost, type Usage } from "./usage.ts";
 
 /**
  * The midnight starting each calendar day in `timeZone` that overlaps `from` to `to`.
@@ -111,7 +110,7 @@ export function analyticsReport(store: Store, usage: Usage, from: number, until:
       if (end <= start) break;
       const awakeMs = interval.state === "awake" ? end - start : 0;
       const asleepMs = interval.state === "asleep" ? end - start : 0;
-      const part = estimate(interval.provider, interval.size, awakeMs, asleepMs);
+      const part = intervalCost(interval, awakeMs, asleepMs);
       const previous = day.byProvider.get(interval.provider);
       day.byProvider.set(
         interval.provider,

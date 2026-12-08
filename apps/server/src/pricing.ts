@@ -9,8 +9,11 @@ interface Published {
   currency: Currency;
   source: string;
   asOf: string;
-  /** Per hour while running. `perSize` for flat machine prices, else per vCPU and GiB of memory of the size's machine. */
-  running: { vcpuHour: number; gibHour: number; diskGibHour?: number; diskGib?: Record<VmSize, number> } | { perSize: Record<VmSize, number> };
+  /**
+   * Per hour while running. `perSize` for flat machine prices, else per vCPU and GiB of memory of the size's machine.
+   * Null: each VM has its own price, which its driver reads (see Driver.rates) and usage records.
+   */
+  running: { vcpuHour: number; gibHour: number; diskGibHour?: number; diskGib?: Record<VmSize, number> } | { perSize: Record<VmSize, number> } | null;
   /** Per hour while VM Bridge has it asleep, before storage billed per GiB. Null: not published. */
   asleep: { perHour: number } | { gibHour: number } | { diskGibHour: number; diskGib: Record<VmSize, number> } | 0 | null;
   storageGibMonth: number | null;
@@ -37,6 +40,19 @@ const daytonaDisk = { small: 3, medium: 8, large: 10 };
 const vastDisk = { small: 40, medium: 60, large: 100 };
 
 const published: Record<ProviderId, Published> = {
+  // The user's own instances: VM Bridge reads each one's price from AWS when it wakes (see providers/aws.ts).
+  aws: {
+    currency: "USD",
+    source: "https://aws.amazon.com/ec2/pricing",
+    asOf,
+    running: null,
+    asleep: null,
+    storageGibMonth: null,
+    sleeping: "A stopped instance pays only for its disks (EBS) and any public IPv4 address it keeps.",
+    snapshots: "Not used by VM Bridge.",
+    plans: "Your AWS account's prices. VM Bridge reads each instance's on-demand or spot price, its disks and its public IPv4 address.",
+    caveat: "Costs use the price when each VM woke. Spot prices change while it runs, and data transfer is left out.",
+  },
   boat: {
     currency: "USD",
     source: "https://docs.boat.dev/pricing",
@@ -169,6 +185,7 @@ export function machine(provider: ProviderId, size: VmSize) {
 
 function runningHourly(provider: ProviderId, size: VmSize) {
   const { running } = published[provider];
+  if (running === null) return null;
   if ("perSize" in running) return running.perSize[size];
   const { vcpu, gib } = machine(provider, size);
   return vcpu * running.vcpuHour + gib * running.gibHour + (running.diskGibHour ?? 0) * (running.diskGib?.[size] ?? 0);
@@ -199,15 +216,19 @@ export function pricing(provider: ProviderId): ProviderPricing {
 const hourMs = 3_600_000;
 
 /**
- * Estimated cost of time awake and asleep on one provider and size, in US dollars. Storage billed per GiB
- * is left out: VM Bridge does not know how much each VM or snapshot holds. `partial` when time asleep has no
- * published price.
+ * Estimated cost of time awake and asleep on one provider and size at its published prices, in US dollars. Storage
+ * billed per GiB is left out: VM Bridge does not know how much each VM or snapshot holds. `partial` when time passed
+ * at a price that is not published.
  */
 export function estimate(provider: ProviderId, size: VmSize, awakeMs: number, asleepMs: number): Estimate {
-  const asleep = asleepHourly(provider, size);
+  return cost(provider, awakeMs, runningHourly(provider, size), asleepMs, asleepHourly(provider, size));
+}
+
+/** Time awake and asleep at the given rates, in US dollars. `partial` when time passed at a rate that is unknown. */
+export function cost(provider: ProviderId, awakeMs: number, running: number | null, asleepMs: number, asleep: number | null): Estimate {
   const toUsd = published[provider].currency === "EUR" ? eurUsd.rate : 1;
   return {
-    amount: ((awakeMs / hourMs) * runningHourly(provider, size) + (asleepMs / hourMs) * (asleep ?? 0)) * toUsd,
-    partial: asleep === null && asleepMs > 0,
+    amount: ((awakeMs / hourMs) * (running ?? 0) + (asleepMs / hourMs) * (asleep ?? 0)) * toUsd,
+    partial: (running === null && awakeMs > 0) || (asleep === null && asleepMs > 0),
   };
 }

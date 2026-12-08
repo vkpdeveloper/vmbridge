@@ -32,7 +32,7 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { hasScreen, providers } from "./providers/index.ts";
+import { hasScreen, providerEnabled, providers } from "./providers/index.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
@@ -303,7 +303,10 @@ export class Admin {
     }
 
     if (section === "providers") {
-      if (!id) return json(providerIds.map((provider) => this.providerInfo(provider)));
+      if (!id) {
+        const shown = providerIds.filter((provider) => providerEnabled(provider) || settings.get("providers").includes(provider));
+        return json(shown.map((provider) => this.providerInfo(provider)));
+      }
       if (!isProvider(id)) return json({ error: "Unknown provider." }, 404);
       const definition = providers[id];
       if (!action && method === "PUT") {
@@ -349,6 +352,7 @@ export class Admin {
         return json(await fleet.driver(id).options(field));
       }
       if (action === "add" && method === "POST") {
+        if (!providerEnabled(id)) throw new BadRequest(`Start VM Bridge with --enable-${id}-provider first.`);
         await this.addProvider(id);
         return json(this.providerInfo(id));
       }

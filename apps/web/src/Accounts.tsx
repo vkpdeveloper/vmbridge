@@ -12,6 +12,7 @@ import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle }
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAction } from "@/hooks/use-action";
+import { cn } from "@/lib/utils";
 import { ago, api, elapsed, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
@@ -158,6 +159,83 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
 
 const defaultOption = "__default";
 
+const instanceStates: Record<string, { label: string; dot: string }> = {
+  running: { label: "Running", dot: "bg-success" },
+  pending: { label: "Starting", dot: "bg-warning" },
+  stopping: { label: "Stopping", dot: "bg-warning" },
+  stopped: { label: "Stopped", dot: "bg-muted-foreground" },
+};
+
+const gib = (value: number) => `${Number.isInteger(value) ? value : value.toFixed(1)} GiB`;
+
+/** One choice of a multiple select, as a card. AWS instances show their machine, addresses and state. */
+function ChoiceCard({ choice, checked, onChange }: { choice: SelectOption; checked: boolean; onChange: (checked: boolean) => void }) {
+  const instance = choice.instance;
+  const state = instance && (instanceStates[instance.state] ?? { label: instance.state, dot: "bg-muted-foreground" });
+  const machine = instance && [
+    instance.type,
+    instance.vcpus && `${instance.vcpus} vCPU`,
+    instance.memoryGib && gib(instance.memoryGib),
+    instance.arch,
+    instance.diskGib && `${gib(instance.diskGib)} disk`,
+  ];
+  const addresses = instance && [
+    ["Public IP", instance.publicIp ?? (instance.state === "running" ? "None" : "Given when it starts")],
+    ["Private IP", instance.privateIp],
+    ["IPv6", instance.ipv6],
+    ["Zone", instance.zone],
+    ["ID", choice.label === choice.value ? null : choice.value],
+  ];
+  return (
+    <label className={cn("flex cursor-pointer flex-col gap-3 rounded-xl border p-4 text-sm transition-colors", checked ? "border-primary bg-primary/5" : "hover:bg-muted/40")}>
+      <span className="flex items-start gap-3">
+        <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="truncate font-medium">{choice.label}</span>
+          {machine && (
+            // Each part stays whole when the line wraps, its dot after it rather than starting the next line.
+            <span className="flex flex-wrap gap-x-1 text-xs text-muted-foreground">
+              {machine.filter(Boolean).map((part, index, parts) => (
+                <span key={index} className="whitespace-nowrap">
+                  {part}
+                  {index < parts.length - 1 && " ·"}
+                </span>
+              ))}
+            </span>
+          )}
+          {!instance && choice.detail && <span className="text-xs text-muted-foreground">{choice.detail}</span>}
+        </span>
+        {state && (
+          <span className="flex shrink-0 items-center gap-1.5 text-xs">
+            <span className={cn("size-2 rounded-full", state.dot)} />
+            {state.label}
+          </span>
+        )}
+      </span>
+      {instance && addresses && (
+        <>
+          <dl className="grid grid-cols-[5rem_minmax(0,1fr)] gap-x-3 gap-y-1 pl-7 text-xs">
+            {addresses.map(([label, value]) =>
+              value ? (
+                <span key={label} className="contents">
+                  <dt className="text-muted-foreground">{label}</dt>
+                  <dd className={cn("truncate", label === "Public IP" && !instance.publicIp ? "text-muted-foreground" : "font-mono")}>{value}</dd>
+                </span>
+              ) : null,
+            )}
+          </dl>
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-7 text-xs">
+            {instance.spot ? <Badge variant="secondary">Spot</Badge> : instance.hourly !== null && <span className="tabular-nums">On-demand ${instance.hourly < 0.1 ? instance.hourly.toFixed(4) : instance.hourly.toFixed(3)}/h</span>}
+            {instance.inUse && <Badge variant="outline">In use by a VM</Badge>}
+            {instance.runningSince && <span className="text-muted-foreground">Started {ago(instance.runningSince)}</span>}
+          </span>
+          {instance.warning && <span className="pl-7 text-xs text-warning">{instance.warning}</span>}
+        </>
+      )}
+    </label>
+  );
+}
+
 function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: (provider: ProviderInfo) => void }) {
   const [values, setValues] = useState<Record<string, string>>(provider.values);
   const [options, setOptions] = useState<Record<string, SelectOption[]>>({});
@@ -260,6 +338,32 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
           )}
           {fields.map((field) => {
             const id = `field-${provider.id}-${field.key}`;
+            if (field.kind === "select" && field.multiple) {
+              // Saved comma separated. Picked values not loaded yet still show, so they can be unpicked.
+              const picked = (values[field.key] ?? "").split(",").filter(Boolean);
+              const loaded = options[field.key] ?? [];
+              const choices = [...loaded, ...picked.filter((value) => !loaded.some((choice) => choice.value === value)).map((value): SelectOption => ({ value, label: value }))];
+              const toggle = (value: string, on: boolean) =>
+                setValues({ ...values, [field.key]: (on ? [...picked, value] : picked.filter((entry) => entry !== value)).join(",") });
+              return (
+                <Field key={field.key}>
+                  <div className="flex items-center justify-between gap-2">
+                    <FieldLabel>{field.label}</FieldLabel>
+                    <Button type="button" variant="outline" size="lg" className="h-9 px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
+                      Load
+                    </Button>
+                  </div>
+                  {choices.length > 0 && (
+                    <div className="grid gap-3 lg:grid-cols-2">
+                      {choices.map((choice) => (
+                        <ChoiceCard key={choice.value} choice={choice} checked={picked.includes(choice.value)} onChange={(on) => toggle(choice.value, on)} />
+                      ))}
+                    </div>
+                  )}
+                  {field.help && <FieldDescription>{field.help}</FieldDescription>}
+                </Field>
+              );
+            }
             if (field.kind === "select") {
               // Fixed choices need no Load, and the first stands for an unset value.
               const fixed = field.options;

@@ -78,7 +78,7 @@ describe("report", () => {
     expect(days[0]!.providers[0]!.estimate).toEqual({ amount: 2 * 0.036, partial: false });
     // boxd bills memory while paused: one hour awake, then 23 asleep.
     const boxd = pricing("boxd");
-    const boxdDay = (boxd.runningHourly.medium + 23 * boxd.asleepHourly.medium!) * eurUsd.rate;
+    const boxdDay = (boxd.runningHourly.medium! + 23 * boxd.asleepHourly.medium!) * eurUsd.rate;
     expect(days[1]!.providers[1]!.estimate.amount).toBeCloseTo(boxdDay, 6);
     // Matches what the Costs tab totals, in US dollars.
     expect(total.amount).toBeCloseTo(4 * 0.036 + boxdDay, 6);

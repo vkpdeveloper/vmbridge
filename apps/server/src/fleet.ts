@@ -471,6 +471,22 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
   }
 
+  /**
+   * Records the VM's own prices, for providers that price each VM (AWS), in the background: they can change on every
+   * wake, such as a spot price or a new public address. Usage bills intervals at them (see usage.ts).
+   */
+  private saveRates(vmId: string, driver: Driver, sandboxId: string) {
+    if (!driver.rates) return;
+    void driver
+      .rates(sandboxId)
+      .then((rates) => {
+        if (!this.store.vm(vmId)) return;
+        this.store.updateVm(vmId, rates);
+        this.emit("changed");
+      })
+      .catch((error: unknown) => this.failed("read VM prices", error, { vmId, provider: driver.id }));
+  }
+
   private async open(vmId: string, prepared: (box: Box) => void = () => {}): Promise<Backend> {
     if (this.closed) throw new Error("VM Bridge is stopping.");
     const ready = this.backend(vmId);
@@ -524,6 +540,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         }
       }
       this.boxes.set(vmId, box);
+      this.saveRates(vmId, driver, box.id);
       if (wasAsleep && !providers[vm.provider].features.keepsMemory) this.restarted.add(box);
       const woken = box;
       // A T3 server still running from before VM Bridge restarted may be in the middle of a turn: then the idle sweep restarts it later.
