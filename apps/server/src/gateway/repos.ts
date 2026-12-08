@@ -198,9 +198,10 @@ export class RemoteBranches {
   }
 
   /** T3's `vcs.listRefs` result for a project with no reachable checkout. */
-  async refs(project: ProjectRow, input: Wire) {
+  /** `branch` is the checkout's own, for a thread's worktree; a project root is on the project's branch. */
+  async refs(project: ProjectRow, input: Wire, branch = project.branch) {
     const branches = await this.branches(project.url, input.refresh === true);
-    const current = project.branch ?? branches.defaultBranch;
+    const current = branch ?? branches.defaultBranch;
     const refs: Wire[] = [];
     if (current && input.refKind !== "remote") {
       refs.push({ name: current, current: true, isDefault: current === branches.defaultBranch, worktreePath: null });
@@ -234,9 +235,9 @@ export class RemoteBranches {
   }
 
   /** A VCS status for a checkout VM Bridge cannot read right now. It never claims the tree is clean or dirty in detail. */
-  async status(project: ProjectRow, cwd: string) {
+  async status(project: ProjectRow, cwd: string, branch = project.branch) {
     const branches = await this.branches(project.url).catch(() => null);
-    const refName = project.branch ?? branches?.defaultBranch ?? null;
+    const refName = branch ?? branches?.defaultBranch ?? null;
     return {
       isRepo: true,
       hasPrimaryRemote: true,

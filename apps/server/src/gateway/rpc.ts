@@ -9,7 +9,7 @@ import { isHeldCommand } from "./held.ts";
 import type { Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
-import { projectForPath, projectRoot } from "./paths.ts";
+import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
 import { str, type Row, type Wire } from "./types.ts";
 
@@ -67,6 +67,20 @@ interface PullRequestList {
  */
 const forwardable =
   /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|preview\.(list|close|open|resize|adjust)$)/;
+/**
+ * Reads for one pull request's page. Opening it is as deliberate as opening a thread, so these wake the project's
+ * VM, which reads the host for them, instead of failing while it sleeps.
+ */
+export const pullRequestPage = new Set([
+  "pullRequests.detail",
+  "pullRequests.activity",
+  "pullRequests.reviewGuide",
+  "pullRequests.changeBreakdown",
+  "pullRequests.filesViewed",
+  "pullRequests.checks",
+  "pullRequests.threadComments",
+  "pullRequests.diffFileContents",
+]);
 /** Stands in for a T3 server's epoch in the empty tab list of a VM that is not awake. */
 const asleepEpoch = "vmbridge-asleep";
 const mutation = /\.(create|write|mutate|switch|remove|stop|forceStop|pull$|runStackedAction$|preparePullRequestThread$|publishRepository$)/i;
@@ -163,6 +177,13 @@ export class Rpc {
       },
       "orchestration.searchThreads": (call) => this.searchThreads(call),
       "pullRequests.list": (call) => this.pullRequestList(call),
+      // A refresh someone pressed drops what the awake VMs cached. A sleeping VM reads the host again when it wakes.
+      "pullRequests.invalidate": async (call) => {
+        const reference = call.payload.reference as Wire | undefined;
+        const only = reference ? this.hub.routeOrNull(reference) : null;
+        if (!reference || only) await this.awakeAnswers(call.tag, (vmId) => (!only || vmId === only ? call.payload : null));
+        this.reply(call, null);
+      },
       "pullRequests.subscribeRefreshes": (call) => this.refreshes(call),
       "pullRequests.subscribeLinkedThreadRefreshes": (call) => this.refreshes(call),
       // A project with no awake checkout has no changes to show, as its VCS status already says.
@@ -238,7 +259,14 @@ export class Rpc {
       await local(call);
       if (!call.forwarded) this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, status: "ok", durationMs: Math.round(performance.now() - started) });
     } catch (error) {
-      this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, status: "error", durationMs: Math.round(performance.now() - started) });
+      this.traffic.record({
+        kind: "rpc",
+        operation: call.tag,
+        clientId: client.clientId,
+        status: "error",
+        reason: message(error),
+        durationMs: Math.round(performance.now() - started),
+      });
       this.fail(call, error);
     }
   }
@@ -425,13 +453,23 @@ export class Rpc {
     this.reply(call, { entries });
   }
 
-  /** The project a request's `cwd` points into, when its primary VM cannot answer right now. */
+  /**
+   * The checkout a request's `cwd` points into, when no VM can answer for it right now: a project root whose primary
+   * VM is not awake, or a thread's worktree on a VM that is not.
+   */
   private unreachableProject(call: Call) {
     const cwd = str(call.payload.cwd);
-    const project = cwd ? projectForPath(cwd, this.hub.projects()) : undefined;
-    const primary = project && primaryVm(project);
-    if (!project || (primary?.checkoutPath && this.hub.fleet.backend(primary.vmId))) return undefined;
-    return { project, cwd: cwd! };
+    if (!cwd) return undefined;
+    const project = projectForPath(cwd, this.hub.projects());
+    if (project) {
+      const primary = primaryVm(project);
+      if (primary?.checkoutPath && this.hub.fleet.backend(primary.vmId)) return undefined;
+      return { project, cwd, branch: project.branch };
+    }
+    const vmId = vmForPath(cwd);
+    if (!vmId || this.hub.fleet.backend(vmId)) return undefined;
+    const checkout = this.hub.checkoutAt(cwd, vmId);
+    return checkout && { project: checkout.project, cwd, branch: checkout.branch };
   }
 
   /**
@@ -484,11 +522,11 @@ export class Rpc {
     if (!target) return this.forward(call);
     if (call.tag === "vcs.refreshBranch") return this.reply(call, null);
     if (call.tag === "vcs.refreshStatus") {
-      const local = await this.branches.status(target.project, target.cwd);
+      const local = await this.branches.status(target.project, target.cwd, target.branch);
       return this.reply(call, { ...local, hasUpstream: false, aheadCount: 0, behindCount: 0, pr: null });
     }
     try {
-      this.reply(call, await this.branches.refs(target.project, call.payload));
+      this.reply(call, await this.branches.refs(target.project, call.payload, target.branch));
     } catch (error) {
       call.client.send(
         tagged(call.id, { _tag: "GitCommandError", operation: "listRefs", command: "git ls-remote", cwd: target.cwd, detail: message(error) }),
@@ -520,8 +558,11 @@ export class Rpc {
           if (closed || serial !== generation || frame._tag === "Exit") return;
           call.client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
         });
-      } else if (current && cwd) {
-        const local = await this.branches.status(current, cwd);
+      } else if (cwd) {
+        // A thread's worktree reads as its thread's branch.
+        const checkout = current ? { project: current, branch: current.branch } : routed ? this.hub.checkoutAt(cwd, routed) : undefined;
+        if (!checkout) return;
+        const local = await this.branches.status(checkout.project, cwd, checkout.branch);
         if (closed || serial !== generation) return;
         this.chunk(call, call.tag === "subscribeVcsBranch" ? { isRepo: local.isRepo, refName: local.refName } : { _tag: "snapshot", local, remote: null });
       }
@@ -718,15 +759,19 @@ export class Rpc {
     const attachmentId = resource._tag === "attachment" ? str(resource.attachmentId) : undefined;
     const held = attachmentId ? this.hub.attachments.held(attachmentId) : undefined;
     if (held) return this.reply(call, { relativeUrl: heldAssetUrl(held), expiresAt: Date.now() + 60 * 60_000 });
-    const vmId = attachmentId ? this.hub.attachmentVm(attachmentId) : this.hub.route(call.payload);
+    const favicon = resource._tag === "project-favicon";
+    // A project not on a VM yet has a favicon VM Bridge may have kept, and no VM to route to.
+    const vmId = attachmentId ? this.hub.attachmentVm(attachmentId) : favicon ? this.hub.routeOrNull(call.payload) : this.hub.route(call.payload);
     // The client tells this error apart: a pending upload it cannot find is one to upload again.
-    if (!vmId) return call.client.send(tagged(call.id, { _tag: "AssetAttachmentNotFoundError", resource }));
-    const backend = this.hub.fleet.backend(vmId);
-    if (!backend) {
-      const cwd = resource._tag === "project-favicon" ? str(resource.cwd) : undefined;
+    if (!vmId && !favicon) return call.client.send(tagged(call.id, { _tag: "AssetAttachmentNotFoundError", resource }));
+    const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
+    if (!vmId || !backend) {
+      const cwd = favicon ? str(resource.cwd) : undefined;
       const project = cwd ? projectForPath(cwd, this.hub.projects()) : undefined;
       const icon = project ? this.hub.icons.get(project.id) : undefined;
       if (icon) return this.reply(call, { relativeUrl: iconAssetUrl(icon), expiresAt: Date.now() + 60 * 60_000 });
+      // What T3 answers for a project with no favicon: the client shows its placeholder.
+      if (favicon) return call.client.send(tagged(call.id, { _tag: "AssetProjectFaviconNotFoundError", resource }));
       throw new Error("This VM is asleep. Sending a message wakes it.");
     }
     const exit = await new Promise<Frame>((resolve, reject) => {
@@ -960,7 +1005,7 @@ export class Rpc {
       if (cached) return this.reply(call, this.hub.out(cached, vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
       if (found) return this.reply(call, found);
-      throw new Error("This VM is asleep. Sending a message wakes it.");
+      if (!pullRequestPage.has(tag)) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
 
     const release = mutating ? this.hub.fleet.lease(vmId) : () => {};

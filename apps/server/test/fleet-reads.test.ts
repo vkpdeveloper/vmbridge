@@ -1,9 +1,12 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, test } from "bun:test";
+import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
+import { T3Gateway } from "../src/gateway/http.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
+import type { RemoteBranches } from "../src/gateway/repos.ts";
 import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
@@ -16,9 +19,9 @@ const unmeasured = { get: () => null, lastDisk: () => null };
 
 /**
  * Three VMs: p1 on vm1, p2 on vm2, p3 on vm3, one thread each. p4 is on no VM yet. The test gives the fleet
- * whichever VMs are awake.
+ * whichever VMs are awake, and in `asleep` the backends sleeping ones wake to.
  */
-function setup(backends: Record<string, Backend | undefined>) {
+function setup(backends: Record<string, Backend | undefined>, asleep: Record<string, Backend> = {}, shells: Record<string, Wire> = {}) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
   for (const [index, vmId] of ["vm1", "vm2", "vm3"].entries()) {
     const n = index + 1;
@@ -29,13 +32,14 @@ function setup(backends: Record<string, Backend | undefined>) {
     store.setThreadVm(`t${n}`, vmId);
   }
   store.insertProject({ id: "p4", url: "https://github.com/acme/app4.git", branch: null, title: "app4", createdAt: 0 });
+  for (const [vmId, shell] of Object.entries(shells)) store.saveSnapshot(vmId, "shell", shell);
   const woken: string[] = [];
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends[id],
     connected: () => Object.keys(backends).filter((id) => backends[id]),
     ensure: async (id: string) => {
       woken.push(id);
-      return backends[id];
+      return backends[id] ?? asleep[id];
     },
     lease: () => () => {},
   }) as unknown as Fleet;
@@ -184,18 +188,68 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     hub.close();
   });
 
-  test("other pull request reads go to the project's VM, and a sleeping one is not woken for them", async () => {
+  test("a pull request's page is read from its project's VM, waking a sleeping one, and other reads do not wake it", async () => {
     const vm1 = fakeVm();
-    const { hub, rpc, woken } = setup({ vm1: vm1.backend });
+    const vm2 = fakeVm();
+    const { hub, rpc, woken } = setup({ vm1: vm1.backend }, { vm2: vm2.backend });
     const { sent, rpcClient } = client();
     const ref = { repository: "acme/app", number: 7 };
     await rpc.handle(rpcClient, request(1, "pullRequests.detail", { ...ref, projectId: "p1" }));
+    await rpc.handle(rpcClient, request(2, "pullRequests.activity", { ...ref, projectId: "p2" }));
     await Bun.sleep(0);
     expect(valueOf(sent, 1)).toEqual({ from: "pullRequests.detail" });
+    expect(valueOf(sent, 2)).toEqual({ from: "pullRequests.activity" });
 
-    await rpc.handle(rpcClient, request(2, "pullRequests.detail", { ...ref, projectId: "p2" }));
-    expect(JSON.stringify(exitOf(sent, 2))).toContain("This VM is asleep.");
-    expect(woken).toEqual(["vm1"]);
+    await rpc.handle(rpcClient, request(3, "pullRequests.summary", { ...ref, projectId: "p3" }));
+    expect(JSON.stringify(exitOf(sent, 3))).toContain("This VM is asleep.");
+    expect(woken).toEqual(["vm1", "vm2"]);
+    hub.close();
+  });
+
+  test("a pull request refresh reaches the awake VMs it names, and none needs to be awake", async () => {
+    const vm1 = fakeVm(() => undefined);
+    const vm2 = fakeVm(() => undefined);
+    const { hub, rpc, woken } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    const reference = { projectId: "p2", repository: "acme/app2", number: 7 };
+    await rpc.handle(rpcClient, request(1, "pullRequests.invalidate", { reference }));
+    expect(vm1.requests).toEqual([]);
+    expect(vm2.requests).toEqual([{ tag: "pullRequests.invalidate", payload: { reference } }]);
+    await rpc.handle(rpcClient, request(2, "pullRequests.invalidate", {}));
+    expect(vm1.requests).toHaveLength(1);
+    expect(vm2.requests).toHaveLength(2);
+    // p3's VM sleeps and p4 is on none: nothing to drop.
+    await rpc.handle(rpcClient, request(3, "pullRequests.invalidate", { reference: { ...reference, projectId: "p3" } }));
+    await rpc.handle(rpcClient, request(4, "pullRequests.invalidate", { reference: { ...reference, projectId: "p4" } }));
+    expect(vm2.requests).toHaveLength(2);
+    for (const id of [1, 2, 3, 4]) expect(exitOf(sent, id)._tag).toBe("Success");
+    expect(woken).toEqual([]);
+    hub.close();
+  });
+
+  test("a pull request's diff is read over HTTP from its project's VM, woken for it", async () => {
+    const asked: { path: string; body: unknown }[] = [];
+    const vm2 = {
+      http: async (path: string, init: RequestInit) => {
+        asked.push({ path, body: JSON.parse(String(init.body)) });
+        return Response.json({ files: [] });
+      },
+    } as unknown as Backend;
+    const { hub, rpc, woken } = setup({}, { vm2 });
+    const clients = new Clients(hub.store.db);
+    const gateway = new T3Gateway(hub, rpc, clients);
+    const bearer = clients.exchange(clients.createLink("Laptop").token)!;
+    const input = { projectId: "p2", repository: "acme/app2", number: 7 };
+    const response = (await gateway.fetch(
+      new Request("http://bridge/api/pull-requests/diff", { method: "POST", headers: { authorization: `Bearer ${bearer}` }, body: JSON.stringify(input) }),
+      () => null,
+      () => null,
+    ))!;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ files: [] });
+    expect(asked).toEqual([{ path: "/api/pull-requests/diff", body: input }]);
+    expect(woken).toEqual(["vm2"]);
+    gateway.close();
     hub.close();
   });
 
@@ -214,6 +268,29 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     expect(vm1.requests.at(-1)).toEqual({ tag: "review.getDiffPreview", payload: { cwd: "/workspace/app1" } });
     expect(valueOf(sent, 3)).toEqual({ from: "review.getDiffPreview" });
     expect(woken).toEqual(["vm1"]);
+    hub.close();
+  });
+
+  test("a thread's worktree on a sleeping VM reads as its thread's branch, without waking the VM", async () => {
+    const worktree = "/workspace/.vmbridge/t3/worktrees/app3/t3-abc";
+    const shell = { projects: [{ id: "p3" }], threads: [{ id: "t3", projectId: "p3", branch: "feat/x", worktreePath: worktree }] };
+    const { hub, woken } = setup({}, {}, { vm3: shell });
+    const remote = {
+      status: async (_project: unknown, cwd: string, branch: string | null) => ({ refName: branch, workingTree: { rootPath: cwd } }),
+      refs: async (_project: unknown, _input: Wire, branch: string | null) => ({ refs: [{ name: branch, current: true }] }),
+    } as unknown as RemoteBranches;
+    const rpc = new Rpc(hub, {} as never, remote, traffic, () => false);
+    const { sent, rpcClient } = client();
+    const cwd = `/vms/vm3${worktree}`;
+    await rpc.handle(rpcClient, request(1, "vcs.refreshBranch", { cwd }));
+    await rpc.handle(rpcClient, request(2, "vcs.refreshStatus", { cwd }));
+    await rpc.handle(rpcClient, request(3, "vcs.listRefs", { cwd }));
+    await rpc.handle(rpcClient, request(4, "subscribeVcsBranch", { cwd }));
+    expect(exitOf(sent, 1)).toMatchObject({ _tag: "Success", value: null });
+    expect(valueOf(sent, 2)).toMatchObject({ refName: "feat/x", workingTree: { rootPath: cwd }, pr: null });
+    expect(valueOf(sent, 3)).toEqual({ refs: [{ name: "feat/x", current: true }] });
+    expect(sent.find((frame) => frame.requestId === 4)?.values).toEqual([{ isRepo: undefined, refName: "feat/x" }]);
+    expect(woken).toEqual([]);
     hub.close();
   });
 

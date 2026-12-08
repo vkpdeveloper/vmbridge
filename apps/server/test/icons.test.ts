@@ -50,7 +50,7 @@ function setup() {
   const createUrl = async () => {
     await rpc.handle(client, { _tag: "Request", id: 1, tag: "assets.createUrl", payload: { resource: { _tag: "project-favicon", cwd: `/projects/${projectId}` } } });
     for (let tries = 0; tries < 20 && !sent.length; tries++) await Bun.sleep(0);
-    return sent.pop()!.exit as { _tag: string; value?: { relativeUrl: string } };
+    return sent.pop()!.exit as { _tag: string; value?: { relativeUrl: string }; cause?: { error?: { _tag: string } }[] };
   };
   const fetch = (path: string) => gateway.fetch(new Request(`http://bridge${path}`), () => null, () => null) as Promise<Response>;
   return { hub, createUrl, fetch, close: () => (gateway.close(), hub.close()) };
@@ -58,7 +58,8 @@ function setup() {
 
 test("a project's logo is kept while its VM is awake, and T3 clients get it while the VM sleeps", async () => {
   const { hub, createUrl, fetch, close } = setup();
-  expect((await createUrl())._tag).toBe("Failure");
+  // What T3 answers for a project without a logo, so the client shows its placeholder.
+  expect((await createUrl()).cause?.[0]?.error?._tag).toBe("AssetProjectFaviconNotFoundError");
 
   const t3 = fakeT3();
   await hub.icons.refresh(projectId, "/workspace/fikrabot", t3.backend);
@@ -78,7 +79,7 @@ test("a project's logo is kept while its VM is awake, and T3 clients get it whil
   expect(t3.state.downloads).toBe(1);
   t3.state.name = "project-favicon-missing";
   await hub.icons.refresh(projectId, "/workspace/fikrabot", t3.backend);
-  expect((await createUrl())._tag).toBe("Failure");
+  expect((await createUrl()).cause?.[0]?.error?._tag).toBe("AssetProjectFaviconNotFoundError");
   expect((await fetch(url)).status).toBe(404);
   close();
 });

@@ -51,7 +51,8 @@ interface Seen {
   failure?: string;
 }
 
-const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", previewStreamPath]);
+const pullRequestDiffPath = "/api/pull-requests/diff";
+const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", pullRequestDiffPath, previewStreamPath]);
 
 /**
  * A path as the log shows it. Ids are folded, and an upload or asset URL's token, which is what lets anyone send or
@@ -257,6 +258,7 @@ export class T3Gateway {
     }
     const thread = /^\/api\/orchestration\/threads\/([^/]+)(?:\/(bounded|history|transcript))?$/.exec(path);
     if (thread && request.method === "GET") return this.thread(decodeURIComponent(thread[1]!), thread[2], url);
+    if (path === pullRequestDiffPath && request.method === "POST") return this.pullRequestDiff(request);
     seen.failure = "not a route VM Bridge serves";
     return json({ error: "unsupported_bridge_route" }, 404);
   }
@@ -341,6 +343,24 @@ export class T3Gateway {
     }
     const upstream = await backend.http(upstreamPath, { method: request.method, headers, signal: AbortSignal.timeout(10 * 60_000) });
     return relayedAsset(upstream);
+  }
+
+  /**
+   * A pull request's diff, from the VM that has its project. It is read with the rest of the pull request's page, so it
+   * wakes that VM as they do. The answer holds the repository's own relative paths, so it is relayed unchanged.
+   */
+  private async pullRequestDiff(request: Request) {
+    const input = (await request.json()) as Wire;
+    const vmId = this.hub.route(input);
+    const backend = await this.hub.fleet.ensure(vmId);
+    const upstream = await backend.http(pullRequestDiffPath, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(this.hub.into(input, vmId)),
+      // GitHub pages a large change slowly.
+      signal: AbortSignal.timeout(2 * 60_000),
+    });
+    return new Response(upstream.body, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "application/json" } });
   }
 
   private async exchange(request: Request, seen: Seen) {
