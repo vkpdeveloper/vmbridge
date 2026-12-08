@@ -16,7 +16,7 @@ import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
-import type { Box, Driver } from "../src/providers/index.ts";
+import { providers, type Box, type Driver } from "../src/providers/index.ts";
 import { saveEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
@@ -584,6 +584,34 @@ describe("placing new threads", () => {
     const third = await fleet.place("p3");
     expect(third).not.toBe(primary);
     expect(events).toContain("create");
+  });
+
+  test("a new repository wakes a sleeping VM on the user's own machine, whatever size it would ask for", async () => {
+    const { primary, fleet, store, settings, events } = await placed();
+    const definition = providers.boxd;
+    definition.existingMachines = true;
+    try {
+      settings.set("vmSize", store.vm(primary)!.size === "large" ? "small" : "large");
+      await fleet.sleep(primary);
+      await Bun.sleep(2);
+      store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+      events.length = 0;
+      expect(await fleet.place("p2")).toBe(primary);
+      expect(events).not.toContain("create");
+    } finally {
+      delete definition.existingMachines;
+    }
+  });
+
+  test("when no new VM can be made, a new repository shares a busy one, and leaves no error card", async () => {
+    const { primary, turns, fleet, store, driver } = await placed();
+    turns.set(primary, 4);
+    driver.create = async () => {
+      throw new Error("Every AWS instance you picked is in use by a VM.");
+    };
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    expect(await fleet.place("p2")).toBe(primary);
+    expect(store.vms().map((vm) => vm.id)).toEqual([primary]);
   });
 
   test("a full repository's next thread goes to another repository's VM with room before a new VM", async () => {

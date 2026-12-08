@@ -1125,29 +1125,41 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /**
    * Gives a project another VM: one of the provider and size it asks for that has room (see `roomiest`), whichever
    * repositories it already holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
+   * When no new VM can be made, such as when every AWS instance picked is in use, it shares one of them anyway.
    */
   private async addVm(
     project: ProjectRow,
     progress: (detail: string) => void,
     target: { provider: ProviderId; size: VmSize; discardOnError?: boolean },
   ): Promise<string> {
+    const definition = providers[target.provider];
     const candidates = this.store
       .vms()
       .filter(
         (vm) =>
           vm.provider === target.provider &&
-          vm.size === target.size &&
+          // A VM on the user's own machine has no size to match: it is whatever the machine is.
+          (definition.existingMachines || vm.size === target.size) &&
           vm.state !== "gone" &&
           vm.state !== "error" &&
           vm.sandboxId &&
           !project.vms.some((entry) => entry.vmId === vm.id),
       );
-    const roomy = roomiest(candidates.map(this.load));
-    const shared = roomy && this.store.vm(roomy.vmId);
-    const definition = providers[target.provider];
-    const making = definition.existingMachines ? `Starting one of your ${definition.label} instances` : `Creating a VM on ${definition.label}`;
-    progress(shared ? `Using ${shared.name}` : making);
-    const vmId = shared ? shared.id : (await this.create(target)).id;
+    const loads = candidates.map(this.load);
+    let vmId = roomiest(loads)?.vmId;
+    if (!vmId) {
+      progress(definition.existingMachines ? `Starting one of your ${definition.label} instances` : `Creating a VM on ${definition.label}`);
+      try {
+        // With a VM to fall back to, a failed create leaves no error card behind.
+        vmId = (await this.create({ ...target, discardOnError: target.discardOnError || loads.length > 0 })).id;
+      } catch (error) {
+        // The least loaded VM there is, busy or asleep, rather than none. A spent budget refuses every VM.
+        const busy = choose(loads, false);
+        if (busy?.kind !== "use" || error instanceof BudgetReached) throw error;
+        vmId = busy.load.vmId;
+      }
+    }
+    if (candidates.some((vm) => vm.id === vmId)) progress(`Using ${this.store.vm(vmId)?.name}`);
     this.store.addProjectVm(project.id, vmId);
     this.emit("changed");
     return vmId;
