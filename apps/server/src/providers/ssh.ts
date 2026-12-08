@@ -286,7 +286,8 @@ export interface SshSandboxOptions {
 
 /**
  * The sandbox-sdk operations every SSH provider shares: commands, files and port previews, all over `transport`.
- * `raw` runs a short command of the provider's own and returns its stdout, failing on any error.
+ * `raw` runs a short command of the provider's own and returns its stdout, failing on any error with the last line
+ * it printed to stderr, where scripts such as AWS's boot script say what to fix.
  */
 export function sshSandbox({ transport, fail, machine }: SshSandboxOptions) {
   const unreachable = (id: string, stderr: string) => fail(`Could not reach ${machine} over SSH${sshReason(stderr)}`, "unavailable", id);
@@ -294,7 +295,8 @@ export function sshSandbox({ transport, fail, machine }: SshSandboxOptions) {
   async function raw(id: string, command: string, stdin?: Uint8Array) {
     const result = await transport.run(id, command, { stdin, timeoutMs: 120_000 });
     if (result.exitCode === sshFailed) throw unreachable(id, result.stderr);
-    if (result.exitCode !== 0) throw fail("Guest operation failed", "provider", id);
+    const said = result.stderr.trim().split("\n").at(-1)?.trim();
+    if (result.exitCode !== 0) throw fail(`Guest operation failed${said ? `: ${said}` : ""}`, "provider", id);
     return result.stdout;
   }
 

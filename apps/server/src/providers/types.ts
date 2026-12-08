@@ -34,7 +34,10 @@ export interface ScreenStream {
 }
 
 /** What one VM's machine costs, for providers whose VMs each have their own price (AWS). */
-export interface MachineRates {
+/** The machine a VM runs on, for providers whose VMs each run on their own (AWS). */
+export interface MachineInfo {
+  /** The machine's own name, such as an EC2 instance's Name tag. Null: it has none, and the VM keeps its name. */
+  name: string | null;
   /** Such as "t3.large, spot". */
   machine: string;
   /** USD per hour awake, or null when the price could not be read. */
@@ -76,8 +79,8 @@ export interface Driver {
    * preview. boxd's preview points the machine's one default route at the port, which would take it from T3.
    */
   preview?(box: Box, port: number): Promise<Preview>;
-  /** This VM's own prices. Absent: the provider's published prices by size (pricing.ts). */
-  rates?(sandboxId: string): Promise<MachineRates>;
+  /** This VM's own machine and prices. Absent: the provider's published prices by size (pricing.ts). */
+  machine?(sandboxId: string): Promise<MachineInfo>;
 }
 
 export interface ProviderDefinition {
@@ -91,6 +94,11 @@ export interface ProviderDefinition {
   defaultSize: VmSize;
   /** Its VMs have a desktop VM Bridge can stream to a watch link (see watch/). */
   screen?: boolean;
+  /**
+   * Its VMs run on machines the user already has (AWS): a new VM starts one instead of creating it, and deleting the VM
+   * stops the machine and frees it instead of deleting it. Sizes mean nothing, so none is asked for.
+   */
+  existingMachines?: boolean;
   /** Hidden in Accounts unless enabled when VM Bridge starts (see `providerEnabled`) or already added. */
   experimental?: boolean;
   /** It can be connected by signing in, instead of its key field (Boat, see boat-sign-in.ts). */

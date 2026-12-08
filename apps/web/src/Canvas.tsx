@@ -71,6 +71,9 @@ export const vmStates: Record<VmState, { label: string; dot: string; text: strin
   gone: { label: "Gone", dot: "bg-faint", text: "text-muted-foreground" },
 };
 
+/** A VM on a machine the user already has (AWS) is started, never created. */
+const vmState = (vm: VmInfo) => (vm.state === "provisioning" && vm.existingMachine ? vmStates.starting : vmStates[vm.state]);
+
 type Flow = {
   /** Data is moving right now. */
   flowing: boolean;
@@ -239,7 +242,7 @@ function AgentStack({ agents }: { agents: SessionAgent[] }) {
 
 function VmCard({ data }: NodeProps<VmNode>) {
   const { vm, projects, selected } = data;
-  const state = vmStates[vm.state];
+  const state = vmState(vm);
   const settling = vm.state === "provisioning" || vm.state === "starting";
   // Three rows at most, so every card keeps the height the layout spaces them by.
   const shown = projects.length > 3 ? projects.slice(0, 2) : projects;
@@ -502,8 +505,10 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
       <AlertDialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeletingId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
-            <AlertDialogDescription>{deleteWarning(overview.projects.filter((project) => deleting?.projects.includes(project.id)))}</AlertDialogDescription>
+            <AlertDialogTitle>
+              {deleting && removeLabel(deleting)} {deleting?.name}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>{deleting && deleteWarning(deleting, overview.projects.filter((project) => deleting.projects.includes(project.id)))}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -515,7 +520,7 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
                 attempt(api(`/vms/${deleting.id}`, { method: "DELETE" }));
               }}
             >
-              Delete
+              {deleting && removeLabel(deleting)}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -524,8 +529,12 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
   );
 }
 
+/** Deleting a VM on a machine the user already has (AWS) keeps the machine, so it is a release. */
+const removeLabel = (vm: VmInfo) => (vm.existingMachine ? "Release" : "Delete");
+
 /** What deleting a VM loses. It names the repositories on it, as several can share one VM. */
-function deleteWarning(projects: ProjectInfo[]) {
+function deleteWarning(vm: VmInfo, projects: ProjectInfo[]) {
+  if (vm.existingMachine) return "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads are cleared when a VM uses it again.";
   const lost = "Its disk and any work that is not pushed are lost.";
   if (projects.length === 0) return lost;
   // Two repositories with the same name, from different owners, get their owner's name too.
@@ -588,7 +597,7 @@ function CanvasMenu({
             <ContextMenuSeparator />
             <ContextMenuItem variant="destructive" onSelect={() => onDelete(target)}>
               <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.75} />
-              Delete
+              {removeLabel(target)}
             </ContextMenuItem>
           </>
         ) : (
@@ -672,25 +681,27 @@ function NewVm({ overview }: { overview: Overview }) {
               </Select>
             </Field>
           )}
-          <Field>
-            <FieldLabel htmlFor="new-vm-size">Size</FieldLabel>
-            <Select value={size} onValueChange={(value) => setSize(value as VmSize)}>
-              <SelectTrigger id="new-vm-size" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {vmSizes.map((entry) => (
-                  <SelectItem key={entry} value={entry}>
-                    <span className="capitalize">{entry}</span>
-                    <span className="text-muted-foreground">{chosen.sizes[entry]}</span>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </Field>
+          {!chosen.existingMachines && (
+            <Field>
+              <FieldLabel htmlFor="new-vm-size">Size</FieldLabel>
+              <Select value={size} onValueChange={(value) => setSize(value as VmSize)}>
+                <SelectTrigger id="new-vm-size" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {vmSizes.map((entry) => (
+                    <SelectItem key={entry} value={entry}>
+                      <span className="capitalize">{entry}</span>
+                      <span className="text-muted-foreground">{chosen.sizes[entry]}</span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          )}
           <div className="flex gap-2">
             <Button size="sm" disabled={create.busy} onClick={() => make({ provider: chosen.id, size })}>
-              Create
+              {chosen.existingMachines ? "Start" : "Create"}
             </Button>
             <Button variant="ghost" size="sm" onClick={() => setPicking(false)}>
               Cancel
@@ -829,10 +840,11 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
   const projects = overview.projects.filter((project) => vm.projects.includes(project.id));
   const awake = vm.state === "ready" || vm.state === "busy";
   const settling = vm.state === "provisioning" || vm.state === "starting";
+  const remove = removeLabel(vm);
   const rows: [string, string][] = [
     ["Provider", vm.providerLabel],
-    ["Size", vm.sizeLabel],
-    ["Sandbox", vm.sandboxId ?? "Not created"],
+    [vm.existingMachine ? "Machine" : "Size", vm.sizeLabel],
+    vm.existingMachine ? ["Instance", vm.sandboxId ?? "Not picked yet"] : ["Sandbox", vm.sandboxId ?? "Not created"],
     ["T3", vm.t3Version ?? "Not installed"],
     ["Created", ago(vm.createdAt, now)],
     ["Last activity", ago(vm.lastActivityAt, now)],
@@ -849,7 +861,7 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
         <ProviderLogo id={vm.provider} className="size-9 rounded-lg" />
         <div className="min-w-0 flex-1">
           <div className="truncate font-semibold">{vm.name}</div>
-          <Status {...vmStates[vm.state]} />
+          <Status {...vmState(vm)} />
         </div>
         <Button variant="ghost" size="icon" aria-label="Close" onClick={onClose}>
           <HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} />
@@ -923,18 +935,22 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
             <AlertDialogTrigger asChild>
               <Button variant="destructive" size="lg" className="flex-1" disabled={action.busy}>
                 <HugeiconsIcon icon={Delete02Icon} data-icon="inline-start" strokeWidth={1.75} />
-                Delete
+                {remove}
               </Button>
             </AlertDialogTrigger>
             <AlertDialogContent>
               <AlertDialogHeader>
-                <AlertDialogTitle>Delete {vm.name}?</AlertDialogTitle>
-                <AlertDialogDescription>{deleteWarning(projects)}</AlertDialogDescription>
+                <AlertDialogTitle>
+                  {remove} {vm.name}?
+                </AlertDialogTitle>
+                <AlertDialogDescription>
+                  {deleteWarning(vm, projects)}
+                </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancel</AlertDialogCancel>
                 <AlertDialogAction variant="destructive" onClick={() => void action.run(() => api(`/vms/${vm.id}`, { method: "DELETE" })).then((ok) => ok && onClose())}>
-                  Delete
+                  {remove}
                 </AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>

@@ -56,6 +56,8 @@ export interface ProviderInfo {
   /** New VMs go here unless a repository rule picks another provider. */
   isDefault: boolean;
   setup: ProviderSetup;
+  /** Its VMs run on machines the user already has (AWS), so new VMs take no size. */
+  existingMachines: boolean;
   /** The latest background failure on this provider not since put right, such as a VM or snapshot it could not delete. */
   problem: string | null;
   /** Present for providers VM Bridge can connect to by signing in (Boat), instead of pasting a key. */
@@ -316,7 +318,10 @@ export interface VmInfo {
   providerLabel: string;
   sandboxId: string | null;
   size: VmSize;
+  /** The size, or the VM's own machine where it has one, such as "t3.large, spot". */
   sizeLabel: string;
+  /** It runs on a machine the user already has (AWS): it starts rather than being created, and is freed, not deleted. */
+  existingMachine: boolean;
   state: VmState;
   error: string | null;
   createdAt: number;

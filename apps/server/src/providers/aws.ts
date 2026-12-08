@@ -6,7 +6,7 @@ import { checkoutRoot, openCodeDir, root, t3DataDir } from "../vm/runtime.ts";
 import { AwsError, awsApi, child, field, filters, items, numbered, onDemandPrice, type AwsKeys, type XmlNode } from "./aws-api.ts";
 import { sdkDriver } from "./sdk.ts";
 import { forgetHost, quote, sshDir, sshFailed, sshKey, sshProblem, sshReason, sshSandbox, sshTransport, type SshTarget, type Transport } from "./ssh.ts";
-import { required, type MachineRates, type ProviderDefinition } from "./types.ts";
+import { required, type MachineInfo, type ProviderDefinition } from "./types.ts";
 
 /**
  * AWS EC2 instances the user already has, picked in Accounts. VM Bridge never launches or terminates one: a new VM
@@ -16,7 +16,8 @@ import { required, type MachineRates, type ProviderDefinition } from "./types.ts
  * Commands, files and ports go over SSH (see ssh.ts) to the instance's public address, as the SSH user from the
  * settings. VM Bridge hands the instance its own SSH key through EC2 Instance Connect before it signs in, and keeps it
  * in the user's authorized_keys after, so no key has to be pasted. T3, OpenCode and dev servers' previews go through
- * SSH tunnels, so only port 22 has to be open, and only to the computer VM Bridge runs on.
+ * SSH tunnels, so only port 22 has to be open, and VM Bridge opens it itself to the computer it runs on and nothing
+ * else, with a security group of its own (see `openSsh`). The user's own security groups are never changed.
  */
 
 /** The tag VM Bridge marks the instances it holds with: the SDK key and labels, as JSON. */
@@ -24,6 +25,11 @@ const tagKey = "vmbridge";
 const keyLabel = "sandbox-sdk-key";
 /** How long an instance runs with no SSH connection before it stops itself, if VM Bridge goes away (see `idleScript`). */
 const idleStopMinutes = 60;
+/**
+ * VM Bridge's own security group, one in each VPC it uses. Its only inbound rule lets the computer VM Bridge runs on
+ * reach port 22, at that computer's address now, so a new address replaces the old one.
+ */
+const sshGroupName = "vmbridge-ssh";
 /** AWS bills every public IPv4 address $0.005 an hour, attached or not (aws.amazon.com/vpc/pricing). */
 const publicIpv4Hourly = 0.005;
 const hoursPerMonth = 730;
@@ -65,6 +71,9 @@ export interface Instance {
   vcpus: number | null;
   /** When it last started. */
   launchedAt: number;
+  vpcId: string | null;
+  /** Its primary network interface, whose security groups decide who reaches it. */
+  nic: { id: string; groups: { id: string; name: string }[] } | null;
 }
 
 /** The SDK key and labels in VM Bridge's tag, or null for one it did not write. */
@@ -86,7 +95,9 @@ function vcpus(cpu: XmlNode | undefined) {
 
 export function readInstance(node: XmlNode): Instance {
   const tags = Object.fromEntries(items(node, "tagSet").map((tag) => [field(tag, "key") ?? "", field(tag, "value") ?? ""]));
-  const ipv6 = items(node, "networkInterfaceSet").flatMap((nic) => items(nic, "ipv6AddressesSet").map((address) => field(address, "ipv6Address")))[0] ?? null;
+  const nics = items(node, "networkInterfaceSet");
+  const ipv6 = nics.flatMap((nic) => items(nic, "ipv6AddressesSet").map((address) => field(address, "ipv6Address")))[0] ?? null;
+  const primary = nics.find((nic) => field(child(nic, "attachment"), "deviceIndex") === "0");
   return {
     id: field(node, "instanceId") ?? "",
     name: tags.Name || null,
@@ -103,6 +114,13 @@ export function readInstance(node: XmlNode): Instance {
     vcpus: vcpus(node.children.find((entry) => entry.name === "cpuOptions")),
     platform: field(node, "platformDetails") ?? (field(node, "platform") === "windows" ? "Windows" : "Linux/UNIX"),
     launchedAt: Date.parse(field(node, "launchTime") ?? "") || 0,
+    vpcId: field(node, "vpcId"),
+    nic: primary
+      ? {
+          id: field(primary, "networkInterfaceId") ?? "",
+          groups: items(primary, "groupSet").map((group) => ({ id: field(group, "groupId") ?? "", name: field(group, "groupName") ?? "" })),
+        }
+      : null,
   };
 }
 
@@ -136,10 +154,12 @@ export interface AwsOptions extends AwsKeys {
   instances: string[];
   /** The user VM Bridge signs in as. */
   user: string;
-  /** For tests. Default: SSH (ssh.ts). */
-  transport?: Transport;
+  /** For tests, given where to sign in, as SSH is. Default: SSH (ssh.ts). */
+  transport?: (target: (id: string) => Promise<SshTarget>) => Transport;
   /** For tests. Default: VM Bridge's own key. */
   publicKey?: () => Promise<string>;
+  /** For tests. Default: this computer's public IPv4 address, from AWS's checkip service. */
+  ownAddress?: () => Promise<string>;
   /** For tests: how often to read an instance's state while waiting, and how long to wait. */
   timing?: Partial<typeof defaultTiming>;
 }
@@ -158,7 +178,7 @@ export type AwsProvider = Provider<Record<string, never>, "pause"> & {
   verify(): Promise<void>;
   /** The instances in the region, for the instance picker, with what it shows of each. */
   choices(): Promise<SelectOption[]>;
-  rates(id: string): Promise<MachineRates>;
+  machine(id: string): Promise<MachineInfo>;
 };
 
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "aws", sandboxId });
@@ -175,16 +195,21 @@ key=${quote(publicKey)}
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
 touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
 grep -qxF "$key" ~/.ssh/authorized_keys || printf '%s\\n' "$key" >> ~/.ssh/authorized_keys
-as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
-if [ ! -d ${checkoutRoot} ] || [ ! -w ${checkoutRoot} ]; then as_root mkdir -p ${checkoutRoot} && as_root chown "$(id -u):$(id -g)" ${checkoutRoot}; fi
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@" 2>/dev/null; fi; }
+# set -e lets a failure inside && pass, so each step that needs root says what to do itself.
+needs_root() { echo "VM Bridge needs $1 on the instance, and $(id -un) has no passwordless sudo. Run this there once: $2" >&2; exit 1; }
+if [ ! -d ${checkoutRoot} ] || [ ! -w ${checkoutRoot} ]; then
+  { as_root mkdir -p ${checkoutRoot} && as_root chown "$(id -u):$(id -g)" ${checkoutRoot}; } || needs_root "a ${checkoutRoot} folder it can write to" "sudo mkdir -p ${checkoutRoot} && sudo chown $(id -un): ${checkoutRoot}"
+fi
 mkdir -p /tmp/.sandbox-sdk
 ${fresh ? `rm -rf ${quote(t3DataDir)} ${quote(`${root}/t3-home`)} ${quote(openCodeDir)}\n` : ""}missing=""
 for tool in curl git pkill setsid timeout; do command -v "$tool" >/dev/null 2>&1 || missing=1; done
 if [ -n "$missing" ]; then
   if command -v apt-get >/dev/null; then
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq && as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl git procps util-linux coreutils >/dev/null
+    { as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq && as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl git procps util-linux coreutils >/dev/null; } ||
+      needs_root "curl, git, pkill, setsid and timeout" "sudo apt-get install -y curl git procps util-linux coreutils"
   elif command -v dnf >/dev/null; then
-    as_root dnf install -y -q git procps-ng util-linux coreutils >/dev/null
+    as_root dnf install -y -q git procps-ng util-linux coreutils >/dev/null || needs_root "git, pkill, setsid and timeout" "sudo dnf install -y git procps-ng util-linux coreutils"
   fi
 fi
 ${idleStop ? idleScript : "true"}`;
@@ -204,6 +229,14 @@ while sleep 60; do
 done
 EOF
 pgrep -f '[v]mbridge-idle.sh' >/dev/null || setsid nohup bash ~/.vmbridge-idle.sh >/dev/null 2>&1 < /dev/null &`;
+
+/** This computer's public IPv4 address, as AWS sees it. */
+async function checkip() {
+  const response = await fetch("https://checkip.amazonaws.com", { signal: AbortSignal.timeout(10_000) });
+  const address = (await response.text()).trim();
+  if (!response.ok || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) throw new Error("could not tell this computer's public address");
+  return address;
+}
 
 export function aws(options: AwsOptions): AwsProvider {
   const api = awsApi(options);
@@ -236,6 +269,101 @@ export function aws(options: AwsOptions): AwsProvider {
 
   /** Why the last Instance Connect key hand-over failed, by instance, for the SSH error. */
   const keyProblems = new Map<string, string>();
+  /** Why opening port 22 to this computer last failed, by instance, for the SSH error. */
+  const accessProblems = new Map<string, string>();
+  /** The address port 22 is open to on each instance, so every SSH retry does not ask AWS again. */
+  const opened = new Map<string, string>();
+
+  /** This computer's address, read again after a minute, as a laptop moves between networks. */
+  let address: { value: Promise<string>; until: number } | null = null;
+  function ownAddress() {
+    if (!address || address.until < Date.now()) {
+      const value = (options.ownAddress ?? checkip)();
+      address = { value, until: Date.now() + 60_000 };
+      value.catch(() => (address = null));
+    }
+    return address.value;
+  }
+
+  /** VM Bridge's security group in the VPC, made the first time. */
+  async function sshGroup(vpcId: string) {
+    const find = async () => items(await api.ec2("DescribeSecurityGroups", filters({ "group-name": [sshGroupName], "vpc-id": [vpcId] })), "securityGroupInfo")[0];
+    const found = await find();
+    if (found) return found;
+    await api
+      .ec2("CreateSecurityGroup", { GroupName: sshGroupName, GroupDescription: "Lets VM Bridge reach port 22 from the computer it runs on", VpcId: vpcId })
+      .catch((error: unknown) => {
+        // Made meanwhile, for another instance in the same VPC.
+        if (!(error instanceof AwsError && error.awsCode === "InvalidGroup.Duplicate")) throw error;
+      });
+    const made = await find();
+    if (!made) throw new Error(`the ${sshGroupName} security group was made but not found`);
+    return made;
+  }
+
+  /** Leaves the group one inbound rule, port 22 from `cidr`: older addresses of this computer, and anything else, go. */
+  async function allowOnly(group: XmlNode, cidr: string) {
+    const GroupId = field(group, "groupId") ?? "";
+    let present = false;
+    for (const permission of items(group, "ipPermissions")) {
+      const protocol = field(permission, "ipProtocol") ?? "";
+      const from = field(permission, "fromPort");
+      const to = field(permission, "toPort");
+      const rule = {
+        GroupId,
+        "IpPermissions.1.IpProtocol": protocol,
+        ...(from !== null ? { "IpPermissions.1.FromPort": from } : {}),
+        ...(to !== null ? { "IpPermissions.1.ToPort": to } : {}),
+      };
+      for (const range of items(permission, "ipRanges")) {
+        const value = field(range, "cidrIp") ?? "";
+        if (protocol === "tcp" && from === "22" && to === "22" && value === cidr) present = true;
+        else await api.ec2("RevokeSecurityGroupIngress", { ...rule, "IpPermissions.1.IpRanges.1.CidrIp": value });
+      }
+      for (const range of items(permission, "ipv6Ranges")) {
+        await api.ec2("RevokeSecurityGroupIngress", { ...rule, "IpPermissions.1.Ipv6Ranges.1.CidrIpv6": field(range, "cidrIpv6") ?? "" });
+      }
+    }
+    if (present) return;
+    await api
+      .ec2("AuthorizeSecurityGroupIngress", {
+        GroupId,
+        "IpPermissions.1.IpProtocol": "tcp",
+        "IpPermissions.1.FromPort": "22",
+        "IpPermissions.1.ToPort": "22",
+        "IpPermissions.1.IpRanges.1.CidrIp": cidr,
+        "IpPermissions.1.IpRanges.1.Description": "VM Bridge",
+      })
+      .catch((error: unknown) => {
+        if (!(error instanceof AwsError && error.awsCode === "InvalidPermission.Duplicate")) throw error;
+      });
+  }
+
+  /**
+   * Opens port 22 on the instance to this computer only: VM Bridge's security group allows this computer's address
+   * now and nothing else, and is added to the instance's own groups, which stay as they are.
+   */
+  async function openSsh(current: Instance) {
+    const here = await ownAddress();
+    if (opened.get(current.id) === here || !current.vpcId || !current.nic) return;
+    const group = await sshGroup(current.vpcId);
+    await allowOnly(group, `${here}/32`);
+    const groupId = field(group, "groupId") ?? "";
+    const groups = current.nic.groups.map((entry) => entry.id);
+    if (!groups.includes(groupId)) {
+      await api.ec2("ModifyNetworkInterfaceAttribute", { NetworkInterfaceId: current.nic.id, ...numbered("SecurityGroupId", [...groups, groupId]) }, current.id);
+    }
+    opened.set(current.id, here);
+  }
+
+  /** Takes VM Bridge's security group off an instance given back, unless it is the only one, which AWS requires. */
+  async function closeSsh(current: Instance) {
+    opened.delete(current.id);
+    const groups = current.nic?.groups ?? [];
+    const kept = groups.filter((entry) => entry.name !== sshGroupName);
+    if (!current.nic || kept.length === groups.length || !kept.length) return;
+    await api.ec2("ModifyNetworkInterfaceAttribute", { NetworkInterfaceId: current.nic.id, ...numbered("SecurityGroupId", kept.map((entry) => entry.id)) }, current.id);
+  }
   const targets = new Map<string, Promise<SshTarget>>();
   /** Read once per start: a stopped instance gets a new public address when it starts. */
   function target(id: string) {
@@ -245,6 +373,14 @@ export function aws(options: AwsOptions): AwsProvider {
         const current = await instance(id);
         const host = current.publicIp ?? current.ipv6 ?? current.privateIp;
         if (current.state !== "running" || !host) throw fail("The AWS instance has no address yet", "unavailable", id);
+        if (host === current.publicIp) {
+          try {
+            await openSsh(current);
+            accessProblems.delete(id);
+          } catch (error) {
+            accessProblems.set(id, error instanceof Error ? error.message : String(error));
+          }
+        }
         // The key works for 60 seconds, enough to sign in. The boot script then keeps it, so later connections need none.
         try {
           await api.sendSshKey(id, user, await publicKey());
@@ -260,7 +396,7 @@ export function aws(options: AwsOptions): AwsProvider {
     return known;
   }
 
-  const transport = options.transport ?? sshTransport(target, () => sshKey(dir), dir);
+  const transport = options.transport?.(target) ?? sshTransport(target, () => sshKey(dir), dir);
   const sandbox = sshSandbox({ transport, fail, machine: "the AWS instance" });
 
   /** Waits until SSH lets VM Bridge in, reading the address and handing over the key again on every try. */
@@ -273,10 +409,14 @@ export function aws(options: AwsOptions): AwsProvider {
       if (result.exitCode === 0) return;
       if (Date.now() > deadline) {
         const keyProblem = keyProblems.get(id);
+        const accessProblem = accessProblems.get(id);
+        const access = accessProblem
+          ? `Opening port 22 to this computer failed: ${accessProblem}. `
+          : "Check that no firewall on the instance or network ACL blocks port 22. ";
         throw fail(
-          `VM Bridge could not sign in to the AWS instance over SSH as ${user}${sshReason(result.stderr)}. ` +
-            "Check that its security group lets this computer reach port 22, that the SSH user is right, and that it has EC2 Instance Connect " +
-            `(Ubuntu and Amazon Linux do)${keyProblem ? `, which failed: ${keyProblem}` : ""}. Or add this key to ~/.ssh/authorized_keys there: ${await publicKey()}`,
+          `VM Bridge could not sign in to the AWS instance over SSH as ${user}${sshReason(result.stderr)}. ${access}` +
+            `Check that the SSH user is right, and that it has EC2 Instance Connect (Ubuntu and Amazon Linux do)${keyProblem ? `, which failed: ${keyProblem}` : ""}. ` +
+            `Or add this key to ~/.ssh/authorized_keys there: ${await publicKey()}`,
           "unavailable",
           id,
         );
@@ -293,6 +433,18 @@ export function aws(options: AwsOptions): AwsProvider {
   }
 
   /** Starts the instance if it is not running, waits for SSH, and runs the boot script. */
+  /**
+   * Instances the boot script ran on since they last started, here. One already running when VM Bridge connects, such
+   * as after a failed setup, a restart of VM Bridge or a start from the AWS console, is only connected to, not resumed,
+   * so `connect` boots it then.
+   */
+  const booted = new Set<string>();
+  async function boot(current: Instance, fresh = false) {
+    await untilSsh(current.id);
+    await sandbox.raw(current.id, bootScript(await publicKey(), fresh, await stopsOnShutdown(current)));
+    booted.add(current.id);
+  }
+
   async function start(id: string, fresh = false) {
     const deadline = Date.now() + timing.startMs;
     let current = await instance(id);
@@ -307,11 +459,11 @@ export function aws(options: AwsOptions): AwsProvider {
       await sleep(timing.pollMs);
       current = await instance(id);
     }
-    await untilSsh(id);
-    await sandbox.raw(id, bootScript(await publicKey(), fresh, await stopsOnShutdown(current)));
+    await boot(current, fresh);
   }
 
   async function stop(id: string) {
+    booted.delete(id);
     transport.close(id);
     targets.delete(id);
     const current = await instance(id);
@@ -323,6 +475,7 @@ export function aws(options: AwsOptions): AwsProvider {
 
   /** Gives an instance back: stops it unless told not to, and removes VM Bridge's tag. It is never terminated. */
   async function release(id: string, stopIt = true) {
+    booted.delete(id);
     transport.close(id);
     targets.delete(id);
     let current: Instance;
@@ -337,6 +490,8 @@ export function aws(options: AwsOptions): AwsProvider {
         if (!(error instanceof AwsError && error.awsCode === "IncorrectInstanceState")) throw error;
       });
     }
+    // Port 22 closes to this computer too. A failure leaves only this computer let in, so the release goes on.
+    await closeSsh(current).catch(() => {});
     await api.ec2("DeleteTags", { ...numbered("ResourceId", [id]), "Tag.1.Key": tagKey }, id);
     forgetHost(id, dir);
   }
@@ -500,13 +655,14 @@ export function aws(options: AwsOptions): AwsProvider {
       return choices.sort((a, b) => a.label.localeCompare(b.label));
     },
 
-    async rates(id) {
+    async machine(id) {
       const current = await instance(id);
       const [compute, disk] = await Promise.all([
         (current.spot ? spotHourly(current) : onDemandHourly(current)).catch(() => null),
         diskHourly(id).catch(() => null),
       ]);
       return {
+        name: current.name,
         machine: `${current.type}, ${current.spot ? "spot" : "on-demand"}`,
         runningHourly: compute === null ? null : compute + (disk ?? 0) + (current.publicIp ? publicIpv4Hourly : 0),
         asleepHourly: disk,
@@ -520,7 +676,11 @@ export function aws(options: AwsOptions): AwsProvider {
       return found && info(found);
     },
 
-    connect: async (id) => info(await instance(id)),
+    connect: async (id) => {
+      const current = await instance(id);
+      if (current.state === "running" && !booted.has(id)) await boot(current);
+      return info(current);
+    },
 
     list: async (labels) =>
       (await describe(filters({ "tag-key": [tagKey], "instance-state-name": usableStates })))
@@ -546,6 +706,7 @@ export const awsProvider: ProviderDefinition = {
   label: "AWS",
   website: "https://aws.amazon.com/ec2",
   experimental: true,
+  existingMachines: true,
   fields: [
     { key: "accessKeyId", label: "Access key ID", kind: "secret", required: true, placeholder: "AKIA..." },
     { key: "secretAccessKey", label: "Secret access key", kind: "secret", required: true },
@@ -556,7 +717,7 @@ export const awsProvider: ProviderDefinition = {
       kind: "select",
       multiple: true,
       required: true,
-      help: "VM Bridge starts and stops these, and never terminates them. Each VM uses one. Their security group must let this computer reach port 22.",
+      help: "VM Bridge starts and stops these, and never terminates them. Each VM uses one. VM Bridge opens SSH on them to this computer only.",
     },
     { key: "sshUser", label: "SSH user", kind: "text", required: false, placeholder: "ubuntu", help: "ec2-user on Amazon Linux." },
   ],
@@ -582,7 +743,7 @@ export const awsProvider: ProviderDefinition = {
       ...sdkDriver({ id: "aws", provider, sleep: "pause" }),
       verify: provider.verify,
       options: async (name) => (name === "instances" ? provider.choices() : []),
-      rates: provider.rates,
+      machine: provider.machine,
     };
   },
 };

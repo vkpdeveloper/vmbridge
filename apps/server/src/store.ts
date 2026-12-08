@@ -24,7 +24,7 @@ export interface VmRow {
   lastActivityAt: number | null;
   lastConnectedAt: number | null;
   lastSleptAt: number | null;
-  /** The VM's own machine and prices, from providers that price each VM (see Driver.rates). */
+  /** The VM's own machine and prices, from providers that price each VM (see Driver.machine). */
   machine: string | null;
   runningHourly: number | null;
   asleepHourly: number | null;
@@ -72,6 +72,7 @@ const vmColumns = `id, provider, sandbox_id AS sandboxId, name, size, state, err
 const projectColumns = `id, url, branch, title, created_at AS createdAt`;
 
 const vmFields = {
+  name: "name",
   sandboxId: "sandbox_id",
   state: "state",
   error: "error",

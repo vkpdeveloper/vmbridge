@@ -352,7 +352,7 @@ export const migrations = [
     FOREIGN KEY (project_id, vm_id) REFERENCES project_vms(project_id, vm_id) ON DELETE CASCADE
   );
   `,
-  // Prices of each VM's own machine, for providers that have no price per size (AWS, see Driver.rates), and the rate
+  // Prices of each VM's own machine, for providers that have no price per size (AWS, see Driver.machine), and the rate
   // each usage interval was billed at, so a later price change leaves past costs as they were.
   `
   ALTER TABLE vms ADD COLUMN machine TEXT;

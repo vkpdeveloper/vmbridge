@@ -286,6 +286,24 @@ describe("creating and deleting VMs", () => {
   });
 });
 
+describe("VMs on machines the user already has", () => {
+  test("take the machine's name and prices once it runs, and keep their own name when it has none", async () => {
+    const { fleet, store, driver } = setup();
+    const machine = { name: "dev box" as string | null, machine: "t3.large, on-demand", runningHourly: 0.1, asleepHourly: 0.01 };
+    const withMachine = Object.assign(driver, { machine: async () => machine });
+    const named = await fleet.create();
+    await fleet.ensure(named.id);
+    await until(() => store.vm(named.id)?.name === "dev box");
+    expect(store.vm(named.id)).toMatchObject({ machine: "t3.large, on-demand", runningHourly: 0.1, asleepHourly: 0.01 });
+
+    withMachine.machine = async () => ({ ...machine, name: null, machine: "t3.small, spot" });
+    const unnamed = await fleet.create();
+    await fleet.ensure(unnamed.id);
+    await until(() => store.vm(unnamed.id)?.machine === "t3.small, spot");
+    expect(store.vm(unnamed.id)?.name).toBe(unnamed.name);
+  });
+});
+
 describe("VMs VM Bridge lost track of", () => {
   const sandbox = (id: string, key: string | undefined, bridge: string): SandboxInfo => ({ id, key, labels: { "sandbox-sdk": "1", vmbridge: bridge }, state: "running", createdAt: 0 });
 

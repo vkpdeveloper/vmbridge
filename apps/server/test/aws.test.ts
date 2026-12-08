@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { awsApi, onDemandPrice, parseXml } from "../src/providers/aws-api.ts";
 import { aws, bootScript } from "../src/providers/aws.ts";
 import { providerEnabled } from "../src/providers/index.ts";
-import type { Transport } from "../src/providers/ssh.ts";
+import type { SshTarget, Transport } from "../src/providers/ssh.ts";
 
 interface FakeInstance {
   id: string;
@@ -14,7 +17,16 @@ interface FakeInstance {
   /** The type of the spot request it came from. */
   spotRequest?: "one-time" | "persistent";
   publicIp?: string;
+  /** The security groups on its primary network interface. Default: its own group, "sg-own". */
+  groups?: string[];
   tags: Record<string, string>;
+}
+
+interface FakeGroup {
+  name: string;
+  vpc: string;
+  /** Inbound rules, as protocol, ports and range. */
+  rules: { protocol: string; from: string; to: string; cidr: string }[];
 }
 
 const xml = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -34,12 +46,23 @@ function instanceXml(instance: FakeInstance) {
     <architecture>arm64</architecture>
     <cpuOptions><coreCount>2</coreCount><threadsPerCore>1</threadsPerCore></cpuOptions>
     <launchTime>2026-12-01T10:00:00.000Z</launchTime>
+    <vpcId>vpc-1</vpcId>
+    <networkInterfaceSet><item>
+      <networkInterfaceId>eni-${instance.id}</networkInterfaceId>
+      <attachment><deviceIndex>0</deviceIndex></attachment>
+      <groupSet>${(instance.groups ?? ["sg-own"]).map((id) => `<item><groupId>${id}</groupId><groupName>${id === "sg-vmbridge" ? "vmbridge-ssh" : "default"}</groupName></item>`).join("")}</groupSet>
+    </item></networkInterfaceSet>
     <tagSet>${tags.join("")}</tagSet>
   </item>`;
 }
 
-/** A fake EC2 and Price List API over `instances`. Started instances run on the next read, stopped ones stop. */
-function fakeAws(instances: FakeInstance[]) {
+const awsError = (code: string) => new Response(`<Response><Errors><Error><Code>${code}</Code><Message>${code}</Message></Error></Errors></Response>`, { status: 400 });
+
+/**
+ * A fake EC2 and Price List API over `instances` and security `groups`. Started instances run on the next read,
+ * stopped ones stop. Actions in `refused` fail as AWS does without the permission.
+ */
+function fakeAws(instances: FakeInstance[], groups = new Map<string, FakeGroup>(), refused: string[] = []) {
   const actions: { action: string; params: URLSearchParams }[] = [];
   const fetch = async (request: Request) => {
     const host = new URL(request.url).host;
@@ -56,12 +79,48 @@ function fakeAws(instances: FakeInstance[]) {
     actions.push({ action, params });
     const ids = [...params].filter(([key]) => key.startsWith("InstanceId.") || key.startsWith("ResourceId.")).map(([, value]) => value);
     const byId = (id: string) => instances.find((entry) => entry.id === id)!;
+    const filters = new Map<string, string[]>();
+    for (const [key, value] of params) {
+      const match = /^Filter\.(\d+)\.Name$/.exec(key);
+      if (match) filters.set(value, [...params].filter(([name]) => name.startsWith(`Filter.${match[1]}.Value.`)).map(([, entry]) => entry));
+    }
+    if (refused.includes(action)) return awsError("UnauthorizedOperation");
+    const rule = () => ({
+      protocol: params.get("IpPermissions.1.IpProtocol")!,
+      from: params.get("IpPermissions.1.FromPort")!,
+      to: params.get("IpPermissions.1.ToPort")!,
+      cidr: params.get("IpPermissions.1.IpRanges.1.CidrIp") ?? params.get("IpPermissions.1.Ipv6Ranges.1.CidrIpv6")!,
+    });
+    const same = (a: FakeGroup["rules"][number], b: FakeGroup["rules"][number]) => a.protocol === b.protocol && a.from === b.from && a.to === b.to && a.cidr === b.cidr;
+    if (action === "DescribeSecurityGroups") {
+      const shown = [...groups].filter(([, group]) => filters.get("group-name")!.includes(group.name) && filters.get("vpc-id")!.includes(group.vpc));
+      const permissions = (group: FakeGroup) =>
+        group.rules.map(({ protocol, from, to, cidr }) => {
+          const range = cidr.includes(":") ? `<ipv6Ranges><item><cidrIpv6>${cidr}</cidrIpv6></item></ipv6Ranges>` : `<ipRanges><item><cidrIp>${cidr}</cidrIp></item></ipRanges>`;
+          return `<item><ipProtocol>${protocol}</ipProtocol><fromPort>${from}</fromPort><toPort>${to}</toPort>${range}</item>`;
+        });
+      const answer = shown.map(([id, group]) => `<item><groupId>${id}</groupId><groupName>${group.name}</groupName><ipPermissions>${permissions(group).join("")}</ipPermissions></item>`);
+      return new Response(`<R><securityGroupInfo>${answer.join("")}</securityGroupInfo></R>`);
+    }
+    if (action === "CreateSecurityGroup") {
+      if (groups.has("sg-vmbridge")) return awsError("InvalidGroup.Duplicate");
+      groups.set("sg-vmbridge", { name: params.get("GroupName")!, vpc: params.get("VpcId")!, rules: [] });
+      return new Response("<R><groupId>sg-vmbridge</groupId></R>");
+    }
+    if (action === "AuthorizeSecurityGroupIngress") {
+      const group = groups.get(params.get("GroupId")!)!;
+      if (group.rules.some((entry) => same(entry, rule()))) return awsError("InvalidPermission.Duplicate");
+      group.rules.push(rule());
+    }
+    if (action === "RevokeSecurityGroupIngress") {
+      const group = groups.get(params.get("GroupId")!)!;
+      group.rules = group.rules.filter((entry) => !same(entry, rule()));
+    }
+    if (action === "ModifyNetworkInterfaceAttribute") {
+      const instance = instances.find((entry) => `eni-${entry.id}` === params.get("NetworkInterfaceId"))!;
+      instance.groups = [...params].filter(([key]) => key.startsWith("SecurityGroupId.")).map(([, id]) => id);
+    }
     if (action === "DescribeInstances") {
-      const filters = new Map<string, string[]>();
-      for (const [key, value] of params) {
-        const match = /^Filter\.(\d+)\.Name$/.exec(key);
-        if (match) filters.set(value, [...params].filter(([name]) => name.startsWith(`Filter.${match[1]}.Value.`)).map(([, entry]) => entry));
-      }
       const shown = instances.filter(
         (entry) =>
           (!filters.has("instance-id") || filters.get("instance-id")!.includes(entry.id)) &&
@@ -101,29 +160,37 @@ function fakeAws(instances: FakeInstance[]) {
     }
     return new Response(`<${action}Response><return>true</return></${action}Response>`);
   };
-  return { actions, fetch, done: (name: string) => actions.filter((entry) => entry.action === name).map((entry) => [...entry.params].filter(([key]) => /^(InstanceId|ResourceId)\./.test(key)).map(([, id]) => id)).flat() };
+  return { actions, groups, fetch, done: (name: string) => actions.filter((entry) => entry.action === name).map((entry) => [...entry.params].filter(([key]) => /^(InstanceId|ResourceId)\./.test(key)).map(([, id]) => id)).flat() };
 }
 
-function recordingTransport() {
+type Target = (id: string) => Promise<SshTarget>;
+
+/** Signs in as SSH would, reading where first, then answers every command with `exitCode`. */
+function recordingTransport(exitCode = 0) {
   const commands: string[] = [];
-  const transport: Transport = {
-    run: async (_id, command) => {
+  const transport = (target: Target): Transport => ({
+    run: async (id, command) => {
+      await target(id);
       commands.push(command);
-      return { exitCode: 0, stdout: new Uint8Array(), stderr: "" };
+      return { exitCode, stdout: new Uint8Array(), stderr: exitCode ? "ssh: connect to host 203.0.113.9 port 22: Operation timed out" : "" };
     },
     forward: async (_id, port) => port + 10_000,
     close: () => {},
-  };
+  });
   return { commands, transport };
 }
 
 const publicKey = async () => "ssh-ed25519 AAAAvmbridge vmbridge";
 const timing = { pollMs: 1, startMs: 1_000, sshMs: 1_000, stopMs: 1_000 };
 
+/** This computer's public address, as checkip would tell it. */
+let here = "198.51.100.7";
+const ownAddress = async () => here;
+
 function setup(instances: FakeInstance[], picked = instances.map((entry) => entry.id)) {
   const api = fakeAws(instances);
   const { commands, transport } = recordingTransport();
-  const provider = aws({ accessKeyId: "AKIAFAKE", secretAccessKey: "secret", region: "us-east-1", instances: picked, user: "ubuntu", fetch: api.fetch, transport, publicKey, timing });
+  const provider = aws({ accessKeyId: "AKIAFAKE", secretAccessKey: "secret", region: "us-east-1", instances: picked, user: "ubuntu", fetch: api.fetch, transport, publicKey, ownAddress, timing });
   return { api, commands, provider };
 }
 
@@ -171,6 +238,14 @@ describe("claiming instances", () => {
     expect((error as SandboxError).code).toBe("quota");
   });
 
+  test("an instance already running when VM Bridge connects gets the boot script once", async () => {
+    const instances: FakeInstance[] = [{ id: "i-a", state: "running", tags: { vmbridge: JSON.stringify({ ...labels, "sandbox-sdk-key": "vm-1" }) } }];
+    const { commands, provider } = setup(instances);
+    await provider.connect("i-a");
+    await provider.connect("i-a");
+    expect(commands.filter((command) => command.includes("authorized_keys"))).toHaveLength(1);
+  });
+
   test("lists and finds the instances it holds by label", async () => {
     const instances: FakeInstance[] = [
       { id: "i-a", state: "stopped", tags: { vmbridge: JSON.stringify({ ...labels, "sandbox-sdk-key": "vm-1" }) } },
@@ -198,7 +273,7 @@ describe("releasing instances", () => {
   test("an instance that was running before a failed claim is released and left running", async () => {
     const instances: FakeInstance[] = [{ id: "i-a", state: "running", tags: {} }];
     const api = fakeAws(instances);
-    const transport: Transport = { run: async () => ({ exitCode: 1, stdout: new Uint8Array(), stderr: "boom" }), forward: async (_id, port) => port, close: () => {} };
+    const { transport } = recordingTransport(1);
     const provider = aws({ accessKeyId: "a", secretAccessKey: "s", region: "us-east-1", instances: ["i-a"], user: "ubuntu", fetch: api.fetch, transport, publicKey, timing: { ...timing, sshMs: 5 } });
     await expect(provider.create({ key: "vm-1", labels })).rejects.toThrow("could not sign in");
     expect(api.done("StopInstances")).toEqual([]);
@@ -206,19 +281,63 @@ describe("releasing instances", () => {
   });
 });
 
+describe("SSH access", () => {
+  const onlyHere = (address: string) => [{ protocol: "tcp", from: "22", to: "22", cidr: `${address}/32` }];
+
+  test("opens port 22 to this computer only, with a security group of its own, and takes it off on release", async () => {
+    here = "198.51.100.7";
+    const instances: FakeInstance[] = [{ id: "i-a", state: "stopped", publicIp: "203.0.113.9", tags: {} }];
+    const { api, provider } = setup(instances);
+    await provider.create({ key: "vm-1", labels });
+    expect(api.groups.get("sg-vmbridge")).toEqual({ name: "vmbridge-ssh", vpc: "vpc-1", rules: onlyHere("198.51.100.7") });
+    // Added to the instance's own groups, which are left as they were.
+    expect(instances[0]!.groups).toEqual(["sg-own", "sg-vmbridge"]);
+    // Every SSH attempt does not ask AWS again.
+    expect(api.actions.filter((entry) => entry.action === "AuthorizeSecurityGroupIngress")).toHaveLength(1);
+    await provider.destroy("i-a");
+    expect(instances[0]!.groups).toEqual(["sg-own"]);
+  });
+
+  test("a new address of this computer replaces the old one, and anything else in the group goes", async () => {
+    here = "198.51.100.8";
+    const instances: FakeInstance[] = [{ id: "i-a", state: "stopped", publicIp: "203.0.113.9", groups: ["sg-own", "sg-vmbridge"], tags: {} }];
+    const api = fakeAws(
+      instances,
+      new Map([
+        ["sg-vmbridge", { name: "vmbridge-ssh", vpc: "vpc-1", rules: [...onlyHere("198.51.100.7"), { protocol: "tcp", from: "0", to: "65535", cidr: "0.0.0.0/0" }, { protocol: "tcp", from: "22", to: "22", cidr: "::/0" }] }],
+      ]),
+    );
+    const { transport } = recordingTransport();
+    const provider = aws({ accessKeyId: "a", secretAccessKey: "s", region: "us-east-1", instances: ["i-a"], user: "ubuntu", fetch: api.fetch, transport, publicKey, ownAddress, timing });
+    await provider.create({ key: "vm-1", labels });
+    expect(api.groups.get("sg-vmbridge")!.rules).toEqual(onlyHere("198.51.100.8"));
+    expect(api.actions.map((entry) => entry.action)).not.toContain("CreateSecurityGroup");
+    expect(api.actions.map((entry) => entry.action)).not.toContain("ModifyNetworkInterfaceAttribute");
+  });
+
+  test("when port 22 cannot be opened, VM Bridge still tries SSH and says why it failed", async () => {
+    const instances: FakeInstance[] = [{ id: "i-a", state: "running", publicIp: "203.0.113.9", tags: {} }];
+    const api = fakeAws(instances, new Map(), ["CreateSecurityGroup"]);
+    const { transport } = recordingTransport(255);
+    const provider = aws({ accessKeyId: "a", secretAccessKey: "s", region: "us-east-1", instances: ["i-a"], user: "ubuntu", fetch: api.fetch, transport, publicKey, ownAddress, timing: { ...timing, sshMs: 5 } });
+    await expect(provider.create({ key: "vm-1", labels })).rejects.toThrow("Opening port 22 to this computer failed: AWS: UnauthorizedOperation");
+  });
+});
+
 describe("prices", () => {
   test("an on-demand VM costs its type, its disks and its public address", async () => {
-    const instances: FakeInstance[] = [{ id: "i-a", state: "running", publicIp: "203.0.113.5", tags: {} }];
+    const instances: FakeInstance[] = [{ id: "i-a", state: "running", publicIp: "203.0.113.5", tags: { Name: "dev box" } }];
     const { provider } = setup(instances);
     const disk = (100 * 0.08) / 730;
-    expect(await provider.rates("i-a")).toEqual({ machine: "t3.large, on-demand", runningHourly: 0.0832 + disk + 0.005, asleepHourly: disk });
+    expect(await provider.machine("i-a")).toEqual({ name: "dev box", machine: "t3.large, on-demand", runningHourly: 0.0832 + disk + 0.005, asleepHourly: disk });
   });
 
   test("a spot VM costs the spot price", async () => {
     const instances: FakeInstance[] = [{ id: "i-a", state: "stopped", spot: true, tags: {} }];
-    const rates = await setup(instances).provider.rates("i-a");
-    expect(rates.machine).toBe("t3.large, spot");
-    expect(rates.runningHourly).toBeCloseTo(0.0312 + (100 * 0.08) / 730, 9);
+    const machine = await setup(instances).provider.machine("i-a");
+    expect(machine.name).toBeNull();
+    expect(machine.machine).toBe("t3.large, spot");
+    expect(machine.runningHourly).toBeCloseTo(0.0312 + (100 * 0.08) / 730, 9);
   });
 
   test("reads the on-demand price from a Price List product", () => {
@@ -295,6 +414,22 @@ test("the boot script runs in bash", async () => {
   const script = bootScript("ssh-ed25519 AAAA test", true, false);
   const child = Bun.spawn(["bash", "-n", "-c", script], { stderr: "pipe" });
   expect(await child.exited).toBe(0);
+});
+
+// As root, or where /workspace exists, the script would not need sudo, or would change the real folder.
+test.skipIf(process.getuid?.() === 0 || existsSync("/workspace"))("without passwordless sudo, the boot script says what to run once instead of going on", async () => {
+  const home = mkdtempSync(join(tmpdir(), "vmbridge-boot-"));
+  try {
+    mkdirSync(join(home, "bin"));
+    writeFileSync(join(home, "bin", "sudo"), "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n", { mode: 0o755 });
+    const script = join(home, "boot.sh");
+    writeFileSync(script, bootScript("ssh-ed25519 AAAA test", false, false));
+    const child = Bun.spawn(["bash", script], { env: { ...process.env, HOME: home, PATH: `${join(home, "bin")}:${process.env.PATH}` }, stderr: "pipe" });
+    expect(await child.exited).toBe(1);
+    expect(await new Response(child.stderr).text()).toContain("has no passwordless sudo. Run this there once: sudo mkdir -p /workspace && sudo chown");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("AWS can be added only when VM Bridge starts with it enabled", () => {

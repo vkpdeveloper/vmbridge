@@ -11,7 +11,7 @@ interface Published {
   asOf: string;
   /**
    * Per hour while running. `perSize` for flat machine prices, else per vCPU and GiB of memory of the size's machine.
-   * Null: each VM has its own price, which its driver reads (see Driver.rates) and usage records.
+   * Null: each VM has its own price, which its driver reads (see Driver.machine) and usage records.
    */
   running: { vcpuHour: number; gibHour: number; diskGibHour?: number; diskGib?: Record<VmSize, number> } | { perSize: Record<VmSize, number> } | null;
   /** Per hour while VM Bridge has it asleep, before storage billed per GiB. Null: not published. */
