@@ -137,6 +137,25 @@ export interface AwsInstanceChoice {
   runningSince: number | null;
   /** Why VM Bridge would not work well with it, such as a spot instance AWS cannot stop. */
   warning: string | null;
+  /** For spot instances: how AWS rates its spot capacity for the instance's type. Null when it could not be read. */
+  capacity: SpotCapacity | null;
+}
+
+/**
+ * AWS's spot placement scores, 1 to 10, for one instance type in the instance's zone and in the region's best zone.
+ * AWS scores a single type low everywhere, so only the comparison between zones means much.
+ */
+export interface SpotCapacity {
+  zone: string;
+  score: number;
+  best: { zone: string; score: number };
+}
+
+/** How likely the provider is to take a spot VM back, from what VM Bridge saw of it and AWS's spot capacity. */
+export interface SpotRisk {
+  level: "low" | "medium" | "high";
+  /** Plain sentences, most telling first. Empty when nothing points to a risk. */
+  reasons: string[];
 }
 
 /** `worker`: the address a Cloudflare Workers deploy is reached on, its workers.dev name or a custom domain. */
@@ -345,6 +364,8 @@ export interface VmInfo {
   problem: string | null;
   /** The link to watch the VM's screen live. Null for VMs without a screen; `url` is null while the link is off. */
   watchLink: { url: string | null } | null;
+  /** For VMs on spot instances: how likely the provider is to take it back. */
+  spotRisk: SpotRisk | null;
 }
 
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */

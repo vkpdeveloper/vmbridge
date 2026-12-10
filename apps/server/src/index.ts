@@ -17,6 +17,7 @@ import { openSocket } from "./bun/socket.ts";
 import { openDatabase } from "./bun/sqlite.ts";
 import { openEncryption } from "./encryption.ts";
 import { openBridge } from "./bridge.ts";
+import { notifyMac } from "./bun/notify.ts";
 import { BunNetwork } from "./bun/bridge-network.ts";
 import { localKey } from "./bun/key.ts";
 import { bridgeJobs } from "./jobs.ts";
@@ -130,6 +131,7 @@ export async function start(options: StartOptions = {}) {
     },
   });
   const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, gateway, opencode, auth, watch } = bridge;
+  if (process.platform === "darwin") fleet.on("notice", notifyMac);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;
   let listeners: Listeners<Socket>;

@@ -22,7 +22,7 @@ import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/das
 import { testAddress } from "./connection-test.ts";
 import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
-import { message, providerValues, type Fleet } from "./fleet.ts";
+import { message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
 import { keptIconHeaders, projectIcon } from "./gateway/icons.ts";
 import type { T3Gateway } from "./gateway/http.ts";
@@ -39,6 +39,7 @@ import { SkillError, type Skills } from "./skills.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
 import type { Usage } from "./usage.ts";
+import { spotRisk, spotRiskWindowMs } from "./spot-risk.ts";
 import type { Budget } from "./budget.ts";
 import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
 import type { SkillsState } from "./vm/skills.ts";
@@ -792,6 +793,12 @@ export class Admin {
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
+    // How long each VM was awake in the last week, for how likely its provider is to take it back.
+    const now = Date.now();
+    const awakeMs = new Map<string, number>();
+    for (const interval of this.deps.usage.intervals(now - spotRiskWindowMs, now, now)) {
+      if (interval.state === "awake") awakeMs.set(interval.vmId, (awakeMs.get(interval.vmId) ?? 0) + interval.endedAt - interval.startedAt);
+    }
     // A session's pull request, from its branch. The project's own branch is where pull requests go, so it is not asked.
     const pullRequestOf = (projectId: string | null, branch: string | null | undefined) => {
       const project = projects.find((entry) => entry.id === projectId);
@@ -852,6 +859,15 @@ export class Admin {
           skillsPending: this.skillsPending(vm, hasScreen(vm.provider) ? screenSkills : skills),
           problem: problems.vms.get(vm.id) ?? null,
           watchLink: this.deps.watch.info(vm),
+          spotRisk: spotRisk(
+            {
+              reclaims: store.vmEventTimes(vm.id, "reclaim", now - spotRiskWindowMs),
+              noCapacity: store.vmEventTimes(vm.id, "no_capacity", now - spotRiskWindowMs),
+              awakeMs: awakeMs.get(vm.id) ?? 0,
+            },
+            vm.spotCapacity,
+            now,
+          ),
         };
       });
     return {
@@ -902,7 +918,7 @@ export class Admin {
 
   /** Server-sent events: every traffic event, a fresh overview whenever the fleet changes, and notices to show. */
   private events(request: Request) {
-    const { traffic, fleet, hub, auth, store } = this.deps;
+    const { traffic, fleet, hub, auth } = this.deps;
     const encoder = new TextEncoder();
     let cleanup = () => {};
     let closed = false;
@@ -923,13 +939,10 @@ export class Admin {
           }, 200);
         };
         const unsubscribe = traffic.subscribe((event) => send({ type: "traffic", event }));
-        const back = (vmId: string) => {
-          const vm = store.vm(vmId);
-          if (vm) send({ type: "notice", tag: vmId, title: `${vm.name} is up`, body: "You can continue your work on it." });
-        };
+        const notice = (shown: Notice) => send({ type: "notice", ...shown });
         const heartbeat = setInterval(() => controller.enqueue(encoder.encode(": ping\n\n")), 25_000);
         fleet.on("changed", changed);
-        fleet.on("back", back);
+        fleet.on("notice", notice);
         hub.on("shell", changed);
         // The cookie was checked when the stream opened. Stop sending once that session ends.
         const unwatch = auth.watch(request, close);
@@ -940,7 +953,7 @@ export class Admin {
           unsubscribe();
           unwatch();
           fleet.off("changed", changed);
-          fleet.off("back", back);
+          fleet.off("notice", notice);
           hub.off("shell", changed);
         };
         request.signal.addEventListener("abort", close);

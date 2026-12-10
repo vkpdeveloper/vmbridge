@@ -1,23 +1,32 @@
 import { SandboxError, type Preview, type SandboxBase } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
-import type { ProviderFeatures, ProviderField, ProviderId, SelectOption, VmSize } from "@vmbridge/contracts";
+import type { ProviderFeatures, ProviderField, ProviderId, SelectOption, SpotCapacity, VmSize } from "@vmbridge/contracts";
 
 /** The provider-neutral sandbox handle: commands, files, background processes, previews. */
 export type Box = SandboxBase<unknown>;
 
 export type ProviderState = "running" | "paused" | "stopped";
 
-/** Marks a `noCapacity` error. A hint, because the sandbox SDK rebuilds errors that pass through it as plain `SandboxError`s. */
+/**
+ * Mark `noCapacity` errors, and which kind each is. Hints, because the sandbox SDK rebuilds errors that pass through
+ * it as plain `SandboxError`s, keeping only their message, code and hint.
+ */
 const noCapacityHint = "VM Bridge tries again every 2 minutes and tells you when it is up.";
+const takenBackHint = "VM Bridge connects to it once it starts again, and tells you when it is up.";
 
 /**
- * The provider has no machine for the VM right now, such as AWS with no spot capacity, but should later. The fleet keeps
+ * The provider has no machine for the VM right now, but should later: AWS with no spot capacity to start it, or
+ * `takenBack`, a spot instance AWS stopped to take its capacity back, which only AWS can start again. The fleet keeps
  * trying (see `Fleet.watchMachines`) instead of giving up on the VM.
  */
-export const noCapacity = (message: string, provider: string, sandboxId: string) =>
-  new SandboxError(message, { code: "unavailable", provider, sandboxId, retryable: true, hint: noCapacityHint });
+export const noCapacity = (message: string, provider: string, sandboxId: string, takenBack = false) =>
+  new SandboxError(message, { code: "unavailable", provider, sandboxId, retryable: true, hint: takenBack ? takenBackHint : noCapacityHint });
 
-export const isNoCapacity = (error: unknown): error is SandboxError => error instanceof SandboxError && error.hint === noCapacityHint;
+export const isNoCapacity = (error: unknown): error is SandboxError =>
+  error instanceof SandboxError && (error.hint === noCapacityHint || error.hint === takenBackHint);
+
+/** A `noCapacity` error for a machine the provider took back. */
+export const isTakenBack = (error: unknown) => error instanceof SandboxError && error.hint === takenBackHint;
 
 export interface CreateVm {
   /** VM Bridge's own VM ID, used as the provider key so a retried create finds the same sandbox. */
@@ -45,7 +54,6 @@ export interface ScreenStream {
   protocols: string[];
 }
 
-/** What one VM's machine costs, for providers whose VMs each have their own price (AWS). */
 /** The machine a VM runs on, for providers whose VMs each run on their own (AWS). */
 export interface MachineInfo {
   /** The machine's own name, such as an EC2 instance's Name tag. Null: it has none, and the VM keeps its name. */
@@ -56,6 +64,8 @@ export interface MachineInfo {
   runningHourly: number | null;
   /** USD per hour asleep, for the disk kept. */
   asleepHourly: number | null;
+  /** For spot machines, the provider's spot capacity for it. Null for others, or when it could not be read. */
+  spotCapacity: SpotCapacity | null;
 }
 
 export interface Driver {
@@ -93,6 +103,11 @@ export interface Driver {
   preview?(box: Box, port: number): Promise<Preview>;
   /** This VM's own machine and prices. Absent: the provider's published prices by size (pricing.ts). */
   machine?(sandboxId: string): Promise<MachineInfo>;
+  /**
+   * The sandboxes among `sandboxIds` the provider is about to take back, such as spot instances AWS marked for stopping,
+   * which it does two minutes ahead. Absent: the provider never does.
+   */
+  reclaiming?(sandboxIds: string[]): Promise<Set<string>>;
 }
 
 export interface ProviderDefinition {

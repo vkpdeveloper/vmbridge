@@ -1,5 +1,5 @@
 import type { Sql } from "./sql.ts";
-import type { ProviderId, VmSize, VmState } from "@vmbridge/contracts";
+import type { ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
 
@@ -28,7 +28,12 @@ export interface VmRow {
   machine: string | null;
   runningHourly: number | null;
   asleepHourly: number | null;
+  /** For VMs on spot machines, the provider's spot capacity for the machine (see `MachineInfo.spotCapacity`). */
+  spotCapacity: SpotCapacity | null;
 }
+
+/** A VM as its row holds it: the spot capacity as JSON. */
+type StoredVm = Omit<VmRow, "spotCapacity"> & { spotCapacity: string | null };
 
 /** One VM holding a project. */
 export interface ProjectVm {
@@ -67,7 +72,8 @@ export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project
 
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
-  last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly`;
+  last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
+  spot_capacity AS spotCapacity`;
 
 const projectColumns = `id, url, branch, title, created_at AS createdAt`;
 
@@ -88,6 +94,7 @@ const vmFields = {
   machine: "machine",
   runningHourly: "running_hourly",
   asleepHourly: "asleep_hourly",
+  spotCapacity: "spot_capacity",
 } as const satisfies Partial<Record<keyof VmRow, string>>;
 
 type VmUpdate = Partial<Pick<VmRow, keyof typeof vmFields>>;
@@ -109,7 +116,7 @@ export interface BaseSnapshot {
 const baseFields = { snapshot: "snapshot", stamp: "stamp", createdAt: "created_at", builder: "builder" } as const;
 
 /** `start` is a new VM's first start, `wake` a start from sleep. */
-export type VmEventKind = "create" | "start" | "wake" | "sleep" | "delete";
+export type VmEventKind = "create" | "start" | "wake" | "sleep" | "delete" | "reclaim" | "no_capacity";
 
 export interface VmEvent {
   at: number;
@@ -173,19 +180,20 @@ export class Store {
   ) {}
 
   vms(): VmRow[] {
-    return this.db.all<VmRow>(`SELECT ${vmColumns} FROM vms ORDER BY created_at`)
+    return this.db.all<StoredVm>(`SELECT ${vmColumns} FROM vms ORDER BY created_at`)
       .map((vm) => this.openVm(vm));
   }
 
   vm(id: string): VmRow | null {
-    const vm = this.db.one<VmRow>(`SELECT ${vmColumns} FROM vms WHERE id = ?`, id);
+    const vm = this.db.one<StoredVm>(`SELECT ${vmColumns} FROM vms WHERE id = ?`, id);
     return vm ? this.openVm(vm) : null;
   }
 
   /** The token for a VM's T3 server and its OpenCode password are stored encrypted. */
-  private openVm(vm: VmRow): VmRow {
+  private openVm(vm: StoredVm): VmRow {
     return {
       ...vm,
+      spotCapacity: vm.spotCapacity ? (JSON.parse(vm.spotCapacity) as SpotCapacity) : null,
       t3Token: vm.t3Token && this.encryption.open(vm.t3Token, `vm:${vm.id}:t3Token`),
       opencodePassword: vm.opencodePassword && this.encryption.open(vm.opencodePassword, `vm:${vm.id}:opencodePassword`),
     };
@@ -223,7 +231,7 @@ export class Store {
   }
 
   updateVm(id: string, update: VmUpdate) {
-    const sealed = { ...update };
+    const sealed = { ...update, ...(update.spotCapacity !== undefined && { spotCapacity: update.spotCapacity && JSON.stringify(update.spotCapacity) }) };
     if (update.t3Token) sealed.t3Token = this.encryption.seal(update.t3Token, `vm:${id}:t3Token`);
     if (update.opencodePassword) sealed.opencodePassword = this.encryption.seal(update.opencodePassword, `vm:${id}:opencodePassword`);
     const { sql, values } = assignments(vmFields, sealed);
@@ -500,6 +508,13 @@ export class Store {
     return this.db
       .all<{ ms: number }>("SELECT duration_ms AS ms FROM vm_events WHERE provider = ? AND kind = 'wake' AND duration_ms IS NOT NULL ORDER BY at DESC, id DESC LIMIT ?", provider, limit)
       .map((row) => row.ms);
+  }
+
+  /** When each of a VM's events of `kind` happened, from `from` on, oldest first. */
+  vmEventTimes(vmId: string, kind: VmEventKind, from: number): number[] {
+    return this.db
+      .all<{ at: number }>("SELECT at FROM vm_events WHERE vm_id = ? AND kind = ? AND at >= ? ORDER BY at", vmId, kind, from)
+      .map((row) => row.at);
   }
 
   vmEvents(from: number, to: number): VmEvent[] {

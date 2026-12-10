@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
 import { hasScreen, providers, type Box, type Driver } from "./providers/index.ts";
-import { isNoCapacity, type CreateVm, type SignIn } from "./providers/types.ts";
+import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
 import { busyNotice, choose, labelVcpus, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
@@ -34,9 +34,20 @@ type FleetEvents = {
   wakeFailed: [vmId: string, reason: string];
   /** A VM the provider had no machine for, or whose machine started without VM Bridge, is awake again (see `watchMachines`). */
   back: [vmId: string];
+  /** The provider takes an awake VM's machine back soon, as AWS does with a spot instance two minutes ahead (see `watchReclaims`). */
+  reclaiming: [vmId: string];
+  /** Something the user should hear about even when they are not looking, shown as a notification. */
+  notice: [notice: Notice];
   /** Anything the dashboard shows about the fleet changed. */
   changed: [];
 };
+
+/** A notification. Notices with the same `tag` replace each other. */
+export interface Notice {
+  tag: string;
+  title: string;
+  body: string;
+}
 
 export class NoProvider extends Error {
   constructor() {
@@ -163,6 +174,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly reconciling = new Map<ProviderId, Promise<void>>();
   /** VMs the provider had no machine for, such as AWS without spot capacity, and when VM Bridge last tried each. */
   private readonly waiting = new Map<string, number>();
+  /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
+  private readonly reclaimed = new Set<string>();
   private closed = false;
   readonly bases: Bases;
 
@@ -573,11 +586,21 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.traffic.record({ kind: "provider", operation: "wake VM", vmId, status: "ok", durationMs });
       // A reconnect to a VM that kept running is not a start.
       if (wasAsleep) this.store.recordVmEvent(vm, vm.lastConnectedAt === null ? "start" : "wake", durationMs);
-      if (this.waiting.delete(vmId)) this.emit("back", vmId);
+      this.reclaimed.delete(vmId);
+      if (this.waiting.delete(vmId)) {
+        this.emit("back", vmId);
+        this.emit("notice", { tag: vmId, title: `${this.store.vm(vmId)?.name ?? vm.name} is up`, body: "You can continue your work on it." });
+      }
       return backend;
     } catch (error) {
       this.failed("wake VM", error, { vmId, provider: vm.provider });
       const reason = isNoCapacity(error) ? `${error.message} ${error.hint}` : message(error);
+      // For how likely the provider is to take the VM back (see spot-risk.ts): each time it took the machine back, once,
+      // even when the warning was missed, and each time it had no machine to start, once per wait.
+      if (isTakenBack(error) && !this.reclaimed.has(vmId)) {
+        this.reclaimed.add(vmId);
+        this.store.recordVmEvent(vm, "reclaim");
+      } else if (isNoCapacity(error) && !isTakenBack(error) && !this.waiting.has(vmId)) this.store.recordVmEvent(vm, "no_capacity");
       // Kept trying by `watchMachines`. Any other failure ends the wait: a person asks again.
       if (isNoCapacity(error)) this.waiting.set(vmId, Date.now());
       else this.waiting.delete(vmId);
@@ -844,6 +867,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private markGone(vmId: string) {
     this.prepared.delete(vmId);
     this.waiting.delete(vmId);
+    this.reclaimed.delete(vmId);
     this.store.updateVm(vmId, { state: "gone", error: "The provider no longer has this VM." });
     this.store.removeVmFromProjects(vmId);
     this.emit("offline", vmId);
@@ -859,6 +883,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return this.exclusive(vmId, async () => {
       // Put to sleep, it no longer waits for a machine. The idle sweep leaves waiting VMs alone (see `waitingForMachine`).
       this.waiting.delete(vmId);
+      this.reclaimed.delete(vmId);
       const vm = this.store.vm(vmId);
       const backend = this.backends.get(vmId);
       // A checkpoint means the sandbox is already gone, such as after a failed wake put the VM back to sleep.
@@ -893,6 +918,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Whether the VM waits for its provider to have a machine for it, which `watchMachines` keeps trying. */
   waitingForMachine(vmId: string) {
     return this.waiting.has(vmId);
+  }
+
+  /**
+   * Whether the VM is unreachable because its provider has no machine for it now or took it back, as opposed to asleep:
+   * it comes back by itself (see `watchMachines`), so waking it for a message would only fail.
+   */
+  machineAway(vmId: string) {
+    return !this.backend(vmId) && (this.waiting.has(vmId) || this.reclaimed.has(vmId));
   }
 
   /**
@@ -933,6 +966,38 @@ export class Fleet extends EventEmitter<FleetEvents> {
         // Refused before it reached the provider: nothing to wait for until someone asks again.
         if (error instanceof BudgetReached) this.waiting.delete(id);
       });
+    }
+  }
+
+  /**
+   * Looks for awake VMs whose provider is about to take their machine back, as AWS does with a spot instance two minutes
+   * ahead, and tells (`reclaiming`), so their threads are saved while the machine still runs. Nothing is stopped: T3
+   * goes on with the interrupted turns once the machine is back (see `watchMachines`), which a stopped turn would not.
+   */
+  async watchReclaims() {
+    const watched = this.connected().flatMap((vmId) => {
+      const vm = this.store.vm(vmId);
+      return vm?.sandboxId && !this.reclaimed.has(vmId) && this.driver(vm.provider).reclaiming ? [{ vm, sandboxId: vm.sandboxId }] : [];
+    });
+    for (const provider of new Set(watched.map(({ vm }) => vm.provider))) {
+      const ours = watched.filter(({ vm }) => vm.provider === provider);
+      const marked = await this.driver(provider)
+        .reclaiming?.(ours.map(({ sandboxId }) => sandboxId))
+        .catch(() => new Set<string>());
+      for (const { vm, sandboxId } of ours) {
+        if (!marked?.has(sandboxId) || this.reclaimed.has(vm.id)) continue;
+        this.reclaimed.add(vm.id);
+        this.store.recordVmEvent(vm, "reclaim");
+        const label = providers[provider].label;
+        this.traffic.record({ kind: "system", operation: `${label} takes the VM back in 2 minutes, saving its threads`, vmId: vm.id, provider });
+        this.emit("reclaiming", vm.id);
+        this.emit("notice", {
+          tag: vm.id,
+          title: `${label} is taking ${vm.name} back`,
+          body: "In about 2 minutes. Its threads are saved, and its work goes on once it is back.",
+        });
+        this.emit("changed");
+      }
     }
   }
 
@@ -1054,6 +1119,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.boxes.delete(vmId);
       this.prepared.delete(vmId);
       this.waiting.delete(vmId);
+      this.reclaimed.delete(vmId);
       if (vm.sandboxId && vm.state !== "gone") await this.driver(vm.provider).destroy(vm.sandboxId);
       // A VM asleep as a checkpoint has no sandbox left, only the checkpoint.
       if (vm.checkpoint) await this.driver(vm.provider).deleteCheckpoint(vm.checkpoint);

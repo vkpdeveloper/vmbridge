@@ -187,6 +187,7 @@ export class Hub extends EventEmitter<HubEvents> {
       if (backend) void this.applyFleetSettings(vmId, backend);
       void this.replayHeld(vmId);
     });
+    fleet.on("reclaiming", (vmId) => void this.saveBeforeReclaim(vmId));
     fleet.on("offline", (vmId) => {
       if (!store.vm(vmId)) this.forget(vmId);
       this.emit("offline", vmId);
@@ -415,8 +416,23 @@ export class Hub extends EventEmitter<HubEvents> {
     this.overlay(vm.id);
     this.bump();
     this.emit("shell");
+    // Its thread, open on the saved copy, shows the message waiting (see `sleepingProjection`).
+    if (payload.type === "message.dispatch") {
+      this.traffic.record({ kind: "system", operation: "Message held until the VM is back", vmId: vm.id });
+      this.emit("wake", vm.id);
+    }
     void this.replayHeld(vm.id);
     return this.sequence;
+  }
+
+  /**
+   * Whether a message is held rather than sent: its thread's VM is away, because its provider has no machine for it or
+   * took it back (see `Fleet.machineAway`). It comes back by itself, and the message is sent then (see `sendHeld`).
+   */
+  holdsMessage(payload: Wire) {
+    const threadId = str(payload.threadId);
+    const vmId = threadId ? this.store.threadVm(threadId) : null;
+    return payload.type === "message.dispatch" && vmId !== null && this.fleet.machineAway(vmId);
   }
 
   /**
@@ -438,8 +454,22 @@ export class Hub extends EventEmitter<HubEvents> {
       const backend = this.fleet.backend(vmId);
       const held = this.store.heldCommands(vmId).find((row) => !this.answered.has(row.id));
       if (!backend || !held) return;
+      const threadId = str(held.payload.threadId);
+      const isMessage = held.payload.type === "message.dispatch";
+      // As a message sent now would fail after a setting refused for its thread (see `afterHeld`).
+      if (isMessage && threadId && this.refusedSettings.delete(threadId)) {
+        this.store.dropHeldCommand(held.id);
+        this.traffic.record({ kind: "system", operation: "replay message.dispatch", vmId, status: "error", reason: "the VM refused a change to the thread's settings sent before it, so it was dropped" });
+        continue;
+      }
       let reason = "";
-      const outcome = await backend.call<{ sequence?: number }>("orchestration.dispatchCommand", held.payload).then(
+      // A held message's files go to the VM first, as they would have when it was sent.
+      const payload = isMessage ? await this.attachments.handOver(held.payload, vmId, backend).catch((error: unknown) => ((reason = message(error)), null)) : held.payload;
+      if (!payload) {
+        this.traffic.record({ kind: "system", operation: "replay message.dispatch", vmId, status: "error", reason: `its files could not be sent, tried again later: ${reason}` });
+        return;
+      }
+      const outcome = await backend.call<{ sequence?: number }>("orchestration.dispatchCommand", payload).then(
         (result) => result?.sequence ?? 0,
         (error) => {
           reason = message(error);
@@ -1283,40 +1313,47 @@ export class Hub extends EventEmitter<HubEvents> {
     this.emit("wake", vmId);
   }
 
-  /** The cached projection of a thread on a sleeping VM, with its VM's waking notice when one is showing. */
+  /**
+   * The cached projection of a thread on a sleeping VM, with its VM's waking notice when one is showing, and a notice
+   * for each message held for the thread until its VM is back (see `holdsMessage`).
+   */
   sleepingProjection(threadId: string, vmId: string): Projection | null {
     const projection = this.store.projection<Projection>(threadId, vmId);
+    if (!projection) return projection;
     const wake = this.wakeNotices.get(vmId);
-    if (!projection || !wake) return projection;
-    const turnItems = projection.turnItems ?? [];
-    const visible = projection.visibleTurnItems ?? [];
-    const item = {
-      id: wake.id,
-      threadId,
-      type: "system_notice",
-      level: wake.failedAt ? "error" : "info",
-      status: wake.failedAt ? "failed" : "running",
-      message: wake.message,
-      runId: null,
-      nodeId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: Math.max(0, ...turnItems.map((entry) => entry.ordinal ?? 0)) + 1,
-      title: null,
-      startedAt: wake.startedAt,
-      completedAt: wake.failedAt,
-      updatedAt: wake.failedAt ?? wake.startedAt,
-    };
-    return {
-      ...projection,
-      turnItems: [...turnItems, item],
-      visibleTurnItems: [
-        ...visible,
-        { position: (visible.at(-1)?.position ?? -1) + 1, visibility: "synthetic", sourceThreadId: threadId, sourceItemId: item.id, item },
-      ],
-    };
+    const notices: Notice[] = wake
+      ? [{ id: wake.id, level: wake.failedAt ? "error" : "info", status: wake.failedAt ? "failed" : "running", message: wake.message, startedAt: wake.startedAt, completedAt: wake.failedAt }]
+      : [];
+    for (const held of this.store.heldCommands(vmId)) {
+      if (held.payload.type !== "message.dispatch" || held.payload.threadId !== threadId) continue;
+      const text = str((held.payload.message as Wire | undefined)?.text)?.trim() ?? "";
+      const at = new Date(held.createdAt).toISOString();
+      const quoted = text.length > 200 ? `${text.slice(0, 200)}...` : text;
+      const message = `Sent once the VM is back${quoted ? `: "${quoted}"` : "."}`;
+      notices.push({ id: held.id, level: "info", status: "completed", message, startedAt: at, completedAt: at });
+    }
+    if (!notices.length) return projection;
+    const turnItems = [...(projection.turnItems ?? [])];
+    const visible = [...(projection.visibleTurnItems ?? [])];
+    for (const notice of notices) {
+      const item = {
+        ...notice,
+        threadId,
+        type: "system_notice",
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: Math.max(0, ...turnItems.map((entry) => entry.ordinal ?? 0)) + 1,
+        title: null,
+        updatedAt: notice.completedAt ?? notice.startedAt,
+      };
+      turnItems.push(item);
+      visible.push({ position: (visible.at(-1)?.position ?? -1) + 1, visibility: "synthetic", sourceThreadId: threadId, sourceItemId: item.id, item });
+    }
+    return { ...projection, turnItems, visibleTurnItems: visible };
   }
 
   shellSequence(vmId: string) {
@@ -1486,20 +1523,42 @@ export class Hub extends EventEmitter<HubEvents> {
     return true;
   }
 
+  /**
+   * Keeps what a VM going away has, for while it is away: its changed threads, its branches, so the project's branch
+   * list and placement still know them, and its worktrees' files, for the "@" menu.
+   */
+  private async keepForAway(vmId: string, live: Backend, shell: Shell) {
+    const listing = this.keepFiles(vmId, shell);
+    await this.saveThreads(vmId, live, this.owned(vmId, shell), this.sleepSaveMs);
+    for (const project of this.store.projects()) {
+      if (project.vms.some((entry) => entry.vmId === vmId)) await this.readBranches(live, project.id, vmId);
+    }
+    await listing;
+  }
+
+  /**
+   * The provider takes an awake VM's machine back in a couple of minutes: keeps what a sleep would, so its threads stay
+   * readable while it is away. Its turns run on until the machine stops, and T3 goes on with them once it is back.
+   */
+  private async saveBeforeReclaim(vmId: string) {
+    const started = performance.now();
+    const backend = this.fleet.backend(vmId);
+    const shell = await backend?.json<Shell>("/api/orchestration/shell").catch(() => null);
+    if (!backend || !shell) return;
+    const status = await this.keepForAway(vmId, backend, shell).then(
+      () => "ok" as const,
+      () => "error" as const,
+    );
+    this.traffic.record({ kind: "system", operation: "Save threads before the VM is taken back", vmId, status, durationMs: Math.round(performance.now() - started) });
+  }
+
   /** Puts an idle VM to sleep, saving its changed threads first so they stay readable. */
   private async sleepVm(vmId: string, known?: Shell) {
     const shell = known ?? (await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null));
     if (!shell || hasLiveWork(shell) || this.fleet.leased(vmId)) return;
     await this.fleet
       .sleep(vmId, async (live) => {
-        // Alongside the transcripts.
-        const listing = this.keepFiles(vmId, shell);
-        await this.saveThreads(vmId, live, this.owned(vmId, shell), this.sleepSaveMs);
-        // Its branches too, so the project's branch list and placement still know them while it sleeps.
-        for (const project of this.store.projects()) {
-          if (project.vms.some((entry) => entry.vmId === vmId)) await this.readBranches(live, project.id, vmId);
-        }
-        await listing;
+        await this.keepForAway(vmId, live, shell);
         // Caching took a while: work may have started on the VM meanwhile.
         const latest = await live.json<Shell>("/api/orchestration/shell");
         if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId))) return false;
@@ -1554,6 +1613,16 @@ export class Hub extends EventEmitter<HubEvents> {
   close() {
     for (const timer of this.projectionRefreshes.values()) clearTimeout(timer);
   }
+}
+
+/** A notice shown at the end of a thread on a sleeping VM, as a T3 system notice. */
+interface Notice {
+  id: string;
+  level: "info" | "error";
+  status: "running" | "completed" | "failed";
+  message: string;
+  startedAt: string;
+  completedAt: string | null;
 }
 
 interface WakeNotice {

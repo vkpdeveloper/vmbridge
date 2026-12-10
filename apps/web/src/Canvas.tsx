@@ -71,6 +71,8 @@ export const vmStates: Record<VmState, { label: string; dot: string; text: strin
   gone: { label: "Gone", dot: "bg-faint", text: "text-muted-foreground" },
 };
 
+const riskLevels = { low: "Low", medium: "Medium", high: "High" } as const;
+
 /** A VM on a machine the user already has (AWS) is started, never created. */
 const vmState = (vm: VmInfo) => (vm.state === "provisioning" && vm.existingMachine ? vmStates.starting : vmStates[vm.state]);
 
@@ -296,6 +298,11 @@ function VmCard({ data }: NodeProps<VmNode>) {
           <span className="flex items-center gap-1.5 text-[13px] text-destructive" title={vm.stats.memory ? `${usage(vm.stats.memory)} used` : undefined}>
             <HugeiconsIcon icon={Alert02Icon} className="size-3.5" strokeWidth={2} />
             High memory
+          </span>
+        ) : vm.spotRisk?.level === "high" ? (
+          <span className="flex items-center gap-1.5 text-[13px] text-warning" title={vm.spotRisk.reasons.join(" ")}>
+            <HugeiconsIcon icon={Alert02Icon} className="size-3.5" strokeWidth={2} />
+            Likely to stop
           </span>
         ) : vm.updatePending ? (
           <span className="text-[13px] text-muted-foreground" title={vm.state === "sleeping" ? "It gets the latest sign-ins and variables when it wakes." : "It gets the latest sign-ins and variables once nothing runs on it."}>
@@ -850,6 +857,7 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
     ["Last activity", ago(vm.lastActivityAt, now)],
   ];
   if (vm.sleepsAt) rows.push(["Sleeps", vm.sleepsAt <= now ? "Soon" : `In ${Math.ceil((vm.sleepsAt - now) / 60_000)} min`]);
+  if (vm.spotRisk) rows.push([`Chance ${vm.providerLabel} stops it`, riskLevels[vm.spotRisk.level]]);
   // A fresh reading on open. It arrives through the overview, and the server never wakes a VM for it.
   useEffect(() => {
     if (awake) void api(`/vms/${vm.id}/stats`).catch(() => {});
@@ -877,6 +885,9 @@ function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overv
             </div>
           ))}
         </dl>
+        {vm.spotRisk && vm.spotRisk.reasons.length > 0 && (
+          <p className={cn("rounded-lg border p-3 text-[13px]", vm.spotRisk.level === "high" ? "border-warning/40 bg-warning/10" : "text-muted-foreground")}>{vm.spotRisk.reasons.join(" ")}</p>
+        )}
         {vm.error && <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-[13px] text-destructive">{vm.error}</p>}
         {vm.state !== "error" && vm.problem && (
           <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-[13px] text-destructive">{vm.problem}</p>

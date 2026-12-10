@@ -6,7 +6,7 @@ import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { awsApi, onDemandPrice, parseXml } from "../src/providers/aws-api.ts";
 import { aws, bootScript } from "../src/providers/aws.ts";
 import { sdkDriver } from "../src/providers/sdk.ts";
-import { isNoCapacity } from "../src/providers/types.ts";
+import { isNoCapacity, isTakenBack } from "../src/providers/types.ts";
 import { providerEnabled } from "../src/providers/index.ts";
 import type { SshTarget, Transport } from "../src/providers/ssh.ts";
 
@@ -18,6 +18,8 @@ interface FakeInstance {
   spot?: boolean;
   /** The type of the spot request it came from. */
   spotRequest?: "one-time" | "persistent";
+  /** Its spot request's status code. Default: fulfilled. */
+  spotStatus?: string;
   publicIp?: string;
   /** When it last started, which EC2 moves on every start. */
   launchTime?: string;
@@ -159,8 +161,20 @@ function fakeAws(instances: FakeInstance[], groups = new Map<string, FakeGroup>(
       return new Response("<R><instanceTypeSet><item><instanceType>t3.large</instanceType><vCpuInfo><defaultVCpus>2</defaultVCpus></vCpuInfo><memoryInfo><sizeInMiB>8192</sizeInMiB></memoryInfo></item></instanceTypeSet></R>");
     }
     if (action === "DescribeSpotInstanceRequests") {
-      const requests = instances.filter((entry) => entry.spotRequest).map((entry) => `<item><spotInstanceRequestId>sir-${entry.id}</spotInstanceRequestId><type>${entry.spotRequest}</type></item>`);
+      const requests = instances
+        .filter((entry) => entry.spotRequest && (!filters.has("instance-id") || filters.get("instance-id")!.includes(entry.id)))
+        .map(
+          (entry) =>
+            `<item><spotInstanceRequestId>sir-${entry.id}</spotInstanceRequestId><type>${entry.spotRequest}</type><status><code>${entry.spotStatus ?? "fulfilled"}</code></status><instanceId>${entry.id}</instanceId></item>`,
+        );
       return new Response(`<R><spotInstanceRequestSet>${requests.join("")}</spotInstanceRequestSet></R>`);
+    }
+    // Zone IDs are the account's own: here us-east-1a is use1-az4, and AWS has less spot capacity there than in us-east-1b.
+    if (action === "DescribeAvailabilityZones") {
+      return new Response("<R><availabilityZoneInfo><item><zoneName>us-east-1a</zoneName><zoneId>use1-az4</zoneId></item><item><zoneName>us-east-1b</zoneName><zoneId>use1-az6</zoneId></item></availabilityZoneInfo></R>");
+    }
+    if (action === "GetSpotPlacementScores") {
+      return new Response("<R><spotPlacementScoreSet><item><availabilityZoneId>use1-az6</availabilityZoneId><score>3</score></item><item><availabilityZoneId>use1-az4</availabilityZoneId><score>1</score></item></spotPlacementScoreSet></R>");
     }
     if (action === "DescribeSpotPriceHistory") {
       return new Response("<R><spotPriceHistorySet><item><spotPrice>0.031200</spotPrice></item></spotPriceHistorySet></R>");
@@ -280,14 +294,29 @@ describe("spot capacity", () => {
     const { api, provider } = setup(instances);
     const driver = sdkDriver({ id: "aws", provider, sleep: "pause" });
     const wake = () => driver.wake({ key: "vm-1", size: "medium", labels, ports: [], sandboxId: "i-a", checkpoint: null }).catch((error: unknown) => error);
-    for (const code of ["InsufficientInstanceCapacity", "IncorrectSpotRequestState"]) {
+    for (const [code, takenBack] of [["InsufficientInstanceCapacity", false], ["IncorrectSpotRequestState", true]] as const) {
       api.control.startError = code;
-      expect(isNoCapacity(await wake())).toBe(true);
+      const error = await wake();
+      expect(isNoCapacity(error)).toBe(true);
+      expect(isTakenBack(error)).toBe(takenBack);
     }
     api.control.startError = "UnauthorizedOperation";
     expect(isNoCapacity(await wake())).toBe(false);
     api.control.startError = null;
     expect(await wake()).toMatchObject({ id: "i-a" });
+  });
+
+  test("tells which instances AWS is about to take back, from their spot requests' status", async () => {
+    const instances: FakeInstance[] = [
+      { id: "i-a", state: "running", spot: true, spotRequest: "persistent", spotStatus: "marked-for-stop", tags: {} },
+      { id: "i-b", state: "running", spot: true, spotRequest: "persistent", tags: {} },
+      { id: "i-c", state: "running", spot: true, spotRequest: "one-time", spotStatus: "instance-terminated-no-capacity", tags: {} },
+      { id: "i-d", state: "running", spot: true, spotRequest: "persistent", spotStatus: "marked-for-stop", tags: {} },
+    ];
+    const { provider } = setup(instances);
+    // Only the instances asked about: i-d is another VM Bridge's, or none's.
+    expect(await provider.reclaiming(["i-a", "i-b", "i-c"])).toEqual(new Set(["i-a", "i-c"]));
+    expect(await provider.reclaiming([])).toEqual(new Set());
   });
 
   test("an instance AWS stopped and started again on its own is set up again at its new address", async () => {
@@ -404,7 +433,7 @@ describe("prices", () => {
     const instances: FakeInstance[] = [{ id: "i-a", state: "running", publicIp: "203.0.113.5", tags: { Name: "dev box" } }];
     const { provider } = setup(instances);
     const disk = (100 * 0.08) / 730;
-    expect(await provider.machine("i-a")).toEqual({ name: "dev box", machine: "t3.large, on-demand", runningHourly: 0.0832 + disk + 0.005, asleepHourly: disk });
+    expect(await provider.machine("i-a")).toEqual({ name: "dev box", machine: "t3.large, on-demand", runningHourly: 0.0832 + disk + 0.005, asleepHourly: disk, spotCapacity: null });
   });
 
   test("a spot VM costs the spot price", async () => {
@@ -413,6 +442,8 @@ describe("prices", () => {
     expect(machine.name).toBeNull();
     expect(machine.machine).toBe("t3.large, spot");
     expect(machine.runningHourly).toBeCloseTo(0.0312 + (100 * 0.08) / 730, 9);
+    // Its zone, by the account's own zone IDs, beside the region's best.
+    expect(machine.spotCapacity).toEqual({ zone: "us-east-1a", score: 1, best: { zone: "us-east-1b", score: 3 } });
   });
 
   test("reads the on-demand price from a Price List product", () => {
@@ -448,9 +479,11 @@ describe("instance picker", () => {
       inUse: true,
       runningSince: Date.parse("2026-12-01T10:00:00.000Z"),
       warning: null,
+      capacity: null,
     });
-    // Stopped, so no public IP yet, which is no reason to warn.
+    // Stopped, so no public IP yet, which is no reason to warn. Its spot capacity, beside the region's best zone.
     expect(choices[0]!.instance).toMatchObject({ spot: true, hourly: null, runningSince: null, inUse: false, publicIp: null, warning: null });
+    expect(choices[0]!.instance?.capacity).toEqual({ zone: "us-east-1a", score: 1, best: { zone: "us-east-1b", score: 3 } });
   });
 
   test("warns about a running instance with no public address", async () => {

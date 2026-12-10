@@ -361,6 +361,10 @@ export const migrations = [
   ALTER TABLE vm_usage ADD COLUMN machine TEXT;
   ALTER TABLE vm_usage ADD COLUMN hourly REAL;
   `,
+  // How AWS rates its spot capacity for each spot VM's instance, for the chance it takes the VM back (see spot-risk.ts).
+  `
+  ALTER TABLE vms ADD COLUMN spot_capacity TEXT;
+  `,
 ];
 
 /**

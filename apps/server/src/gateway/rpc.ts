@@ -978,7 +978,7 @@ export class Rpc {
     if (scheduled && (payload.schedule as Wire | undefined)?.type === "webhook") {
       throw new Error("Webhook automations need a directly reachable T3 server.");
     }
-    if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload))) {
+    if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload) || this.hub.holdsMessage(payload))) {
       this.reply(call, { sequence: this.hub.holdCommand(payload) });
       // T3 only sends visits while the user is looking at the thread. Only the open (`opened`, sent once per thread
       // every 10 minutes) wakes its VM, not the visits it repeats while they read it.

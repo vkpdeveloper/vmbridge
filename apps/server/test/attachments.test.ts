@@ -68,6 +68,7 @@ function setup(backends: Record<string, Backend | undefined>, capabilities?: Wir
       return backends[id];
     },
     lease: () => () => {},
+    machineAway: () => false,
   }) as unknown as Fleet;
   const recorded: Wire[] = [];
   const traffic = { record: (entry: Wire) => recorded.push(entry), refused: () => {} } as unknown as Traffic;

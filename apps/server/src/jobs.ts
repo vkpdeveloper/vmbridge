@@ -37,6 +37,15 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
           traffic.record({ kind: "system", operation: "watch machines", status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
     },
+    // AWS warns two minutes before it takes a spot instance back. Looking every 15 seconds leaves most of that to save in.
+    {
+      name: "watch reclaims",
+      everyMs: 15_000,
+      run: () =>
+        fleet.watchReclaims().catch((error) => {
+          traffic.record({ kind: "system", operation: "watch reclaims", status: "error", reason: error instanceof Error ? error.message : String(error) });
+        }),
+    },
     { name: "Codex sign-in refresh", everyMs: 60 * 60_000, run: () => fleet.syncCodexAuth().catch(() => {}) },
     // Hourly, so a restart never pushes it far past a day. It refreshes only a connection left unused for a day.
     {

@@ -548,6 +548,68 @@ describe("machines that stop and start without VM Bridge", () => {
     expect(events).toEqual(["wake", "wake", "wake", "wake"]);
   });
 
+  test("a VM AWS warns it takes back is told about once, saves its threads, and holds messages until it is back", async () => {
+    const { fleet, store, driver, box, t3, recorded, hub } = idleFleet();
+    fleet.reconnectPausesMs = [1, 1, 1];
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const asked: string[][] = [];
+    let marked = new Set<string>();
+    Object.assign(driver, { reclaiming: async (ids: string[]) => (asked.push(ids), marked) });
+    const notices: string[] = [];
+    fleet.on("notice", (notice) => notices.push(notice.title));
+
+    await fleet.watchReclaims();
+    expect(asked).toEqual([["sb1"]]);
+    expect(notices).toEqual([]);
+
+    marked = new Set(["sb1"]);
+    await fleet.watchReclaims();
+    await until(() => recorded.some((event) => event.operation === "Save threads before the VM is taken back"));
+    expect(recorded.find((event) => event.operation === "Save threads before the VM is taken back")?.status).toBe("ok");
+    expect(notices).toEqual([`${providers.boxd.label} is taking ${vm.name} back`]);
+    expect(store.vmEventTimes(vm.id, "reclaim", 0)).toHaveLength(1);
+    // Not asked again while AWS takes it.
+    await fleet.watchReclaims();
+    expect(asked).toHaveLength(2);
+    expect(notices).toHaveLength(1);
+
+    // AWS stops it: its messages wait instead of waking it, and nothing more counts against it once it is refused.
+    driver.wake = async () => {
+      throw noCapacity("This spot instance cannot start until AWS has capacity for it again.", "aws", "sb1", true);
+    };
+    for (const socket of t3.sockets) socket.close();
+    await until(() => fleet.machineAway(vm.id));
+    store.setThreadVm("t1", vm.id);
+    expect(hub.holdsMessage({ type: "message.dispatch", threadId: "t1" })).toBe(true);
+    expect(hub.holdsMessage({ type: "thread.settle", threadId: "t1" })).toBe(false);
+    expect(store.vmEventTimes(vm.id, "reclaim", 0)).toHaveLength(1);
+    expect(store.vmEventTimes(vm.id, "no_capacity", 0)).toEqual([]);
+
+    driver.wake = async () => box;
+    Object.assign(driver, { states: async () => new Map([["sb1", "running"]]) });
+    await fleet.watchMachines();
+    await until(() => Boolean(fleet.backend(vm.id)));
+    expect(fleet.machineAway(vm.id)).toBe(false);
+    expect(notices.at(-1)).toBe(`${vm.name} is up`);
+  });
+
+  test("a wake AWS has no capacity for counts once against the VM, however often it is tried again", async () => {
+    const { fleet, store, driver } = idleFleet();
+    Object.assign(driver, { states: async () => new Map([["sb1", "paused"]]) });
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    driver.wake = async () => {
+      throw noRoom();
+    };
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("no capacity");
+    await fleet.watchMachines(Date.now() + 2 * 60_000);
+    await fleet.watchMachines(Date.now() + 4 * 60_000);
+    await Bun.sleep(5);
+    expect(store.vmEventTimes(vm.id, "no_capacity", 0)).toHaveLength(1);
+  });
+
   test("a sleeping VM whose machine was started outside VM Bridge shows as awake, unless VM Bridge was putting it to sleep", async () => {
     const { fleet, driver, events } = idleFleet();
     let machine = "paused";

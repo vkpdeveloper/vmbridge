@@ -226,6 +226,15 @@ function ChoiceCard({ choice, checked, onChange }: { choice: SelectOption; check
           </dl>
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-7 text-xs">
             {instance.spot ? <Badge variant="secondary">Spot</Badge> : instance.hourly !== null && <span className="tabular-nums">On-demand ${instance.hourly < 0.1 ? instance.hourly.toFixed(4) : instance.hourly.toFixed(3)}/h</span>}
+            {instance.capacity && (
+              <span
+                className={cn("tabular-nums", instance.capacity.best.score > instance.capacity.score ? "text-warning" : "text-muted-foreground")}
+                title="AWS's spot placement score for this instance type, 1 to 10. AWS scores one type low everywhere, so compare zones."
+              >
+                Spot capacity {instance.capacity.score}/10
+                {instance.capacity.best.score > instance.capacity.score && `, ${instance.capacity.best.score}/10 in ${instance.capacity.best.zone}`}
+              </span>
+            )}
             {instance.inUse && <Badge variant="outline">In use by a VM</Badge>}
             {instance.runningSince && <span className="text-muted-foreground">Started {ago(instance.runningSince)}</span>}
           </span>

@@ -1,6 +1,6 @@
 import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
 import type { Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
-import type { AwsInstanceChoice, SelectOption } from "@vmbridge/contracts";
+import type { AwsInstanceChoice, SelectOption, SpotCapacity } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
 import { checkoutRoot, openCodeDir, root, t3DataDir } from "../vm/runtime.ts";
 import { AwsError, awsApi, child, field, filters, items, numbered, onDemandPrice, type AwsKeys, type XmlNode } from "./aws-api.ts";
@@ -136,18 +136,29 @@ function choiceWarning(instance: Instance, oneTimeSpot: Set<string>) {
   return null;
 }
 
-/** Prices change rarely, so each is kept a while: on-demand and disk prices for a day, spot prices for an hour. */
-const prices = new Map<string, { value: Promise<number | null>; until: number }>();
-function cachedPrice(key: string, ttlMs: number, read: () => Promise<number | null>) {
+type Kept<T> = Map<string, { value: Promise<T>; until: number }>;
+
+/** Keeps what `read` answers under `key` for `ttlMs`. A failure, such as a missing permission, is asked again next time. */
+function kept<T>(store: Kept<T>, key: string, ttlMs: number, read: () => Promise<T>) {
   const now = Date.now();
-  const cached = prices.get(key);
+  const cached = store.get(key);
   if (cached && cached.until > now) return cached.value;
   const value = read();
-  prices.set(key, { value, until: now + ttlMs });
-  // A failure, such as a missing pricing permission, is asked again next time.
-  value.catch(() => prices.delete(key));
+  store.set(key, { value, until: now + ttlMs });
+  value.catch(() => store.delete(key));
   return value;
 }
+
+/** Prices change rarely, so each is kept a while: on-demand and disk prices for a day, spot prices for an hour. */
+const prices: Kept<number | null> = new Map();
+/** Spot placement scores, by account, region and instance type. AWS limits how many new ones an account asks for a day. */
+const scores: Kept<Map<string, number>> = new Map();
+const scoreTtlMs = 6 * 3_600_000;
+/** Zone names by zone ID, by account and region: each account maps zone names to zones its own way. */
+const zoneNames: Kept<Map<string, string>> = new Map();
+
+/** Spot request states that mean AWS stops or terminates the instance in two minutes. */
+const reclaimCodes = new Set(["marked-for-stop", "marked-for-termination", "instance-terminated-no-capacity"]);
 
 export interface AwsOptions extends AwsKeys {
   /** The instance IDs VM Bridge may use, in the order picked. */
@@ -179,6 +190,8 @@ export type AwsProvider = Provider<Record<string, never>, "pause"> & {
   /** The instances in the region, for the instance picker, with what it shows of each. */
   choices(): Promise<SelectOption[]>;
   machine(id: string): Promise<MachineInfo>;
+  /** The instances among `ids` AWS marked to stop or terminate in two minutes, to take their spot capacity back. */
+  reclaiming(ids: string[]): Promise<Set<string>>;
 };
 
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "aws", sandboxId });
@@ -212,8 +225,21 @@ if [ -n "$missing" ]; then
     as_root dnf install -y -q git procps-ng util-linux coreutils >/dev/null || needs_root "git, pkill, setsid and timeout" "sudo dnf install -y git procps-ng util-linux coreutils"
   fi
 fi
+${clearGitLocks}
 ${idleStop ? idleScript : "true"}`;
 }
+
+/**
+ * Removes the lock files a git command left in a checkout when the instance stopped under it, as when AWS takes a spot
+ * instance back mid-turn: they would make every later git command there fail. Only while no git runs, and only locks
+ * over a minute old, so none in use goes.
+ */
+export const clearGitLocks = `if command -v pgrep >/dev/null && ! pgrep -x git >/dev/null; then
+  for git in ${checkoutRoot}/*/.git; do
+    [ -d "$git" ] || continue
+    find "$git" -maxdepth 6 -name '*.lock' -type f -mmin +1 -not -path '*/objects/*' -delete 2>/dev/null || true
+  done
+fi`;
 
 /**
  * Stops the instance if VM Bridge goes away, as other providers' idle timers do: VM Bridge keeps an SSH connection
@@ -472,7 +498,7 @@ export function aws(options: AwsOptions): AwsProvider {
           if (error.awsCode === "IncorrectInstanceState") return;
           if (error.awsCode === "InsufficientInstanceCapacity") throw noCapacity("AWS has no capacity for this instance right now.", "aws", id);
           // A spot instance AWS stopped to take its capacity back: only AWS can start it, once it has capacity again.
-          if (error.awsCode === "IncorrectSpotRequestState") throw noCapacity("AWS stopped this spot instance to take its capacity back and starts it again once it has some.", "aws", id);
+          if (error.awsCode === "IncorrectSpotRequestState") throw noCapacity("AWS stopped this spot instance to take its capacity back and starts it again once it has some.", "aws", id, true);
           throw error;
         });
       }
@@ -555,7 +581,7 @@ export function aws(options: AwsOptions): AwsProvider {
   const onDemandHourly = (instance: Instance) => {
     const os = priceListOs[instance.platform];
     if (!os) return Promise.resolve(null);
-    return cachedPrice(`ondemand:${region}:${instance.type}:${os}`, 24 * 3_600_000, async () =>
+    return kept(prices, `ondemand:${region}:${instance.type}:${os}`, 24 * 3_600_000, async () =>
       onDemandPrice(
         (
           await api.products({
@@ -574,7 +600,7 @@ export function aws(options: AwsOptions): AwsProvider {
 
   /** The spot price now for the instance's type in its zone, which is what a spot instance pays while it runs. */
   const spotHourly = (instance: Instance) =>
-    cachedPrice(`spot:${instance.zone}:${instance.type}:${instance.platform}`, 3_600_000, async () => {
+    kept(prices, `spot:${instance.zone}:${instance.type}:${instance.platform}`, 3_600_000, async () => {
       const answer = await api.ec2("DescribeSpotPriceHistory", {
         "InstanceType.1": instance.type,
         "ProductDescription.1": instance.platform,
@@ -585,13 +611,46 @@ export function aws(options: AwsOptions): AwsProvider {
       return Number.isFinite(price) && price > 0 ? price : null;
     });
 
+  const zones = () =>
+    kept(zoneNames, `${options.accessKeyId}:${region}`, 24 * 3_600_000, async () => {
+      const answer = await api.ec2("DescribeAvailabilityZones");
+      return new Map(items(answer, "availabilityZoneInfo").map((zone) => [field(zone, "zoneId") ?? "", field(zone, "zoneName") ?? ""]));
+    });
+
+  /** AWS's spot placement score, 1 to 10, for one instance of `type` in each zone of the region, by zone name. */
+  const placementScores = (type: string) =>
+    kept(scores, `${options.accessKeyId}:${region}:${type}`, scoreTtlMs, async () => {
+      const [answer, names] = await Promise.all([
+        api.ec2("GetSpotPlacementScores", { "InstanceType.1": type, TargetCapacity: "1", SingleAvailabilityZone: "true", "RegionName.1": region }),
+        zones(),
+      ]);
+      const byZone = new Map<string, number>();
+      for (const entry of items(answer, "spotPlacementScoreSet")) {
+        const zone = names.get(field(entry, "availabilityZoneId") ?? "");
+        const score = Number(field(entry, "score"));
+        if (zone && score > 0) byZone.set(zone, score);
+      }
+      return byZone;
+    });
+
+  /** How AWS rates its spot capacity for a spot instance's type in its zone, beside the region's best zone. */
+  async function spotCapacity(instance: Instance): Promise<SpotCapacity | null> {
+    if (!instance.spot) return null;
+    const byZone = await placementScores(instance.type);
+    const score = byZone.get(instance.zone);
+    if (score === undefined) return null;
+    let best = { zone: instance.zone, score };
+    for (const [zone, value] of byZone) if (value > best.score) best = { zone, score: value };
+    return { zone: instance.zone, score, best };
+  }
+
   /** Per hour for the instance's disks, from their sizes and the region's price per GB-month of each volume type. */
   async function diskHourly(id: string) {
     const answer = await api.ec2("DescribeVolumes", filters({ "attachment.instance-id": [id] }), id);
     let total = 0;
     for (const volume of items(answer, "volumeSet")) {
       const type = field(volume, "volumeType") ?? "gp3";
-      const gbMonth = await cachedPrice(`disk:${region}:${type}`, 24 * 3_600_000, async () =>
+      const gbMonth = await kept(prices, `disk:${region}:${type}`, 24 * 3_600_000, async () =>
         onDemandPrice((await api.products({ regionCode: region, productFamily: "Storage", volumeApiName: type })).PriceList),
       );
       if (gbMonth === null) return null;
@@ -669,6 +728,7 @@ export function aws(options: AwsOptions): AwsProvider {
             inUse: entry.claim !== null,
             runningSince: entry.state === "running" ? entry.launchedAt || null : null,
             warning: choiceWarning(entry, oneTime),
+            capacity: await spotCapacity(entry).catch(() => null),
           };
           return { value: entry.id, label: entry.name ?? entry.id, instance };
         }),
@@ -678,16 +738,28 @@ export function aws(options: AwsOptions): AwsProvider {
 
     async machine(id) {
       const current = await instance(id);
-      const [compute, disk] = await Promise.all([
+      const [compute, disk, capacity] = await Promise.all([
         (current.spot ? spotHourly(current) : onDemandHourly(current)).catch(() => null),
         diskHourly(id).catch(() => null),
+        spotCapacity(current).catch(() => null),
       ]);
       return {
         name: current.name,
         machine: `${current.type}, ${current.spot ? "spot" : "on-demand"}`,
         runningHourly: compute === null ? null : compute + (disk ?? 0) + (current.publicIp ? publicIpv4Hourly : 0),
         asleepHourly: disk,
+        spotCapacity: capacity,
       };
+    },
+
+    async reclaiming(ids) {
+      if (!ids.length) return new Set<string>();
+      const answer = await api.ec2("DescribeSpotInstanceRequests", filters({ "instance-id": ids }));
+      return new Set(
+        items(answer, "spotInstanceRequestSet")
+          .filter((entry) => reclaimCodes.has(field(child(entry, "status"), "code") ?? ""))
+          .map((entry) => field(entry, "instanceId") ?? ""),
+      );
     },
 
     create,
@@ -770,6 +842,7 @@ export const awsProvider: ProviderDefinition = {
       verify: provider.verify,
       options: async (name) => (name === "instances" ? provider.choices() : []),
       machine: provider.machine,
+      reclaiming: provider.reclaiming,
     };
   },
 };

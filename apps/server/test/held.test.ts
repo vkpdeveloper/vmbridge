@@ -41,11 +41,14 @@ function setup() {
   const backends = new Map<string, Backend>();
   /** VMs something asked to wake. */
   const woken: string[] = [];
+  /** VMs whose machine is away, such as one AWS took back: messages for them wait for them. */
+  const away = new Set<string>();
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends.get(id),
     touch: () => {},
     lease: () => () => {},
     ensure: async (id: string) => (woken.push(id), backends.get(id)),
+    machineAway: (id: string) => !backends.has(id) && away.has(id),
   }) as unknown as Fleet;
   const traffic = { record: () => {} } as unknown as Traffic;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
@@ -54,7 +57,7 @@ function setup() {
   const client: RpcClient = { clientId: "c1", cancels: new Map(), send: (frame) => sent.push(frame as (typeof sent)[number]), open: () => true };
   const dispatch = (payload: object) =>
     rpc.handle(client, { _tag: "Request", id: sent.length, tag: "orchestration.dispatchCommand", payload: { commandId: crypto.randomUUID(), ...payload } });
-  return { store, fleet, hub, backends, traffic, sent, dispatch, thread, woken };
+  return { store, fleet, hub, backends, traffic, sent, dispatch, thread, woken, away };
 }
 
 /**
@@ -279,6 +282,40 @@ describe("opening, renaming, pickers and deleting", () => {
     expect(vm.forwarded.map((command) => command.type)).toEqual(["message.dispatch"]);
   });
 
+  test("a message sent while AWS has the VM waits for it, shows in the thread, and reaches it once it is back", async () => {
+    const context = setup();
+    context.away.add("vm1");
+    context.store.saveProjection("t1", "vm1", null, null, { thread: { id: "t1" }, turnItems: [], visibleTurnItems: [] });
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", message: { text: "Keep going" } });
+    expect(context.sent.at(-1)?.exit?._tag).toBe("Success");
+    // Not woken: the VM comes back by itself, and waking it now would only fail.
+    expect(context.woken).toEqual([]);
+    const notices = context.hub.sleepingProjection("t1", "vm1")?.turnItems?.map((item) => (item as { message?: string }).message);
+    expect(notices).toEqual(['Sent once the VM is back: "Keep going"']);
+
+    const { dispatched, forwarded } = await connect(context);
+    while (!dispatched.length) await Bun.sleep(0);
+    expect(dispatched[0]!.payload).toMatchObject({ type: "message.dispatch", message: { text: "Keep going" } });
+    expect(forwarded).toEqual([]);
+  });
+
+  test("a message held while AWS has the VM is dropped if a picker change before it was refused", async () => {
+    const context = setup();
+    const { dispatched } = await connect(context);
+    await context.dispatch({ type: "thread.runtime-mode.set", threadId: "t1", runtimeMode: "full-access" });
+    dispatched[0]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1"));
+    await Bun.sleep(0);
+    context.backends.delete("vm1");
+    context.away.add("vm1");
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", message: { text: "Go" } });
+    expect(context.store.heldCommands("vm1")).toHaveLength(1);
+
+    const back = await connect(context);
+    await Bun.sleep(0);
+    expect(back.dispatched).toEqual([]);
+    expect(context.store.heldCommands("vm1")).toEqual([]);
+  });
+
   test("a message right after a picker change the VM refuses is not sent", async () => {
     const context = setup();
     const { dispatched, forwarded } = await connect(context);
@@ -484,6 +521,7 @@ describe("agent updates", () => {
       lease: () => (leases++, () => leases--),
       ensure: async (id: string) => (backends.set(id, backend), backend),
       sleep: async (id: string) => (slept.push(id), backends.delete(id)),
+      machineAway: () => false,
     }) as unknown as Fleet;
     const traffic = { record: () => {} } as unknown as Traffic;
     const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);

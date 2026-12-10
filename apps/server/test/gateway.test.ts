@@ -579,6 +579,7 @@ describe("thread ownership", () => {
       ensure: async (id: string) => backends[id],
       lease: () => () => {},
       touch: () => {},
+      machineAway: () => false,
     }) as unknown as Fleet;
     const traffic = { record: () => {} } as unknown as Traffic;
     const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
