@@ -75,6 +75,8 @@ export class Usage {
     private readonly store: Store,
     /** IDs of the VMs connected now. */
     private readonly awake: () => Iterable<string>,
+    /** Whether a VM's machine stopped and waits for its provider to have room for it (see `Fleet.waitingForMachine`). */
+    private readonly waiting: (vmId: string) => boolean = () => false,
   ) {
     this.endAwake();
   }
@@ -102,7 +104,10 @@ export class Usage {
     for (const vm of this.store.vms()) {
       let state: VmUsageState | null = null;
       if (vm.state === "sleeping") state = "asleep";
-      else if (awake.has(vm.id) || (vm.state !== "gone" && mayBeAwake(vm))) state = "awake";
+      else if (awake.has(vm.id)) state = "awake";
+      // Stopped, such as a spot instance AWS took back, so only its disk is billed, however long it waits.
+      else if (this.waiting(vm.id)) state = "asleep";
+      else if (vm.state !== "gone" && mayBeAwake(vm)) state = "awake";
       if (!state) continue;
       const repos = projects.filter((project) => project.vms.some((entry) => entry.vmId === vm.id)).map((project) => project.url);
       const hourly = state === "awake" ? vm.runningHourly : vm.asleepHourly;

@@ -13,7 +13,9 @@ function setup() {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
   const awake = new Set<string>();
-  const usage = new Usage(store, () => awake);
+  /** VMs whose machine stopped and waits for the provider to have room. */
+  const waiting = new Set<string>();
+  const usage = new Usage(store, () => awake, (id) => waiting.has(id));
   const addVm = (id: string, provider: "aws" | "boat" | "boxd" | "railway" = "boat") =>
     store.insertVm({ id, provider, name: `vm-${id}`, size: "medium", state: "provisioning", createdAt: 0 });
   // A fleet change: the VM connected, or VM Bridge put it to sleep.
@@ -27,7 +29,7 @@ function setup() {
     store.updateVm(id, { state: "sleeping", checkpoint });
     usage.sync(at);
   };
-  return { db, store, awake, usage, addVm, wake, sleep };
+  return { db, store, awake, waiting, usage, addVm, wake, sleep };
 }
 
 describe("VM intervals", () => {
@@ -84,6 +86,25 @@ describe("VM intervals", () => {
     usage.sync(2 * hour);
     wake("a", 3 * hour);
     expect(usage.intervals(0, 4 * hour, 4 * hour).map((entry) => [entry.state, entry.startedAt, entry.endedAt])).toEqual([["awake", 0, 4 * hour]]);
+  });
+
+  test("a VM whose machine stopped and waits for room at the provider is asleep until it connects again", () => {
+    const { store, awake, waiting, usage, addVm, wake } = setup();
+    addVm("a", "aws");
+    store.updateVm("a", { sandboxId: "i-a", lastConnectedAt: 1 });
+    wake("a", 0);
+    // AWS takes the spot instance back: the reconnects fail, and it waits for AWS to start it again.
+    awake.delete("a");
+    store.updateVm("a", { state: "error" });
+    waiting.add("a");
+    usage.sync(hour);
+    waiting.delete("a");
+    wake("a", 3 * hour);
+    expect(usage.intervals(0, 4 * hour, 4 * hour).map((entry) => [entry.state, entry.startedAt, entry.endedAt])).toEqual([
+      ["awake", 0, hour],
+      ["asleep", hour, 3 * hour],
+      ["awake", 3 * hour, 4 * hour],
+    ]);
   });
 
   test("deleting a VM ends its interval and keeps its history", () => {

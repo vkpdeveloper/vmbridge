@@ -19,6 +19,8 @@ interface FakeInstance {
   /** The type of the spot request it came from. */
   spotRequest?: "one-time" | "persistent";
   publicIp?: string;
+  /** When it last started, which EC2 moves on every start. */
+  launchTime?: string;
   /** The security groups on its primary network interface. Default: its own group, "sg-own". */
   groups?: string[];
   tags: Record<string, string>;
@@ -47,7 +49,7 @@ function instanceXml(instance: FakeInstance) {
     ${instance.spotRequest ? `<spotInstanceRequestId>sir-${instance.id}</spotInstanceRequestId>` : ""}
     <architecture>arm64</architecture>
     <cpuOptions><coreCount>2</coreCount><threadsPerCore>1</threadsPerCore></cpuOptions>
-    <launchTime>2026-12-01T10:00:00.000Z</launchTime>
+    <launchTime>${instance.launchTime ?? "2026-12-01T10:00:00.000Z"}</launchTime>
     <vpcId>vpc-1</vpcId>
     <networkInterfaceSet><item>
       <networkInterfaceId>eni-${instance.id}</networkInterfaceId>
@@ -286,6 +288,40 @@ describe("spot capacity", () => {
     expect(isNoCapacity(await wake())).toBe(false);
     api.control.startError = null;
     expect(await wake()).toMatchObject({ id: "i-a" });
+  });
+
+  test("an instance AWS stopped and started again on its own is set up again at its new address", async () => {
+    const instances: FakeInstance[] = [{ id: "i-a", state: "running", spot: true, publicIp: "203.0.113.1", tags: { vmbridge: JSON.stringify({ ...labels, "sandbox-sdk-key": "vm-1" }) } }];
+    const api = fakeAws(instances);
+    const hosts: string[] = [];
+    const boots = () => hosts.filter((entry) => entry.endsWith("boot")).length;
+    const transport = (target: Target): Transport => ({
+      run: async (id, command) => {
+        const { host } = await target(id);
+        hosts.push(command.includes("authorized_keys") ? `${host} boot` : host);
+        return { exitCode: 0, stdout: new Uint8Array(), stderr: "" };
+      },
+      forward: async (_id, port) => port + 10_000,
+      close: () => {},
+    });
+    const provider = aws({ accessKeyId: "a", secretAccessKey: "s", region: "us-east-1", instances: ["i-a"], user: "ubuntu", fetch: api.fetch, transport, publicKey, ownAddress, timing });
+    const driver = sdkDriver({ id: "aws", provider, sleep: "pause" });
+    const wake = () => driver.wake({ key: "vm-1", size: "medium", labels, ports: [], sandboxId: "i-a", checkpoint: null });
+
+    const box = await wake();
+    await box.run("echo hi");
+    expect(boots()).toBe(1);
+    expect(hosts.at(-1)).toBe("203.0.113.1");
+
+    // AWS takes the instance back and starts it again, with a new public address, while VM Bridge waits.
+    instances[0] = { ...instances[0]!, publicIp: "203.0.113.2", launchTime: "2026-12-10T17:35:23.000Z" };
+    await (await wake()).run("echo hi");
+    expect(boots()).toBe(2);
+    expect(hosts.at(-1)).toBe("203.0.113.2");
+
+    // Connecting again to the same start boots nothing.
+    await (await wake()).run("echo hi");
+    expect(boots()).toBe(2);
   });
 });
 

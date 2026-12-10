@@ -449,15 +449,16 @@ export function aws(options: AwsOptions): AwsProvider {
 
   /** Starts the instance if it is not running, waits for SSH, and runs the boot script. */
   /**
-   * Instances the boot script ran on since they last started, here. One already running when VM Bridge connects, such
-   * as after a failed setup, a restart of VM Bridge or a start from the AWS console, is only connected to, not resumed,
-   * so `connect` boots it then.
+   * The start each instance last ran the boot script on, here, by its launch time, which EC2 moves on every start. One
+   * already running when VM Bridge connects, such as after a failed setup, a restart of VM Bridge or a start from the
+   * AWS console, is only connected to, not resumed, so `connect` boots it then. So is one that stopped and started again
+   * without VM Bridge, as a spot instance AWS took back and started again does: its public address changed too.
    */
-  const booted = new Set<string>();
+  const booted = new Map<string, number>();
   async function boot(current: Instance, fresh = false) {
     await untilSsh(current.id);
     await sandbox.raw(current.id, bootScript(await publicKey(), fresh, await stopsOnShutdown(current)));
-    booted.add(current.id);
+    booted.set(current.id, current.launchedAt);
   }
 
   async function start(id: string, fresh = false) {
@@ -699,7 +700,8 @@ export function aws(options: AwsOptions): AwsProvider {
     connect: async (id) => {
       const current = await instance(id);
       if (current.state === "running") {
-        if (!booted.has(id)) await boot(current);
+        // `boot` reads the address again, and connections to the old one are closed.
+        if (booted.get(id) !== current.launchedAt) await boot(current);
         else await reopenSsh(current);
       }
       return info(current);

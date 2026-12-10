@@ -68,7 +68,7 @@ export function openBridge(runtime: BridgeRuntime) {
   const stats = new Stats(fleet);
   const openCodeSessions = new OpenCodeSessions(fleet);
   const pullRequests = new PullRequests(() => secrets.get("github.token"), () => fleet.emit("changed"));
-  const usage = new Usage(store, () => fleet.connected());
+  const usage = new Usage(store, () => fleet.connected(), (vmId) => fleet.waitingForMachine(vmId));
   for (const event of ["changed", "awake", "offline"] as const) fleet.on(event, () => usage.sync());
   const branches = new RemoteBranches(() => secrets.get("github.token"), runtime.resolve);
   const files = new FileTrees(db, () => secrets.get("github.token"), branches);
