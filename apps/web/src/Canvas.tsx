@@ -131,9 +131,10 @@ function DeviceCard({ data }: NodeProps<DeviceNode>) {
         {client.connected ? (
           <Status dot="bg-success" text="text-success" label="Connected" />
         ) : (
-          <span className="text-[13px] text-muted-foreground">
-            {client.lastConnectedAt ? `Not connected since ${sinceText(client.lastConnectedAt, Date.now())}` : "Never connected"}
-          </span>
+          // One line, so the card keeps the height the layout spaces devices by.
+          <div className="truncate text-[13px] text-muted-foreground" title={client.lastConnectedAt ? `Not connected since ${sinceText(client.lastConnectedAt, Date.now())}` : undefined}>
+            {client.lastConnectedAt ? `Last seen ${sinceText(client.lastConnectedAt, Date.now())}` : "Never connected"}
+          </div>
         )}
       </div>
       <Handle type="source" position={useContext(Stacked) ? Position.Left : Position.Right} isConnectable={false} className={hidden} />
