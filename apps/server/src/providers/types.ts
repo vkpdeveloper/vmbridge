@@ -1,4 +1,4 @@
-import type { Preview, SandboxBase } from "@opencoredev/sandbox-sdk";
+import { SandboxError, type Preview, type SandboxBase } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { ProviderFeatures, ProviderField, ProviderId, SelectOption, VmSize } from "@vmbridge/contracts";
 
@@ -6,6 +6,18 @@ import type { ProviderFeatures, ProviderField, ProviderId, SelectOption, VmSize 
 export type Box = SandboxBase<unknown>;
 
 export type ProviderState = "running" | "paused" | "stopped";
+
+/** Marks a `noCapacity` error. A hint, because the sandbox SDK rebuilds errors that pass through it as plain `SandboxError`s. */
+const noCapacityHint = "VM Bridge tries again every 2 minutes and tells you when it is up.";
+
+/**
+ * The provider has no machine for the VM right now, such as AWS with no spot capacity, but should later. The fleet keeps
+ * trying (see `Fleet.watchMachines`) instead of giving up on the VM.
+ */
+export const noCapacity = (message: string, provider: string, sandboxId: string) =>
+  new SandboxError(message, { code: "unavailable", provider, sandboxId, retryable: true, hint: noCapacityHint });
+
+export const isNoCapacity = (error: unknown): error is SandboxError => error instanceof SandboxError && error.hint === noCapacityHint;
 
 export interface CreateVm {
   /** VM Bridge's own VM ID, used as the provider key so a retried create finds the same sandbox. */

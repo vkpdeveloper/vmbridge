@@ -17,6 +17,7 @@ import { threadStamp } from "../src/gateway/saved.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { providers, type Box, type Driver } from "../src/providers/index.ts";
+import { noCapacity } from "../src/providers/types.ts";
 import { saveEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
@@ -473,6 +474,103 @@ describe("a spent budget", () => {
     await until(() => Boolean(fleet.backend(vm.id)?.open) && fleet.backend(vm.id) !== before);
     expect(store.vm(vm.id)?.state).toBe("ready");
     expect(events).toEqual(["wake"]);
+  });
+});
+
+describe("machines that stop and start without VM Bridge", () => {
+  // As on AWS, where VMs run on the user's own instances, and spot instances come and go with AWS's capacity.
+  beforeEach(() => void (providers.boxd.existingMachines = true));
+  afterEach(() => void delete providers.boxd.existingMachines);
+  const noRoom = () => noCapacity("AWS has no capacity for this instance right now.", "aws", "sb1");
+
+  test("a wake the provider has no capacity for is tried again every 2 minutes, and says when the VM is back", async () => {
+    const { fleet, store, driver, box, events } = idleFleet();
+    Object.assign(driver, { states: async () => new Map([["sb1", "paused"]]) });
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    let capacity = false;
+    driver.wake = async () => {
+      events.push("wake");
+      if (!capacity) throw noRoom();
+      return box;
+    };
+    const back: string[] = [];
+    fleet.on("back", (id) => back.push(id));
+
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("no capacity");
+    expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "AWS has no capacity for this instance right now. VM Bridge tries again every 2 minutes and tells you when it is up." });
+    const failedAt = Date.now();
+    events.length = 0;
+    await fleet.watchMachines(failedAt + 60_000);
+    expect(events).toEqual([]);
+
+    capacity = true;
+    await fleet.watchMachines(failedAt + 2 * 60_000);
+    await until(() => Boolean(fleet.backend(vm.id)));
+    expect(events).toEqual(["wake"]);
+    expect(back).toEqual([vm.id]);
+    expect(fleet.waitingForMachine(vm.id)).toBe(false);
+  });
+
+  test("a spot instance AWS takes back mid-turn is not put to sleep, and connects again once AWS starts it", async () => {
+    const { fleet, store, driver, box, t3, events, hub } = idleFleet();
+    fleet.reconnectPausesMs = [1, 1, 1];
+    let machine = "running";
+    Object.assign(driver, { states: async () => new Map([["sb1", machine]]) });
+    const vm = await fleet.create();
+    const before = await fleet.ensure(vm.id);
+    const back: string[] = [];
+    fleet.on("back", (id) => back.push(id));
+
+    // AWS stops the instance: T3's connection drops, and AWS refuses to start it until it has capacity again.
+    machine = "paused";
+    driver.wake = async () => {
+      events.push("wake");
+      if (machine !== "running") throw noRoom();
+      return box;
+    };
+    events.length = 0;
+    for (const socket of t3.sockets) socket.close();
+    await until(() => events.length === 3);
+    await Bun.sleep(5);
+    expect(store.vm(vm.id)?.state).toBe("error");
+    expect(fleet.waitingForMachine(vm.id)).toBe(true);
+    // However long it waits, the idle sweep leaves it to the fleet.
+    await hub.sweep(Date.now() + 24 * 60 * 60_000);
+    expect(events).not.toContain("sleep");
+
+    machine = "running";
+    await fleet.watchMachines();
+    await until(() => Boolean(fleet.backend(vm.id)) && fleet.backend(vm.id) !== before);
+    expect(back).toEqual([vm.id]);
+    expect(events).toEqual(["wake", "wake", "wake", "wake"]);
+  });
+
+  test("a sleeping VM whose machine was started outside VM Bridge shows as awake, unless VM Bridge was putting it to sleep", async () => {
+    const { fleet, driver, events } = idleFleet();
+    let machine = "paused";
+    Object.assign(driver, { states: async () => new Map([["sb1", machine]]) });
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const checkedAt = Date.now();
+    await Bun.sleep(2);
+    await fleet.sleep(vm.id);
+    // Read as running before the sleep finished: the machine was still stopping.
+    machine = "running";
+    events.length = 0;
+    await fleet.watchMachines(checkedAt);
+    expect(events).toEqual([]);
+
+    // Started by the user once it slept.
+    await Bun.sleep(2);
+    const back: string[] = [];
+    fleet.on("back", (id) => back.push(id));
+    await fleet.watchMachines();
+    await until(() => Boolean(fleet.backend(vm.id)));
+    expect(events).toEqual(["wake"]);
+    expect(back).toEqual([vm.id]);
   });
 });
 

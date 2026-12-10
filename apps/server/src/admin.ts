@@ -900,9 +900,9 @@ export class Admin {
     return vm.sandboxId !== null && vm.skills !== skills.fingerprint && (skills.skills.length > 0 || skills.instructions.length > 0 || vm.skills !== null);
   }
 
-  /** Server-sent events: every traffic event, and a fresh overview whenever the fleet changes. */
+  /** Server-sent events: every traffic event, a fresh overview whenever the fleet changes, and notices to show. */
   private events(request: Request) {
-    const { traffic, fleet, hub, auth } = this.deps;
+    const { traffic, fleet, hub, auth, store } = this.deps;
     const encoder = new TextEncoder();
     let cleanup = () => {};
     let closed = false;
@@ -923,8 +923,13 @@ export class Admin {
           }, 200);
         };
         const unsubscribe = traffic.subscribe((event) => send({ type: "traffic", event }));
+        const back = (vmId: string) => {
+          const vm = store.vm(vmId);
+          if (vm) send({ type: "notice", tag: vmId, title: `${vm.name} is up`, body: "You can continue your work on it." });
+        };
         const heartbeat = setInterval(() => controller.enqueue(encoder.encode(": ping\n\n")), 25_000);
         fleet.on("changed", changed);
+        fleet.on("back", back);
         hub.on("shell", changed);
         // The cookie was checked when the stream opened. Stop sending once that session ends.
         const unwatch = auth.watch(request, close);
@@ -935,6 +940,7 @@ export class Admin {
           unsubscribe();
           unwatch();
           fleet.off("changed", changed);
+          fleet.off("back", back);
           hub.off("shell", changed);
         };
         request.signal.addEventListener("abort", close);

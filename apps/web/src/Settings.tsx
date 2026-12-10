@@ -48,6 +48,27 @@ export function Settings({ overview, traffic, onLoggedOut }: { overview: Overvie
   );
 }
 
+/** Asks this browser to show notifications, such as when a VM that could not start is up. Hidden where it cannot. */
+function Notifications() {
+  const [permission, setPermission] = useState(() => (typeof Notification === "undefined" ? null : Notification.permission));
+  if (!permission) return null;
+  return (
+    <Field>
+      <FieldLabel>Notifications</FieldLabel>
+      {permission === "default" ? (
+        <div>
+          <Button type="button" variant="outline" className="h-9" onClick={() => void Notification.requestPermission().then(setPermission)}>
+            Turn on
+          </Button>
+        </div>
+      ) : (
+        <p className="text-sm">{permission === "granted" ? "On" : "Blocked. Allow them in this site's browser settings."}</p>
+      )}
+      <FieldDescription>Tells you when a VM that could not start is up, while this page is open.</FieldDescription>
+    </Field>
+  );
+}
+
 function VmSettings({ overview }: { overview: Overview }) {
   const [form, setForm] = useState<BridgeSettings>(overview.settings);
   const action = useAction();
@@ -130,6 +151,7 @@ function VmSettings({ overview }: { overview: Overview }) {
             </Select>
             <FieldDescription>{feedbackDescriptions[form.agentFeedback]}</FieldDescription>
           </Field>
+          <Notifications />
         </FieldGroup>
         {action.error && <FieldError>{action.error}</FieldError>}
         <div>

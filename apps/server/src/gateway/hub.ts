@@ -1415,8 +1415,9 @@ export class Hub extends EventEmitter<HubEvents> {
         this.traffic.record({ kind: "system", operation: "Waking VM for an automation", vmId: vm.id });
         void this.fleet.ensure(vm.id).catch(() => {});
       }
-      // Failed while it may still run, with no connection to tell whether anything does: it sleeps once idle as long.
-      if (vm.state === "error" && mayBeAwake(vm) && !this.fleet.leased(vm.id) && now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs) {
+      // Failed while it may still run, with no connection to tell whether anything does: it sleeps once idle as long. One
+      // waiting for its provider to have a machine for it is not running, and the fleet keeps trying to bring it back.
+      if (vm.state === "error" && mayBeAwake(vm) && !this.fleet.leased(vm.id) && !this.fleet.waitingForMachine(vm.id) && now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs) {
         this.traffic.record({ kind: "system", operation: `Failed and idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId: vm.id });
         await this.fleet.sleep(vm.id).catch(() => {});
       }

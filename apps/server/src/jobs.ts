@@ -28,6 +28,15 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
           traffic.record({ kind: "system", operation: "idle sweep", status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
     },
+    // Retries VMs that had no machine every 2 minutes, and finds machines started outside VM Bridge within half a minute.
+    {
+      name: "watch machines",
+      everyMs: 30_000,
+      run: () =>
+        fleet.watchMachines().catch((error) => {
+          traffic.record({ kind: "system", operation: "watch machines", status: "error", reason: error instanceof Error ? error.message : String(error) });
+        }),
+    },
     { name: "Codex sign-in refresh", everyMs: 60 * 60_000, run: () => fleet.syncCodexAuth().catch(() => {}) },
     // Hourly, so a restart never pushes it far past a day. It refreshes only a connection left unused for a day.
     {

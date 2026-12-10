@@ -780,7 +780,9 @@ export interface TrafficEvent {
 
 export type LiveMessage =
   | { type: "traffic"; event: TrafficEvent }
-  | { type: "overview"; overview: Overview };
+  | { type: "overview"; overview: Overview }
+  /** Shown as a browser notification, once the user allowed them. Notices with the same `tag` replace each other. */
+  | { type: "notice"; tag: string; title: string; body: string };
 
 export interface PairingUrl {
   kind: AddressKind;

@@ -6,7 +6,7 @@ import { checkoutRoot, openCodeDir, root, t3DataDir } from "../vm/runtime.ts";
 import { AwsError, awsApi, child, field, filters, items, numbered, onDemandPrice, type AwsKeys, type XmlNode } from "./aws-api.ts";
 import { sdkDriver } from "./sdk.ts";
 import { forgetHost, quote, sshDir, sshFailed, sshKey, sshProblem, sshReason, sshSandbox, sshTransport, type SshTarget, type Transport } from "./ssh.ts";
-import { required, type MachineInfo, type ProviderDefinition } from "./types.ts";
+import { noCapacity, required, type MachineInfo, type ProviderDefinition } from "./types.ts";
 
 /**
  * AWS EC2 instances the user already has, picked in Accounts. VM Bridge never launches or terminates one: a new VM
@@ -466,8 +466,13 @@ export function aws(options: AwsOptions): AwsProvider {
     while (current.state !== "running") {
       if (current.state === "stopped") {
         await api.ec2("StartInstances", numbered("InstanceId", [id]), id).catch((error: unknown) => {
+          if (!(error instanceof AwsError)) throw error;
           // Started meanwhile, by someone else or a retry.
-          if (!(error instanceof AwsError && error.awsCode === "IncorrectInstanceState")) throw error;
+          if (error.awsCode === "IncorrectInstanceState") return;
+          if (error.awsCode === "InsufficientInstanceCapacity") throw noCapacity("AWS has no capacity for this instance right now.", "aws", id);
+          // A spot instance AWS stopped to take its capacity back: only AWS can start it, once it has capacity again.
+          if (error.awsCode === "IncorrectSpotRequestState") throw noCapacity("AWS stopped this spot instance to take its capacity back and starts it again once it has some.", "aws", id);
+          throw error;
         });
       }
       if (Date.now() > deadline) throw fail(`The AWS instance did not start in time (it is ${current.state})`, "timeout", id);

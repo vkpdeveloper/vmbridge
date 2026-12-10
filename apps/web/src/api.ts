@@ -137,7 +137,9 @@ export function useLive() {
         clearInterval(polling);
         const live = JSON.parse(event.data as string) as LiveMessage;
         if (live.type === "overview") setOverview(live.overview);
-        else {
+        else if (live.type === "notice") {
+          if (typeof Notification !== "undefined" && Notification.permission === "granted") new Notification(live.title, { body: live.body, tag: live.tag });
+        } else {
           // Bounded like the list itself, in case the load takes a long time.
           if (arrived) arrived = trimTraffic([...arrived, live.event]);
           setTraffic((current) => trimTraffic([...current, live.event]));

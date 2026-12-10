@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { awsApi, onDemandPrice, parseXml } from "../src/providers/aws-api.ts";
 import { aws, bootScript } from "../src/providers/aws.ts";
+import { sdkDriver } from "../src/providers/sdk.ts";
+import { isNoCapacity } from "../src/providers/types.ts";
 import { providerEnabled } from "../src/providers/index.ts";
 import type { SshTarget, Transport } from "../src/providers/ssh.ts";
 
@@ -64,6 +66,8 @@ const awsError = (code: string) => new Response(`<Response><Errors><Error><Code>
  */
 function fakeAws(instances: FakeInstance[], groups = new Map<string, FakeGroup>(), refused: string[] = []) {
   const actions: { action: string; params: URLSearchParams }[] = [];
+  /** The error code StartInstances fails with, such as when AWS has no capacity. */
+  const control = { startError: null as string | null };
   const fetch = async (request: Request) => {
     const host = new URL(request.url).host;
     const body = await request.text();
@@ -135,6 +139,7 @@ function fakeAws(instances: FakeInstance[], groups = new Map<string, FakeGroup>(
       }
       return new Response(answer);
     }
+    if (action === "StartInstances" && control.startError) return awsError(control.startError);
     if (action === "StartInstances") for (const id of ids) byId(id).state = "pending";
     if (action === "StopInstances") for (const id of ids) byId(id).state = "stopping";
     if (action === "CreateTags") for (const id of ids) byId(id).tags[params.get("Tag.1.Key")!] = params.get("Tag.1.Value")!;
@@ -160,7 +165,7 @@ function fakeAws(instances: FakeInstance[], groups = new Map<string, FakeGroup>(
     }
     return new Response(`<${action}Response><return>true</return></${action}Response>`);
   };
-  return { actions, groups, fetch, done: (name: string) => actions.filter((entry) => entry.action === name).map((entry) => [...entry.params].filter(([key]) => /^(InstanceId|ResourceId)\./.test(key)).map(([, id]) => id)).flat() };
+  return { control, actions, groups, fetch, done: (name: string) => actions.filter((entry) => entry.action === name).map((entry) => [...entry.params].filter(([key]) => /^(InstanceId|ResourceId)\./.test(key)).map(([, id]) => id)).flat() };
 }
 
 type Target = (id: string) => Promise<SshTarget>;
@@ -264,6 +269,23 @@ describe("claiming instances", () => {
     // Stopped reads as paused, so the SDK wakes it rather than taking it for gone.
     expect(listed).toEqual([{ id: "i-a", key: "vm-1", labels, state: "paused", createdAt: Date.parse("2026-12-01T10:00:00.000Z") }]);
     expect((await provider.find("vm-2"))?.id).toBe("i-b");
+  });
+});
+
+describe("spot capacity", () => {
+  test("no capacity, or a spot instance AWS took back, is a wait rather than a failure, even after the SDK rebuilds the error", async () => {
+    const instances: FakeInstance[] = [{ id: "i-a", state: "stopped", spot: true, spotRequest: "persistent", tags: { vmbridge: JSON.stringify({ ...labels, "sandbox-sdk-key": "vm-1" }) } }];
+    const { api, provider } = setup(instances);
+    const driver = sdkDriver({ id: "aws", provider, sleep: "pause" });
+    const wake = () => driver.wake({ key: "vm-1", size: "medium", labels, ports: [], sandboxId: "i-a", checkpoint: null }).catch((error: unknown) => error);
+    for (const code of ["InsufficientInstanceCapacity", "IncorrectSpotRequestState"]) {
+      api.control.startError = code;
+      expect(isNoCapacity(await wake())).toBe(true);
+    }
+    api.control.startError = "UnauthorizedOperation";
+    expect(isNoCapacity(await wake())).toBe(false);
+    api.control.startError = null;
+    expect(await wake()).toMatchObject({ id: "i-a" });
   });
 });
 
