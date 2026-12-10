@@ -26,7 +26,7 @@ import { maxUploadBytes, uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
 import { isOpenCodeRequest } from "./gateway/opencode.ts";
 import { Listeners } from "./bun/listeners.ts";
-import { networkInfo, wantedHosts } from "./bun/network.ts";
+import { wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
 import type { Sql } from "./sql.ts";
 import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
@@ -270,7 +270,7 @@ export async function start(options: StartOptions = {}) {
     setupCode: auth.createSetupCode(),
     /** Where this install's encryption key lives, and whether this start made it. */
     encryptionKey: { location: encryptionKey.location, created: encryptionKey.created },
-    network: () => networkInfo(served(), tunnel.info()),
+    network: () => network.info(),
     /** Waits a little for the Cloudflare Tunnel's address, so it can be printed with the others. */
     tunnelReady: () => tunnel.ready(20_000),
     /**

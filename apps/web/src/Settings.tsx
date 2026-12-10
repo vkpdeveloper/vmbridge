@@ -364,13 +364,21 @@ function Addresses() {
   // On Cloudflare Workers the dashboard has only its own address: no local network, Tailscale or tunnel.
   const local = network?.platform === "bun" ? network : null;
   const cloudflare = local?.cloudflare;
-  // Until the tunnel works or gives up, check again every few seconds.
+  const tailscale = local?.tailscale;
+  /** The HTTPS switch as the user just set it, until VM Bridge answers. */
+  const [askedHttps, setAskedHttps] = useState<"on" | "off" | null>(null);
+  const turning = askedHttps ?? tailscale?.httpsChange.turning ?? null;
+  // Until the tunnel works or gives up, or Tailscale finishes turning HTTPS on or off, check again every few seconds.
   useEffect(() => {
-    if (!cloudflare?.enabled || cloudflare.state === "running") return;
+    const tunnelWaiting = cloudflare?.enabled && cloudflare.state !== "running";
+    if (!tunnelWaiting && !tailscale?.httpsChange.turning) return;
     const timer = setTimeout(() => void api<BridgeNetworkInfo>("/network").then(setNetwork, () => {}), 3_000);
     return () => clearTimeout(timer);
   }, [network]);
-  const tailscale = local?.tailscale;
+  const changeHttps = (enabled: boolean) => {
+    setAskedHttps(enabled ? "on" : "off");
+    void action.run(async () => setNetwork(await api<BridgeNetworkInfo>("/network/https", { body: { enabled } }))).finally(() => setAskedHttps(null));
+  };
   const [tests, setTests] = useState<AddressTest[] | null>(null);
   const testing = useAction();
   const testAll = () => void testing.run(async () => setTests(await api<AddressTest[]>("/network/test", { body: {} })));
@@ -452,15 +460,27 @@ function Addresses() {
                 <ItemTitle>
                   <label htmlFor="tailscale-https">HTTPS address</label>
                 </ItemTitle>
-                <ItemDescription>{tailscale.httpsUrl ?? "Serve VM Bridge over HTTPS on your tailnet."}</ItemDescription>
+                {/* Unclamped: what is happening matters more here than a tidy two lines. */}
+                <ItemDescription className="line-clamp-none">
+                  {turning === "on" && tailscale.httpsChange.approveUrl ? (
+                    <>
+                      <a href={tailscale.httpsChange.approveUrl} target="_blank" rel="noreferrer" className="text-foreground">
+                        Allow HTTPS in Tailscale
+                      </a>
+                      , and it turns on by itself.
+                    </>
+                  ) : turning === "on" ? (
+                    "Turning on, up to a minute. You can leave this page."
+                  ) : turning === "off" ? (
+                    "Turning off."
+                  ) : (
+                    (tailscale.httpsUrl ?? "Serve VM Bridge over HTTPS on your tailnet.")
+                  )}
+                </ItemDescription>
+                {!turning && tailscale.httpsChange.error && <FieldError>{tailscale.httpsChange.error}</FieldError>}
               </ItemContent>
               <ItemActions>
-                <Switch
-                  id="tailscale-https"
-                  checked={Boolean(tailscale.httpsUrl)}
-                  disabled={action.busy}
-                  onCheckedChange={(enabled) => void action.run(async () => setNetwork(await api<BridgeNetworkInfo>("/network/https", { body: { enabled } })))}
-                />
+                <Switch id="tailscale-https" checked={turning ? turning === "on" : Boolean(tailscale.httpsUrl)} disabled={action.busy || turning !== null} onCheckedChange={changeHttps} />
               </ItemActions>
             </Item>
           ) : (

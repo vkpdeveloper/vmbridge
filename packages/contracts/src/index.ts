@@ -201,8 +201,22 @@ export interface NetworkInfo {
     running: boolean;
     dnsName: string | null;
     httpsUrl: string | null;
+    httpsChange: TailscaleHttpsChange;
   };
   cloudflare: CloudflareInfo;
+}
+
+/**
+ * Turning Tailscale HTTPS on or off. It goes on in VM Bridge whether or not the dashboard stays open, so a reload
+ * shows it too.
+ */
+export interface TailscaleHttpsChange {
+  /** What HTTPS is being turned to, while that is under way. */
+  turning: "on" | "off" | null;
+  /** The Tailscale page that asks the user to allow HTTPS for this machine, while Tailscale waits for that. */
+  approveUrl: string | null;
+  /** Why the last change failed. */
+  error: string | null;
 }
 
 /** VM Bridge deployed to Cloudflare Workers: one HTTPS address, and no local network, Tailscale or tunnel. */

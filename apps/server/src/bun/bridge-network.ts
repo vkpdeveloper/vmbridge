@@ -1,5 +1,6 @@
-import type { NetworkInfo } from "@vmbridge/contracts";
+import type { NetworkInfo, TailscaleHttpsChange } from "@vmbridge/contracts";
 import { BadRequest, type BridgeNetwork } from "../admin.ts";
+import { message } from "../fleet.ts";
 import type { Secrets, Settings } from "../settings.ts";
 import { AllowedHosts } from "./hosts.ts";
 import { disableTailscaleHttps, enableTailscaleHttps, networkInfo, type Served } from "./network.ts";
@@ -17,18 +18,22 @@ interface BunNetworkDeps {
   settings: Settings;
   secrets: Secrets;
   tunnel: () => CloudflareTunnel;
+  /** How long a change request waits for Tailscale before it answers with the change still under way. */
+  httpsAnswerMs?: number;
 }
 
 /** The dashboard's addresses on this machine: loopback, the local network, Tailscale and Cloudflare Tunnel. */
 export class BunNetwork implements BridgeNetwork {
   private readonly hosts: AllowedHosts;
+  private httpsChange: TailscaleHttpsChange = { turning: null, approveUrl: null, error: null };
+  private httpsDone: Promise<void> | null = null;
 
   constructor(private readonly deps: BunNetworkDeps) {
     this.hosts = new AllowedHosts(() => this.info(), () => deps.tunnel().info());
   }
 
   async info(): Promise<NetworkInfo> {
-    const info = await networkInfo(this.deps.served(), this.deps.tunnel().info());
+    const info = await networkInfo(this.deps.served(), this.deps.tunnel().info(), this.httpsChange);
     this.hosts.learn(info);
     return info;
   }
@@ -37,12 +42,28 @@ export class BunNetwork implements BridgeNetwork {
     return this.hosts.allows(host);
   }
 
+  private async changeHttps(enabled: boolean) {
+    const { port } = this.deps.served();
+    this.httpsChange = { turning: enabled ? "on" : "off", approveUrl: null, error: null };
+    try {
+      if (enabled) await enableTailscaleHttps(port, (approveUrl) => void (this.httpsChange = { ...this.httpsChange, approveUrl }));
+      else await disableTailscaleHttps(port);
+      this.httpsChange = { turning: null, approveUrl: null, error: null };
+    } catch (error) {
+      this.httpsChange = { turning: null, approveUrl: null, error: message(error) };
+    } finally {
+      this.httpsDone = null;
+    }
+  }
+
   async change(setting: string, input: Record<string, unknown>): Promise<NetworkInfo | null> {
     const { settings, secrets } = this.deps;
     if (setting === "https") {
-      const { port } = this.deps.served();
-      if (input.enabled === true) await enableTailscaleHttps(port);
-      else await disableTailscaleHttps(port);
+      if (typeof input.enabled !== "boolean") throw new BadRequest("Say whether to turn HTTPS on.");
+      if (!this.httpsDone) this.httpsDone = this.changeHttps(input.enabled);
+      // Answers once it is done, which is usually at once. If Tailscale is slow, or waits for the user to allow
+      // HTTPS, the change goes on without the request, and the dashboard asks again until it is done.
+      await Promise.race([this.httpsDone, Bun.sleep(this.deps.httpsAnswerMs ?? 3_000)]);
       return this.info();
     }
     if (setting === "local") {

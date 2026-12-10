@@ -67,7 +67,7 @@ describe("allowed hosts", () => {
         localNetwork: { enabled: false, fixed: false },
         port: 3774,
         addresses,
-        tailscale: { installed: true, running: true, dnsName: "box.tail1234.ts.net", httpsUrl: state.tailscaleHttps },
+        tailscale: { installed: true, running: true, dnsName: "box.tail1234.ts.net", httpsUrl: state.tailscaleHttps, httpsChange: { turning: null, approveUrl: null, error: null } },
         cloudflare: state.tunnel,
       };
     };

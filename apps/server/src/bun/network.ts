@@ -1,5 +1,5 @@
 import { networkInterfaces } from "node:os";
-import type { Address, CloudflareInfo, NetworkInfo } from "@vmbridge/contracts";
+import type { Address, CloudflareInfo, NetworkInfo, TailscaleHttpsChange } from "@vmbridge/contracts";
 import { childEnv } from "./env.ts";
 
 const macAppBinary = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
@@ -16,16 +16,51 @@ interface ServeStatus {
   Web?: Record<string, { Handlers?: Record<string, { Proxy?: string }> }>;
 }
 
-function tailscaleBinary(): string | null {
-  return Bun.which("tailscale") ?? (process.platform === "darwin" && Bun.file(macAppBinary).size > 0 ? macAppBinary : null);
+export function tailscaleBinary(): string | null {
+  // PATH as it is now: Bun.which alone looks at the one VM Bridge started with.
+  return Bun.which("tailscale", { PATH: process.env.PATH ?? "" }) ?? (process.platform === "darwin" && Bun.file(macAppBinary).size > 0 ? macAppBinary : null);
 }
 
-async function tailscale(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+interface Run {
+  /** How long it may take before it is stopped. Default: 10 seconds. */
+  timeoutMs?: number;
+  /** Called with what it has printed so far, as it prints it. */
+  onOutput?: (stdout: string) => void;
+}
+
+async function tailscale(args: string[], { timeoutMs = 10_000, onOutput }: Run = {}): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   const binary = tailscaleBinary();
-  if (!binary) return { ok: false, stdout: "", stderr: "Tailscale is not installed." };
-  const child = Bun.spawn([binary, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 10_000, env: childEnv() });
-  const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  return { ok: code === 0, stdout, stderr };
+  if (!binary) return { ok: false, stdout: "", stderr: "Tailscale is not installed.", timedOut: false };
+  const child = Bun.spawn([binary, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: timeoutMs, env: childEnv() });
+  const readStdout = async () => {
+    let text = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of child.stdout) {
+      text += decoder.decode(chunk, { stream: true });
+      onOutput?.(text);
+    }
+    return text;
+  };
+  const [stdout, stderr, code] = await Promise.all([readStdout(), new Response(child.stderr).text(), child.exited]);
+  return { ok: code === 0, stdout, stderr, timedOut: child.signalCode !== null };
+}
+
+/** The last line Tailscale printed about a failure: its error, or what it said before it stopped. */
+function lastLine(result: { stdout: string; stderr: string }) {
+  const lines = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+  return lines(result.stderr).at(-1) ?? lines(result.stdout).at(-1) ?? null;
+}
+
+/**
+ * The link Tailscale prints when the tailnet must allow something first, such as Serve or HTTPS for this machine.
+ * `tailscale serve` then waits until the user does. The served address itself, on this machine's name, is not one.
+ */
+export function approveLink(output: string, dnsName: string | undefined): string | null {
+  for (const match of output.matchAll(/https:\/\/[^\s"']+/g)) {
+    const url = URL.parse(match[0]);
+    if (url && url.hostname !== dnsName) return url.href;
+  }
+  return null;
 }
 
 async function readJson<T>(args: string[]): Promise<T | null> {
@@ -105,7 +140,7 @@ export interface Served {
 }
 
 /** Only addresses VM Bridge actually answers on, so links never point at one that does not work. */
-export async function networkInfo(served: Served, cloudflare: CloudflareInfo): Promise<NetworkInfo> {
+export async function networkInfo(served: Served, cloudflare: CloudflareInfo, httpsChange: TailscaleHttpsChange): Promise<NetworkInfo> {
   const { hosts, port, fixed } = served;
   const wildcard = hosts.some((host) => host === "0.0.0.0" || host === "::");
   const serves = (ip: string) => wildcard || hosts.includes(ip);
@@ -132,14 +167,18 @@ export async function networkInfo(served: Served, cloudflare: CloudflareInfo): P
   if (httpsUrl && loopback) addresses.push({ kind: "tailscale-https", label: "Tailscale HTTPS", url: httpsUrl });
   if (cloudflare.url) addresses.push({ kind: "cloudflare", label: "Cloudflare Tunnel", url: cloudflare.url });
   const localNetwork = { enabled: fixed ? wildcard || addresses.some((address) => address.kind === "lan") : served.localNetwork, fixed };
-  return { platform: "bun", port, localNetwork, addresses, tailscale: { installed, running, dnsName, httpsUrl }, cloudflare };
+  return { platform: "bun", port, localNetwork, addresses, tailscale: { installed, running, dnsName, httpsUrl, httpsChange }, cloudflare };
 }
+
+/** How long `tailscale serve` may wait for the user to allow HTTPS in the Tailscale admin console. */
+const approvalMs = 10 * 60_000;
 
 /**
  * Publishes VM Bridge over HTTPS on the tailnet with `tailscale serve`. Uses the first
  * HTTPS port that no other serve config holds. The tailnet must have HTTPS certificates on.
+ * When Tailscale asks the user to allow it first, `onApprove` gets its link, and this waits for them.
  */
-export async function enableTailscaleHttps(port: number): Promise<string> {
+export async function enableTailscaleHttps(port: number, onApprove: (url: string) => void): Promise<string> {
   const status = await readJson<TailscaleStatus>(["status", "--json"]);
   if (status?.BackendState !== "Running") throw new Error("Tailscale is not running on this machine.");
   if (!status.CertDomains?.length) throw new Error("Turn on HTTPS certificates for your tailnet in the Tailscale admin console.");
@@ -149,8 +188,18 @@ export async function enableTailscaleHttps(port: number): Promise<string> {
   const used = new Set(Object.keys(serve?.TCP ?? {}).map(Number));
   const httpsPort = httpsPortCandidates.find((candidate) => candidate !== port && !used.has(candidate));
   if (!httpsPort) throw new Error("Every HTTPS port VM Bridge tries is already served by Tailscale.");
-  const result = await tailscale(["serve", "--bg", `--https=${httpsPort}`, `http://127.0.0.1:${port}`]);
-  if (!result.ok) throw new Error(result.stderr.trim().split("\n").at(-1) || "tailscale serve failed.");
+  const dnsName = status.Self?.DNSName?.replace(/\.$/, "");
+  let approveUrl: string | null = null;
+  const result = await tailscale(["serve", "--bg", `--https=${httpsPort}`, `http://127.0.0.1:${port}`], {
+    timeoutMs: approvalMs,
+    onOutput: (stdout) => {
+      if (approveUrl) return;
+      approveUrl = approveLink(stdout, dnsName);
+      if (approveUrl) onApprove(approveUrl);
+    },
+  });
+  if (result.timedOut && approveUrl) throw new Error("Tailscale was not allowed to serve HTTPS within 10 minutes. Turn it on again to retry.");
+  if (!result.ok) throw new Error(lastLine(result) ?? "tailscale serve failed.");
   const url = servedUrl(await readJson<ServeStatus>(["serve", "status", "--json"]), port);
   if (!url) throw new Error("tailscale serve did not report the new HTTPS address.");
   return url;
@@ -161,5 +210,5 @@ export async function disableTailscaleHttps(port: number): Promise<void> {
   if (!url) return;
   const httpsPort = new URL(url).port || "443";
   const result = await tailscale(["serve", `--https=${httpsPort}`, "off"]);
-  if (!result.ok) throw new Error(result.stderr.trim().split("\n").at(-1) || "tailscale serve failed.");
+  if (!result.ok) throw new Error(lastLine(result) ?? "tailscale serve failed.");
 }
