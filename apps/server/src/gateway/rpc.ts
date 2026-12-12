@@ -5,6 +5,9 @@ import type { Frame } from "../vm/backend.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import type { Clones } from "./clones.ts";
 import type { FileTrees } from "./files.ts";
+import { threadStamp } from "./saved.ts";
+import { SavedThreadSearch, type SavedThread } from "./search.ts";
+import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
 import type { Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
@@ -12,7 +15,7 @@ import { KeptImages } from "./kept-images.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
-import { str, type Row, type Wire } from "./types.ts";
+import { str, threadsOf, type Projection, type Row, type Wire } from "./types.ts";
 
 /** One connected T3 client socket. */
 export interface RpcClient {
@@ -114,6 +117,9 @@ export class Rpc {
    * By session, not socket: the gateway gives every frame its own `RpcClient`.
    */
   private readonly visitedThreads = new Map<string, string>();
+  /** Message search and find in threads saved from VMs that are not connected. */
+  private readonly savedSearch: SavedThreadSearch;
+  private readonly savedFind = new SavedThreadFind();
 
   constructor(
     private readonly hub: Hub,
@@ -124,6 +130,7 @@ export class Rpc {
     /** Answers the composer's file search while a VM sleeps. Without it, that search fails as any read of a sleeping VM. */
     private readonly files?: FileTrees,
   ) {
+    this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
     this.local = {
       "server.probe": (call) => this.reply(call, {}),
       // A void answer is `null` in Effect's JSON; `undefined` would drop the `value` key the client requires.
@@ -177,6 +184,8 @@ export class Rpc {
         this.reply(call, { ...shell, threads: shell.archivedThreads });
       },
       "orchestration.searchThreads": (call) => this.searchThreads(call),
+      "orchestration.searchThread": (call) => this.findInThread(call),
+      "orchestration.searchThreadStream": (call) => this.findInThread(call),
       "pullRequests.list": (call) => this.pullRequestList(call),
       // A refresh someone pressed drops what the awake VMs cached. A sleeping VM reads the host again when it wakes.
       "pullRequests.invalidate": async (call) => {
@@ -896,26 +905,107 @@ export class Rpc {
   }
 
   /**
-   * Message search on every awake VM, ranked as T3 ranks one server's hits. Titles need no server: the client
-   * matches them itself from the shell, which covers sleeping VMs.
+   * Message search on every awake VM, and in the threads saved from the VMs that are not, ranked together as T3 ranks
+   * one server's hits, one hit per thread. Titles need no server: the client matches them itself from the shell.
    */
   private async searchThreads(call: Call) {
-    const answers = await this.awakeAnswers<{ matches?: SearchMatch[] }>(call.tag, () => call.payload);
+    const { payload } = call;
+    const limit = Math.min(50, Math.max(1, Math.trunc(Number(payload.limit ?? 50)) || 50));
+    // Read before any wait, so a VM is searched either live or from its saved threads.
+    const saved = payload.titlesOnly === true ? [] : this.savedThreads(payload.projectIds);
+    const id = String(call.id);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    call.client.cancels.set(id, cancel);
+    const [answers, savedMatches] = await Promise.all([
+      this.awakeAnswers<{ matches?: SearchMatch[] }>(call.tag, () => payload),
+      this.savedSearch.search((str(payload.query) ?? "").slice(0, 200), limit, saved, controller.signal),
+    ]).finally(() => {
+      if (call.client.cancels.get(id) === cancel) call.client.cancels.delete(id);
+    });
+    if (controller.signal.aborted || !call.client.open()) return;
     const found = answers.filter((answer) => answer.value !== null);
     if (answers.length && !found.length) {
       return call.client.send(tagged(call.id, { _tag: "OrchestrationSearchThreadsError", message: "Failed to search threads" }));
     }
-    const matches = found
+    const live = found.flatMap(({ vmId, value }) =>
       // A VM's hits count only for its own threads.
-      .flatMap(({ vmId, value }) => (value?.matches ?? []).filter((match) => this.hub.store.threadVm(match.threadId) === vmId))
-      .sort(
-        (left, right) =>
-          (right.quality ?? 0) - (left.quality ?? 0) ||
-          Number(left.source !== "user") - Number(right.source !== "user") ||
-          (right.messageCreatedAt ?? "").localeCompare(left.messageCreatedAt ?? ""),
-      )
-      .slice(0, Number(call.payload.limit ?? 50));
+      (value?.matches ?? []).filter((match) => this.hub.store.threadVm(match.threadId) === vmId),
+    );
+    const vmOf = new Map(saved.map((thread) => [thread.threadId, thread.vmId]));
+    const ranked = [...live, ...savedMatches.map((match) => this.hub.out(match, vmOf.get(match.threadId)!) as SearchMatch)].sort(
+      (left, right) =>
+        (right.quality ?? 0) - (left.quality ?? 0) ||
+        Number(left.source !== "user") - Number(right.source !== "user") ||
+        (right.messageCreatedAt ?? "").localeCompare(left.messageCreatedAt ?? ""),
+    );
+    // One hit per thread, as from one T3 server.
+    const matches: SearchMatch[] = [];
+    for (const match of ranked) {
+      if (matches.length === limit) break;
+      if (!matches.some((kept) => kept.threadId === match.threadId)) matches.push(match);
+    }
     this.reply(call, { matches });
+  }
+
+  /**
+   * The threads a message search reads from saved copies, newest first: those T3 would search, on VMs that are not
+   * connected, with a copy saved by their own VM.
+   */
+  private savedThreads(projectIds: unknown): SavedThread[] {
+    const shell = this.hub.shell();
+    const projects = new Set((shell.projects ?? []).map((project) => project.id));
+    const asked = Array.isArray(projectIds) ? new Set(projectIds) : undefined;
+    const placed = new Map(this.hub.store.threads().map((thread) => [thread.id, thread.vmId]));
+    const stamps = new Map<string, Map<string, string | null>>();
+    const threads: (SavedThread & { updatedAt: string })[] = [];
+    for (const row of shell.threads ?? []) {
+      const projectId = str(row.projectId);
+      const lineage = (row.lineage ?? {}) as Wire;
+      const hidden =
+        row.archivedAt != null ||
+        lineage.relationshipToParent === "subagent" ||
+        lineage.sideChat === true ||
+        lineage.workflowStep === true ||
+        (typeof row.delegatedFrom === "object" && row.delegatedFrom !== null) ||
+        (row.handoff as Wire | undefined)?.state === "departed";
+      if (hidden || !projectId || !projects.has(projectId) || (asked && !asked.has(projectId))) continue;
+      const vmId = placed.get(row.id);
+      if (!vmId || this.hub.fleet.backend(vmId)) continue;
+      if (!stamps.has(vmId)) stamps.set(vmId, this.hub.store.projectionStamps(vmId));
+      const stamp = stamps.get(vmId)?.get(row.id);
+      if (stamp === undefined) continue;
+      const version = JSON.stringify([vmId, stamp, threadStamp(row)]);
+      threads.push({ threadId: row.id, projectId, vmId, version, updatedAt: str(row.updatedAt) ?? "" });
+    }
+    return threads.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  }
+
+  /**
+   * Find in a thread (`searchThread`, `searchThreadStream`) whose VM is not connected, from its saved copy, archived
+   * or not, instead of waking the VM. A connected VM answers itself.
+   */
+  private findInThread(call: Call) {
+    const threadId = String(call.payload.threadId);
+    const vmId = this.hub.store.threadVm(threadId);
+    if (!vmId || this.hub.fleet.backend(vmId)) return this.forward(call);
+    const row = threadsOf(this.hub.shell()).find((thread) => thread.id === threadId);
+    const stamp = row && this.hub.store.projectionStamps(vmId).get(threadId);
+    const result =
+      row && stamp !== undefined
+        ? this.savedFind.find(
+            JSON.stringify([threadId, vmId, stamp, threadStamp(row)]),
+            () => this.hub.store.projection<Projection>(threadId, vmId),
+            call.payload,
+            this.hub.shellSequence(vmId),
+          )
+        : null;
+    if (!result) {
+      return call.client.send(tagged(call.id, { _tag: "OrchestrationV2SearchThreadError", cause: "This thread has no saved copy to search while its VM sleeps." }));
+    }
+    if (call.tag === "orchestration.searchThread") return this.reply(call, result);
+    this.chunk(call, result);
+    this.reply(call, null);
   }
 
   /**
