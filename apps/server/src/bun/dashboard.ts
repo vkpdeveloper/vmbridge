@@ -1,6 +1,7 @@
 import page from "@vmbridge/web/index.html";
 import watchPage from "@vmbridge/web/watch.html";
 import { withSecurityHeaders } from "../security-headers.ts";
+import { GzippedFiles } from "./compress.ts";
 
 const pages = { "/dashboard": page, "/dashboard/onboarding": page };
 
@@ -32,6 +33,7 @@ export async function openDashboard(development: boolean) {
   });
   // Bun adds the bundled files' routes only once the page was served.
   await Promise.all(["/dashboard", "/watch-page"].map((path) => fetch(new URL(path, files.url)).then((response) => response.arrayBuffer(), () => {})));
+  const gzipped = new GzippedFiles();
   return {
     routes: {},
     fetch: async (request: Request) => {
@@ -47,7 +49,7 @@ export async function openDashboard(development: boolean) {
         headers: etag ? { "if-none-match": etag } : {},
         redirect: "manual",
       });
-      return withSecurityHeaders(response);
+      return withSecurityHeaders(await gzipped.answer(request, response));
     },
     watchPage: () => fetch(new URL("/watch-page", files.url)),
     stop: () => files.stop(true),

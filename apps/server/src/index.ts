@@ -30,6 +30,7 @@ import { wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
 import type { Sql } from "./sql.ts";
 import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
+import { gzipJson } from "./bun/compress.ts";
 import { releaseCheck } from "./release.ts";
 import { isWatchPath, type Viewer } from "./watch/watch.ts";
 
@@ -148,6 +149,8 @@ export async function start(options: StartOptions = {}) {
   // A relayed stream's socket carries its viewer; any other is a T3 client's RPC socket, so the casts only drop the viewer case.
   const websocket: WebSocketHandler<Socket> = {
     maxPayloadLength: 16 * 1024 * 1024,
+    // Threads are JSON, which compresses to a fraction: devices reach VM Bridge over the internet or Tailscale.
+    perMessageDeflate: true,
     open(socket) {
       if ("viewer" in socket.data) socket.data.viewer.opened(socket);
       else gateway.opened(socket as ServerWebSocket<SocketData>);
@@ -202,7 +205,9 @@ export async function start(options: StartOptions = {}) {
           server.timeout(request, 100);
           return opencode.fetch(request, relay);
         }
-        if (isT3Path(path)) return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay);
+        if (isT3Path(path)) {
+          return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay).then((response) => gzipJson(request, response));
+        }
         // Before the dashboard's files, which would otherwise answer for any path.
         if (isWatchPath(path)) return watch.fetch(request, relay);
         // The dashboard lives under /dashboard, a path T3 clients never request, and its files at the root.

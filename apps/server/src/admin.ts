@@ -930,13 +930,23 @@ export class Admin {
           cleanup();
           controller.close();
         };
-        const send = (live: LiveMessage) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(live)}\n\n`));
+        const write = (text: string) => controller.enqueue(encoder.encode(`data: ${text}\n\n`));
+        const send = (live: LiveMessage) => write(JSON.stringify(live));
+        // Only an overview that differs from the last one sent: a working agent changes the fleet many times a second,
+        // and every overview the dashboard gets redraws it.
+        let lastOverview = "";
+        const sendOverview = () => {
+          const text = JSON.stringify({ type: "overview", overview: this.overview() } satisfies LiveMessage);
+          if (text === lastOverview) return;
+          lastOverview = text;
+          write(text);
+        };
         let timer: ReturnType<typeof setTimeout> | undefined;
         const changed = () => {
           timer ??= setTimeout(() => {
             timer = undefined;
-            send({ type: "overview", overview: this.overview() });
-          }, 200);
+            sendOverview();
+          }, 500);
         };
         const unsubscribe = traffic.subscribe((event) => send({ type: "traffic", event }));
         const notice = (shown: Notice) => send({ type: "notice", ...shown });
@@ -946,7 +956,7 @@ export class Admin {
         hub.on("shell", changed);
         // The cookie was checked when the stream opened. Stop sending once that session ends.
         const unwatch = auth.watch(request, close);
-        send({ type: "overview", overview: this.overview() });
+        sendOverview();
         cleanup = () => {
           clearTimeout(timer);
           clearInterval(heartbeat);

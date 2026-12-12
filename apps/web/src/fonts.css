@@ -1,0 +1,11 @@
+/*
+ * Latin only. Bun inlines every font file a stylesheet names, so each extra subset would cost its full size on every
+ * load. Text in other scripts falls back to the system font.
+ */
+@font-face {
+  font-family: "Mona Sans Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  src: url("@fontsource-variable/mona-sans/files/mona-sans-latin-wght-normal.woff2") format("woff2-variations");
+}

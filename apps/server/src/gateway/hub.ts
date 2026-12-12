@@ -139,6 +139,12 @@ export class Hub extends EventEmitter<HubEvents> {
   /** VMs whose latest T3 settings send failed, which the next sends to again whatever they report. */
   private readonly unsureSettings = new Set<string>();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Per device and thread, the VM and the newest sequence VM Bridge passed the device from that VM while it was awake.
+   * A device holding the thread only from there resumes its stream after that sequence instead of loading the whole
+   * thread again. One shown the saved copy since cannot: the copy's sequence is not the thread's.
+   */
+  private readonly liveThreads = new Map<string, { vmId: string; sequence: number }>();
   /** The most saving a VM's changed threads may add to putting it to sleep. What is not saved by then keeps its last copy. */
   sleepSaveMs = 15_000;
   /** Fleet-wide agent updates T3 started, by agent instance. */
@@ -1354,6 +1360,25 @@ export class Hub extends EventEmitter<HubEvents> {
       visible.push({ position: (visible.at(-1)?.position ?? -1) + 1, visibility: "synthetic", sourceThreadId: threadId, sourceItemId: item.id, item });
     }
     return { ...projection, turnItems, visibleTurnItems: visible };
+  }
+
+  /** Notes a sequence of the thread a device got from its VM while awake (see `liveThreads`). */
+  sawLive(clientId: string, vmId: string, threadId: string, sequence: unknown) {
+    if (typeof sequence !== "number") return;
+    const key = `${clientId}\n${threadId}`;
+    const seen = this.liveThreads.get(key);
+    if (seen?.vmId !== vmId || sequence > seen.sequence) this.liveThreads.set(key, { vmId, sequence });
+  }
+
+  /** Notes that a device got the saved copy of a thread, so it loads the thread whole once its VM is awake. */
+  sawSaved(clientId: string, threadId: string) {
+    this.liveThreads.delete(`${clientId}\n${threadId}`);
+  }
+
+  /** The `afterSequence` a device may resume the thread's stream from, if it holds the thread as its VM sent it. */
+  resumable(clientId: string, vmId: string, threadId: string, afterSequence: unknown) {
+    const seen = this.liveThreads.get(`${clientId}\n${threadId}`);
+    return typeof afterSequence === "number" && seen?.vmId === vmId && afterSequence <= seen.sequence ? afterSequence : undefined;
   }
 
   shellSequence(vmId: string) {

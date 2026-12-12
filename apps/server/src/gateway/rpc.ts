@@ -647,26 +647,30 @@ export class Rpc {
       throw error;
     }
     if (closed || !call.client.open()) return;
+    const { clientId } = call.client;
+    // Where the client holds the thread up to, as the VM sent it: the VM sends only what came after, rather than the
+    // whole thread. Unset while the client holds the saved copy, which the VM's sequence does not describe.
+    let after = this.hub.resumable(clientId, vmId, threadId, call.payload.afterSequence);
     const attach = () => {
       const backend = this.hub.fleet.backend(vmId);
       if (!backend || closed) return;
       end?.();
-      // Plain snapshots only: VM Bridge caches them, and a fresh one replaces the sleeping copy.
-      const input: Wire = {
-        ...call.payload,
-        acceptBoundedSnapshot: false,
-        acceptDeferredWork: false,
-        acceptCompactIds: false,
-        acceptCompactTurnItems: false,
-        acceptDedupedBodies: false,
-      };
-      delete input.afterSequence;
+      // The client's own forms but for those VM Bridge cannot rewrite paths in: compact IDs, turn items and bodies.
+      const input: Wire = { ...call.payload, acceptCompactIds: false, acceptCompactTurnItems: false, acceptDedupedBodies: false };
+      if (after === undefined) delete input.afterSequence;
+      else input.afterSequence = after;
+      // A bounded snapshot holds only the newest turns, so it is no copy to keep for while the VM sleeps.
+      const whole = input.acceptBoundedSnapshot !== true;
       end = backend.request(call.tag, input, (frame) => {
         // The VM going to sleep ends the native stream; keep the client's stream open on the cache.
         if (frame._tag === "Exit" && this.hub.store.vm(vmId)?.state !== "ready") return;
         for (const item of (frame.values ?? []) as Wire[]) {
-          if (item.kind === "snapshot") this.hub.cacheProjection(threadId, vmId, item.projection);
+          if (item.kind === "snapshot" && whole) this.hub.cacheProjection(threadId, vmId, item.projection);
           else if (item.kind === "event") this.hub.refreshProjectionSoon(vmId, threadId);
+          const sequence = item.kind === "snapshot" ? item.snapshotSequence : item.kind === "event" ? item.sequence : undefined;
+          if (typeof sequence !== "number") continue;
+          after = Math.max(after ?? sequence, sequence);
+          this.hub.sawLive(clientId, vmId, threadId, sequence);
         }
         call.client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
       });
@@ -674,6 +678,8 @@ export class Rpc {
     const sleepingSnapshot = () => {
       const projection = this.hub.sleepingProjection(threadId, vmId);
       if (!projection) return false;
+      after = undefined;
+      this.hub.sawSaved(clientId, threadId);
       this.chunk(call, { kind: "snapshot", snapshotSequence: this.hub.shellSequence(vmId), projection: this.hub.out(projection, vmId) });
       return true;
     };

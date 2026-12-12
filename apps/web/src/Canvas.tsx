@@ -77,8 +77,10 @@ const riskLevels = { low: "Low", medium: "Medium", high: "High" } as const;
 const vmState = (vm: VmInfo) => (vm.state === "provisioning" && vm.existingMachine ? vmStates.starting : vmStates[vm.state]);
 
 type Flow = {
-  /** Data is moving right now. */
+  /** Requests passed in the last few seconds: dots travel along it. */
   flowing: boolean;
+  /** The VM is working, drawn highlighted. Without requests, nothing moves: dots would repaint for the whole turn. */
+  busy?: boolean;
   /** Both ends are up; drawn solid instead of dashed. */
   live: boolean;
 };
@@ -336,8 +338,9 @@ const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-r
 /** A connection. While requests pass, dots travel along it in the direction the requests go. */
 function FlowEdgeView({ id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data }: EdgeProps<FlowEdge>) {
   const [path] = getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition });
-  const { flowing = false, live = false } = data ?? {};
+  const { flowing = false, busy = false, live = false } = data ?? {};
   const dots = flowing && !reducedMotion ? 2 : 0;
+  const highlighted = flowing || busy;
   const seconds = 1.6;
   return (
     <>
@@ -345,9 +348,9 @@ function FlowEdgeView({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
         id={id}
         path={path}
         style={{
-          stroke: flowing ? "color-mix(in oklab, var(--primary) 55%, transparent)" : live ? "#3a3a3a" : "#262626",
-          strokeWidth: flowing ? 1.75 : 1.25,
-          strokeDasharray: live || flowing ? undefined : "5 5",
+          stroke: highlighted ? "color-mix(in oklab, var(--primary) 55%, transparent)" : live ? "#3a3a3a" : "#262626",
+          strokeWidth: highlighted ? 1.75 : 1.25,
+          strokeDasharray: live || highlighted ? undefined : "5 5",
         }}
       />
       {Array.from({ length: dots }, (_, index) => (
@@ -408,7 +411,15 @@ function Controls({ fitKey }: { fitKey: string }) {
 }
 
 export function Canvas({ overview, traffic, onPair }: { overview: Overview; traffic: TrafficEvent[]; onPair: () => void }) {
-  const now = useTick(1_000);
+  // Moves on as each request leaves the flow window, so the dots stop, rather than every second.
+  const [flowClock, setFlowClock] = useState(Date.now);
+  useEffect(() => {
+    const current = Date.now();
+    const ends = traffic.filter((event) => event.kind !== "system" && event.at + flowWindowMs > current).map((event) => event.at + flowWindowMs);
+    if (!ends.length) return;
+    const timer = setTimeout(() => setFlowClock(Date.now()), Math.min(...ends) - current + 20);
+    return () => clearTimeout(timer);
+  }, [traffic, flowClock]);
   const [selected, setSelected] = useState<string | null>(null);
   const [menuTarget, setMenuTarget] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -416,11 +427,12 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
   const deleting = overview.vms.find((entry) => entry.id === deletingId) ?? null;
   const vm = overview.vms.find((entry) => entry.id === selected) ?? null;
   const narrow = useNarrow();
-  // The nodes are rebuilt every tick. Without their measured sizes React Flow hides each card until it
+  // The nodes are rebuilt on every change. Without their measured sizes React Flow hides each card until it
   // measures it again, which waits for a paint; a window on another desktop gets none and stays blank.
   const [sizes, setSizes] = useState<Record<string, { width: number; height: number }>>({});
 
   const { nodes, edges } = useMemo(() => {
+    const now = Date.now();
     const recent = traffic.filter((event) => now - event.at < flowWindowMs && event.kind !== "system");
     const flow = (match: (event: TrafficEvent) => boolean) => ({ flowing: recent.some(match) });
     const nodes: Node[] = [];
@@ -465,11 +477,11 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
         source: "bridge",
         target: entry.id,
         type: "flow",
-        data: { ...traffic, flowing: traffic.flowing || entry.state === "busy", live },
+        data: { ...traffic, busy: entry.state === "busy", live },
       });
     });
     return { nodes: nodes.map((node) => ({ ...node, measured: sizes[node.id] })), edges };
-  }, [overview, traffic, now, selected, narrow, sizes]);
+  }, [overview, traffic, flowClock, selected, narrow, sizes]);
 
   return (
     <div className="relative h-full">
@@ -509,7 +521,7 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
           </ReactFlow>
         </Stacked.Provider>
       </CanvasMenu>
-      {vm && <VmDetails key={vm.id} vm={vm} overview={overview} now={now} onClose={() => setSelected(null)} />}
+      {vm && <VmDetails key={vm.id} vm={vm} overview={overview} onClose={() => setSelected(null)} />}
       <AlertDialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeletingId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -843,7 +855,9 @@ function WatchLink({ vmId, url }: { vmId: string; url: string | null }) {
   );
 }
 
-function VmDetails({ vm, overview, now, onClose }: { vm: VmInfo; overview: Overview; now: number; onClose: () => void }) {
+function VmDetails({ vm, overview, onClose }: { vm: VmInfo; overview: Overview; onClose: () => void }) {
+  // Its times count up while it is open.
+  const now = useTick(1_000);
   const action = useAction();
   const projects = overview.projects.filter((project) => vm.projects.includes(project.id));
   const awake = vm.state === "ready" || vm.state === "busy";

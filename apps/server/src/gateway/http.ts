@@ -20,9 +20,12 @@ export interface SocketData {
 export interface ClientSocket {
   readonly data: SocketData;
   readonly readyState: number;
-  send(message: string): unknown;
+  send(message: string, compress?: boolean): unknown;
   close(code?: number, reason?: string): void;
 }
+
+/** Frames from this size are compressed for clients that accept it. Compressing makes short ones larger. */
+const compressFrom = 1024;
 
 /**
  * Accepts a `/ws` upgrade with `data` for the new socket, which then reports to `opened`, `received` and `closed`.
@@ -257,7 +260,7 @@ export class T3Gateway {
       return json({ projects, updatedAt: new Date().toISOString() });
     }
     const thread = /^\/api\/orchestration\/threads\/([^/]+)(?:\/(bounded|history|transcript))?$/.exec(path);
-    if (thread && request.method === "GET") return this.thread(decodeURIComponent(thread[1]!), thread[2], url);
+    if (thread && request.method === "GET") return this.thread(client.id, decodeURIComponent(thread[1]!), thread[2], url);
     if (path === pullRequestDiffPath && request.method === "POST") return this.pullRequestDiff(request);
     seen.failure = "not a route VM Bridge serves";
     return json({ error: "unsupported_bridge_route" }, 404);
@@ -394,10 +397,11 @@ export class T3Gateway {
    * Thread reads: from the VM when it is awake, from the saved copy of the thread while it sleeps. The copy is the
    * whole history, so the bounded snapshot is all of it, and a history page is for a cursor the VM gave while awake.
    */
-  private async thread(threadId: string, view: string | undefined, url: URL) {
+  private async thread(clientId: string, threadId: string, view: string | undefined, url: URL) {
     const vmId = await this.hub.routeSoon({ threadId });
     const backend = this.hub.fleet.backend(vmId);
     if (!backend) {
+      if (view !== "transcript") this.hub.sawSaved(clientId, threadId);
       // The copied transcript leaves out the waking notice, which is not part of the thread.
       const cached = view === "transcript" ? this.hub.store.projection<Projection>(threadId, vmId) : this.hub.sleepingProjection(threadId, vmId);
       if (!cached) return json({ error: "vm_sleeping_no_snapshot" }, 503);
@@ -418,6 +422,8 @@ export class T3Gateway {
     const upstream = await backend.http(`${url.pathname}?${query}`);
     const value = (await upstream.json()) as Wire;
     if (upstream.ok && !view && !value.hasMoreHistory && value.projection) this.hub.cacheProjection(threadId, vmId, value.projection);
+    // A snapshot the client loads, then resumes its stream from (see `Hub.sawLive`).
+    if (upstream.ok && (!view || view === "bounded")) this.hub.sawLive(clientId, vmId, threadId, value.snapshotSequence);
     return json(this.hub.out(value, vmId), upstream.status);
   }
 
@@ -442,7 +448,9 @@ export class T3Gateway {
       clientId: socket.data.clientId,
       cancels: socket.data.cancels,
       send: (frame) => {
-        if (socket.readyState === open) socket.send(JSON.stringify(frame));
+        if (socket.readyState !== open) return;
+        const text = JSON.stringify(frame);
+        socket.send(text, text.length >= compressFrom);
       },
       open: () => socket.readyState === open && this.clients.valid(socket.data.clientId),
     };

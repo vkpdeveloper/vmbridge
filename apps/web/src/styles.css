@@ -2,6 +2,15 @@
 @import "tw-animate-css";
 @import "@xyflow/react/dist/base.css";
 
+/* Latin only, as in fonts.css. */
+@font-face {
+  font-family: "Fragment Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url("@fontsource/fragment-mono/files/fragment-mono-latin-400-normal.woff2") format("woff2");
+}
+
 /* The variants shadcn's components rely on (from shadcn/tailwind.css). */
 @custom-variant dark (&:is(.dark *));
 @custom-variant data-open {

@@ -1,6 +1,6 @@
 // The watch page: a VM's screen, live and view-only. The token in the address is the only credential, and VM Bridge
 // passes the screen's stream through `<this address>/stream`, so the page needs nothing else.
-import "@fontsource-variable/mona-sans";
+import "../fonts.css";
 import RFB from "@novnc/novnc";
 import "./watch.css";
 

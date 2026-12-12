@@ -41,7 +41,7 @@ function fakeT3() {
   const state = {
     sockets,
     shell: { threads: [{ id: "t1", status: "idle" }], archivedThreads: [], projects: [] } as Shell,
-    answer: (tag: string, _payload: Wire): unknown => (tag.toLowerCase().includes("subscribe") ? open : null),
+    answer: (tag: string, _payload: Wire, _requestId?: unknown): unknown => (tag.toLowerCase().includes("subscribe") ? open : null),
     /** A thread's whole history, as `GET /api/orchestration/threads/:threadId` answers it. */
     thread: async (threadId: string): Promise<Response> =>
       Response.json({ snapshotSequence: 1, projection: { thread: { id: threadId }, updatedAt: "2026-01-01T00:00:00.000Z", turnItems: [], visibleTurnItems: [] } }),
@@ -66,7 +66,7 @@ function fakeT3() {
       async message(socket, raw) {
         const frame = JSON.parse(String(raw)) as Wire;
         if (frame._tag !== "Request") return;
-        const value = await state.answer(String(frame.tag), frame.payload as Wire);
+        const value = await state.answer(String(frame.tag), frame.payload as Wire, frame.id);
         if (value === open) return;
         const exit = value === fail ? { _tag: "Failure", cause: [] } : { _tag: "Success", value };
         socket.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }));
@@ -1715,6 +1715,79 @@ describe("instructions", () => {
     expect(synced.at(-1)!.instructions).toEqual([]);
     expect(store.vm(vm.id)?.skills).toBe(skills.state().fingerprint);
     expect(synced).toHaveLength(3);
+  });
+});
+
+describe("a thread stream", () => {
+  /** Subscribes `clientId` to t1 and returns what the VM was asked for, and a way for the VM to send it items. */
+  async function streams() {
+    const { fleet, store, t3, traffic } = setup();
+    const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
+    fleet.onConnect = async () => {};
+    const asked: Wire[] = [];
+    let streamId: unknown;
+    t3.state.answer = (tag, payload, requestId) => {
+      if (tag === "orchestration.subscribeThread") {
+        asked.push(payload);
+        streamId = requestId;
+      }
+      return tag.toLowerCase().includes("subscribe") ? open : null;
+    };
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.setThreadVm("t1", vm.id);
+    const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false);
+    let id = 0;
+    const sent: Wire[] = [];
+    const subscribe = async (clientId: string, payload: Wire) => {
+      const client: RpcClient = { clientId, cancels: new Map(), send: (frame) => void sent.push(frame as Wire), open: () => true };
+      const count = asked.length;
+      await rpc.handle(client, { _tag: "Request", id: ++id, tag: "orchestration.subscribeThread", payload: { threadId: "t1", ...payload } });
+      await until(() => asked.length === count + 1);
+      return asked.at(-1)!;
+    };
+    /** Sends the last stream items from the VM, and waits for VM Bridge to pass them on. */
+    const send = async (values: Wire[]) => {
+      const count = sent.length;
+      for (const socket of t3.sockets) socket.send(JSON.stringify({ _tag: "Chunk", requestId: streamId, values }));
+      await until(() => sent.length === count + 1);
+    };
+    return { hub, store, vm, subscribe, send };
+  }
+  const client = { acceptBoundedSnapshot: true, acceptCompactIds: true, acceptCompactTurnItems: true, acceptDedupedBodies: true, acceptTextDeltas: true };
+
+  test("resumes after what the device got from the VM, instead of loading the whole thread again", async () => {
+    const { hub, store, vm, subscribe } = await streams();
+    // Never got the thread from VM Bridge: its sequence may be from the saved copy.
+    expect(await subscribe("c1", { ...client, afterSequence: 8 })).toEqual({ threadId: "t1", ...client, acceptCompactIds: false, acceptCompactTurnItems: false, acceptDedupedBodies: false });
+
+    hub.sawLive("c1", vm.id, "t1", 8);
+    expect((await subscribe("c1", { ...client, afterSequence: 8 })).afterSequence).toBe(8);
+    expect((await subscribe("c1", { ...client, afterSequence: 9 })).afterSequence).toBeUndefined();
+    expect((await subscribe("c2", { ...client, afterSequence: 8 })).afterSequence).toBeUndefined();
+    expect((await subscribe("c1", { ...client, afterSequence: 8 })).afterSequence).toBe(8);
+
+    // Shown the saved copy since: the whole thread again.
+    hub.sawSaved("c1", "t1");
+    expect((await subscribe("c1", { ...client, afterSequence: 8 })).afterSequence).toBeUndefined();
+    expect(store.projection("t1", vm.id)).toBeNull();
+    hub.close();
+  });
+
+  test("notes the sequences the VM sends, and keeps only a whole snapshot as the saved copy", async () => {
+    const { hub, store, vm, subscribe, send } = await streams();
+    const projection = (title: string) => ({ thread: { id: "t1", title }, updatedAt: "2026-01-01T00:00:00.000Z", turnItems: [], visibleTurnItems: [] });
+
+    await subscribe("c1", client);
+    await send([{ kind: "snapshot", snapshotSequence: 7, projection: projection("newest turns"), hasMoreHistory: true }, { kind: "event", sequence: 9, event: {} }]);
+    expect(store.projection("t1", vm.id)).toBeNull();
+    expect((await subscribe("c1", { ...client, afterSequence: 9 })).afterSequence).toBe(9);
+
+    await subscribe("c1", { threadId: "t1" });
+    await send([{ kind: "snapshot", snapshotSequence: 12, projection: projection("whole") }]);
+    expect(store.projection<Projection>("t1", vm.id)?.thread?.title).toBe("whole");
+    expect((await subscribe("c1", { ...client, afterSequence: 12 })).afterSequence).toBe(12);
+    hub.close();
   });
 });
 
