@@ -23,12 +23,13 @@ function fakeVm() {
   const assets: { path: string; range: string | null }[] = [];
   let minted = 0;
   let assetResponse = () => new Response("png", { headers: { "content-type": "image/png", "cache-control": "private, max-age=3600" } });
+  let assetAnswer: Wire = {};
   const answer = (tag: string, payload: Wire): Wire => {
     if (tag === "attachments.createUploadUrl") {
       minted++;
       return { attachmentId: `pending-00000000-0000-4000-8000-00000000000${minted}`, relativeUrl: `/api/attachments/upload/vmtoken${minted}`, expiresAt: 1 };
     }
-    if (tag === "assets.createUrl") return { relativeUrl: "/api/assets/payload.signature/image.png", expiresAt: 2, sourcePath: "/workspace/a.png" };
+    if (tag === "assets.createUrl") return { relativeUrl: "/api/assets/payload.signature/image.png", expiresAt: 2, sourcePath: "/workspace/a.png", ...assetAnswer };
     return { from: tag, payload };
   };
   const backend = {
@@ -50,7 +51,14 @@ function fakeVm() {
       return assetResponse();
     },
   } as unknown as Backend;
-  return { backend, requests, uploads, assets, serve: (response: () => Response) => (assetResponse = response) };
+  return {
+    backend,
+    requests,
+    uploads,
+    assets,
+    serve: (response: () => Response) => (assetResponse = response),
+    answerAssets: (extra: Wire) => (assetAnswer = extra),
+  };
 }
 
 function setup(backends: Record<string, Backend | undefined>, capabilities?: Wire) {
@@ -191,6 +199,9 @@ describe("attachments through VM Bridge", () => {
   test("asset URLs come from the attachment's VM and point at VM Bridge, which relays them", async () => {
     const vm1 = fakeVm();
     const vm2 = fakeVm();
+    // Not an image, so VM Bridge keeps no copy of it.
+    vm1.serve(() => new Response("pdf", { headers: { "content-type": "application/pdf", "cache-control": "private, max-age=3600" } }));
+    vm2.serve(() => new Response("pdf", { headers: { "content-type": "application/pdf" } }));
     const { call, fetch, close } = setup({ vm1: vm1.backend, vm2: vm2.backend });
     const minted = value(await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` } }));
     expect(minted).toMatchObject({ relativeUrl: "/api/assets/vm1.payload.signature/image.png", expiresAt: 2 });
@@ -199,11 +210,15 @@ describe("attachments through VM Bridge", () => {
     await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: "thread-one-11111111-2222-4333-8444-555555555555-pdf" } });
     expect(vm2.requests.map((request) => request.tag)).toEqual(["assets.createUrl"]);
 
-    const image = await fetch(String(minted.relativeUrl), { headers: { range: "bytes=0-1" } });
-    expect(await image.text()).toBe("png");
-    expect(vm1.assets).toEqual([{ path: "/api/assets/payload.signature/image.png", range: "bytes=0-1" }]);
-    expect(image.headers.get("cache-control")).toBe("private, max-age=3600");
-    expect(image.headers.get("content-security-policy")).toBeNull();
+    const file = await fetch(String(minted.relativeUrl), { headers: { range: "bytes=0-1" } });
+    expect(await file.text()).toBe("pdf");
+    // Looked at once to see it is no image, then relayed with the client's range.
+    expect(vm1.assets).toEqual([
+      { path: "/api/assets/payload.signature/image.png", range: null },
+      { path: "/api/assets/payload.signature/image.png", range: "bytes=0-1" },
+    ]);
+    expect(file.headers.get("cache-control")).toBe("private, max-age=3600");
+    expect(file.headers.get("content-security-policy")).toBeNull();
 
     // A page the VM sends is sandboxed here whatever its own policy says: VM Bridge's origin also serves the dashboard.
     const bridgePolicy = "sandbox allow-scripts allow-forms allow-popups allow-downloads";
@@ -239,6 +254,59 @@ describe("attachments through VM Bridge", () => {
 
     const missing = await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: "pending-11111111-2222-4333-8444-555555555555" } });
     expect(missing.cause).toEqual([{ _tag: "Fail", error: expect.objectContaining({ _tag: "AssetAttachmentNotFoundError" }) }]);
+    close();
+  });
+
+  test("a thread's image is kept, so it still shows once its VM sleeps, and is fetched from the VM once", async () => {
+    const vm1 = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { call, fetch, close } = setup(backends);
+    const resource = { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555`, disposition: "inline" };
+    const minted = value(await call("assets.createUrl", { resource }));
+    expect(String(minted.relativeUrl)).toMatch(/^\/api\/assets\/kept\.[\da-f-]{36}\/image\.png$/);
+    expect(minted.sourcePath).toBe("/vms/vm1/workspace/a.png");
+    const image = await fetch(String(minted.relativeUrl));
+    expect(await image.text()).toBe("png");
+    expect(image.headers.get("content-type")).toBe("image/png");
+    expect(image.headers.get("content-security-policy")).toContain("sandbox");
+    // The same resource, with its keys in another order, reuses the copy.
+    expect(value(await call("assets.createUrl", { resource: { disposition: "inline", attachmentId: resource.attachmentId, _tag: "attachment" } })).relativeUrl).toBe(minted.relativeUrl);
+    expect(vm1.assets).toHaveLength(1);
+
+    // Asleep: the link the client already has works, and a new one points at the same copy without asking the VM.
+    backends.vm1 = undefined;
+    const requests = vm1.requests.length;
+    expect(await (await fetch(String(minted.relativeUrl))).text()).toBe("png");
+    expect(value(await call("assets.createUrl", { resource }))).toMatchObject({ relativeUrl: minted.relativeUrl, sourcePath: "/vms/vm1/workspace/a.png" });
+    expect(vm1.requests).toHaveLength(requests);
+    close();
+  });
+
+  test("a changed workspace image is kept again, a large one is only relayed, and copies unused for a day are deleted", async () => {
+    const vm1 = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { hub, call, fetch, close } = setup(backends);
+    const resource = { _tag: "workspace-file", threadId: threadUuid, path: "chart.png" };
+    vm1.answerAssets({ fileRevision: "r1" });
+    const first = String(value(await call("assets.createUrl", { resource })).relativeUrl);
+    expect(String(value(await call("assets.createUrl", { resource })).relativeUrl)).toBe(first);
+    expect(vm1.assets).toHaveLength(1);
+    vm1.answerAssets({ fileRevision: "r2" });
+    vm1.serve(() => new Response("png2", { headers: { "content-type": "image/png" } }));
+    const second = String(value(await call("assets.createUrl", { resource })).relativeUrl);
+    expect(second).not.toBe(first);
+    expect((await fetch(first)).status).toBe(404);
+    expect(await (await fetch(second)).text()).toBe("png2");
+
+    vm1.serve(() => new Response(bytes(10 * 1024 * 1024 + 1), { headers: { "content-type": "image/png" } }));
+    const large = value(await call("assets.createUrl", { resource: { _tag: "tool-output-image", threadId: threadUuid, itemId: "item1", index: 0 } }));
+    expect(large.relativeUrl).toBe("/api/assets/vm1.payload.signature/image.png");
+
+    expect(hub.images.sweep(Date.now() + 23 * 60 * 60_000)).toBe(0);
+    expect(hub.images.sweep(Date.now() + 25 * 60 * 60_000)).toBe(1);
+    expect((await fetch(second)).status).toBe(404);
+    backends.vm1 = undefined;
+    expect(failure(await call("assets.createUrl", { resource }))).toContain("This VM is asleep.");
     close();
   });
 

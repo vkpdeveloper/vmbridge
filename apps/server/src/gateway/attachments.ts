@@ -133,6 +133,11 @@ export class Attachments {
     return received === size;
   }
 
+  /** Deletes uploads past their day. Minting an upload URL does too; this covers a VM Bridge where nobody uploads. */
+  sweep() {
+    this.db.run("DELETE FROM attachment_uploads WHERE expires_at <= ?", Date.now());
+  }
+
   /** `attachments.delete`. */
   remove(attachmentId: string) {
     this.db.run("DELETE FROM attachment_uploads WHERE id = ?", attachmentId);

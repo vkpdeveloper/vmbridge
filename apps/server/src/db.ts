@@ -365,6 +365,28 @@ export const migrations = [
   `
   ALTER TABLE vms ADD COLUMN spot_capacity TEXT;
   `,
+  // Images threads show, kept for while their VMs sleep (see gateway/kept-images.ts). `key` is the resource as clients
+  // name it, `id` names the copy in its URL, and `answer` is the rest of what T3 said about it. The bytes are in 1 MB
+  // chunks, under Durable Object SQL's 2 MB limit. A copy unused for a day is deleted.
+  `
+  CREATE TABLE kept_images (
+    key TEXT PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    disposition TEXT,
+    revision TEXT,
+    answer TEXT NOT NULL,
+    used_at INTEGER NOT NULL
+  );
+  CREATE INDEX kept_images_used_at ON kept_images (used_at);
+  CREATE TABLE kept_image_chunks (
+    image_id TEXT NOT NULL REFERENCES kept_images(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (image_id, seq)
+  );
+  `,
 ];
 
 /**

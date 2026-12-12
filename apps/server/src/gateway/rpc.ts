@@ -8,6 +8,7 @@ import type { FileTrees } from "./files.ts";
 import { isHeldCommand } from "./held.ts";
 import type { Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
+import { KeptImages } from "./kept-images.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
@@ -758,7 +759,8 @@ export class Rpc {
   /**
    * An asset URL from the VM that has the asset, made to point at VM Bridge, which relays it. Like other reads, it does
    * not wake a sleeping VM. An upload VM Bridge still holds is its own to answer for, and so is a sleeping VM's project
-   * logo it kept.
+   * logo it kept. A thread's image points at the copy VM Bridge keeps (see `KeptImages`), so it shows while the VM
+   * sleeps.
    */
   private async assetUrl(call: Call) {
     const resource = (call.payload.resource ?? {}) as Wire;
@@ -768,9 +770,12 @@ export class Rpc {
     const favicon = resource._tag === "project-favicon";
     // A project not on a VM yet has a favicon VM Bridge may have kept, and no VM to route to.
     const vmId = attachmentId ? this.hub.attachmentVm(attachmentId) : favicon ? this.hub.routeOrNull(call.payload) : this.hub.route(call.payload);
+    const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
+    const imageKey = KeptImages.key(resource);
+    const kept = !backend && imageKey ? this.hub.images.answer(imageKey) : undefined;
+    if (kept) return this.reply(call, kept);
     // The client tells this error apart: a pending upload it cannot find is one to upload again.
     if (!vmId && !favicon) return call.client.send(tagged(call.id, { _tag: "AssetAttachmentNotFoundError", resource }));
-    const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
     if (!vmId || !backend) {
       const cwd = favicon ? str(resource.cwd) : undefined;
       const project = cwd ? projectForPath(cwd, this.hub.projects()) : undefined;
@@ -790,7 +795,8 @@ export class Rpc {
     const result = exit.exit as Wire | undefined;
     if (result?._tag !== "Success") return call.client.send({ ...(this.hub.out(exit, vmId) as Wire), requestId: call.id });
     const value = this.hub.out(result.value, vmId) as Wire;
-    this.reply(call, { ...value, relativeUrl: relayedAssetUrl(vmId, value.relativeUrl) });
+    const image = imageKey ? await this.hub.images.keep(imageKey, resource, value, backend) : undefined;
+    this.reply(call, image ?? { ...value, relativeUrl: relayedAssetUrl(vmId, value.relativeUrl) });
   }
 
   /**

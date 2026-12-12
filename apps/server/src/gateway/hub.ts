@@ -18,6 +18,7 @@ import { hasSettings, mergeSettings, refusedSettings } from "./fleet-settings.ts
 import type { FileTrees, Worktree } from "./files.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
+import { KeptImages } from "./kept-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
@@ -158,6 +159,8 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly attachments: Attachments;
   /** Each project's logo, kept for while its VMs sleep. */
   readonly icons: ProjectIcons;
+  /** Images threads show, kept for while their VMs sleep. */
+  readonly images: KeptImages;
 
   constructor(
     readonly store: Store,
@@ -173,6 +176,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.setMaxListeners(0);
     this.attachments = new Attachments(store.db);
     this.icons = new ProjectIcons(store.db);
+    this.images = new KeptImages(store.db);
     this.reported = new Map([...store.snapshots<Shell>("shell")].map(([vmId, shell]) => [vmId, this.owned(vmId, shell)]));
     for (const vmId of this.reported.keys()) this.overlay(vmId);
     this.configs = store.snapshots<ServerConfig>("config");

@@ -48,6 +48,15 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
           traffic.record({ kind: "system", operation: "watch reclaims", status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
     },
+    // Thread images kept for sleeping VMs that no device asked for in a day, and uploads past their day.
+    {
+      name: "clear kept files",
+      everyMs: 60 * 60_000,
+      run: async () => {
+        hub.images.sweep();
+        hub.attachments.sweep();
+      },
+    },
     { name: "Codex sign-in refresh", everyMs: 60 * 60_000, run: () => fleet.syncCodexAuth().catch(() => {}) },
     // Hourly, so a restart never pushes it far past a day. It refreshes only a connection left unused for a day.
     {
