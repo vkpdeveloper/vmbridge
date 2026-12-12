@@ -731,8 +731,18 @@ export const boatProvider: ProviderDefinition = {
         // Boat's transitional states list as stopped. Keep them apart so a waking VM is not slept again.
         for (const [id, state] of states) {
           if (state !== "stopped") continue;
-          const { state: native } = await get(id);
-          if (running.has(native) || settling.has(native)) states.set(id, "running" satisfies ProviderState);
+          let native: string;
+          try {
+            ({ state: native } = await get(id));
+          } catch (error) {
+            if (notFound(error)) {
+              states.delete(id);
+              continue;
+            }
+            throw error;
+          }
+          if (native === "deleted") states.delete(id);
+          else if (running.has(native) || settling.has(native)) states.set(id, "running" satisfies ProviderState);
         }
         return states;
       },
