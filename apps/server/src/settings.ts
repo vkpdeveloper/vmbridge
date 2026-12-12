@@ -64,6 +64,8 @@ interface SettingValues {
   budgetNoticeMonth: number | null;
   /** The latest VM Bridge release seen on GitHub, for the dashboard's update notice. Checked every few hours. */
   latestRelease: { version: string; checkedAt: number } | null;
+  /** When the database file was last checked for space to give back (see bun/sqlite.ts `compactDatabase`). */
+  compactedAt: number | null;
 }
 
 /** The dashboard password's hash. Older versions kept it unencrypted, as the `dashboardKeyHash` setting. */
@@ -105,6 +107,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   budget: () => ({ monthlyUsd: null, stopAtLimit: false }),
   budgetNoticeMonth: () => null,
   latestRelease: () => null,
+  compactedAt: () => null,
 };
 
 export class Settings {

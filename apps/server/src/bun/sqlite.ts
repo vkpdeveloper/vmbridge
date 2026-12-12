@@ -2,6 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { migrate } from "../db.ts";
+import type { Settings } from "../settings.ts";
 import type { Sql, SqlValue } from "../sql.ts";
 
 /** `Sql` on bun:sqlite. Statements are cached by their text, so the core can pass SQL strings freely. */
@@ -31,6 +32,29 @@ export class BunSql implements Sql {
   close() {
     this.database.close();
   }
+}
+
+/** How often the database file is checked for space to give back. */
+export const compactEveryMs = 3 * 24 * 60 * 60_000;
+
+/**
+ * Gives the disk back the space deleted rows left, at most every 3 days and only when at least a tenth of the file is
+ * free: SQLite reuses that space for new rows but never shrinks the file. VACUUM rewrites the whole database and blocks
+ * for a few seconds, so it waits for that much to gain. Returns the sizes in bytes when it compacted.
+ */
+export function compactDatabase(db: BunSql, settings: Pick<Settings, "get" | "set">, now = Date.now()) {
+  const last = settings.get("compactedAt");
+  if (last !== null && now - last < compactEveryMs) return undefined;
+  settings.set("compactedAt", now);
+  const pages = () => db.one<{ count: number }>("SELECT page_count AS count FROM pragma_page_count()")!.count;
+  const pageSize = db.one<{ size: number }>("SELECT page_size AS size FROM pragma_page_size()")!.size;
+  const free = db.one<{ count: number }>("SELECT freelist_count AS count FROM pragma_freelist_count()")!.count;
+  const before = pages();
+  if (free < before / 10) return undefined;
+  db.exec("VACUUM");
+  // VACUUM in WAL mode leaves a copy of the whole database in the WAL file until a checkpoint.
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  return { before: before * pageSize, after: pages() * pageSize };
 }
 
 export function openDatabase(path: string): BunSql {

@@ -14,7 +14,7 @@ import { withSecurityHeaders } from "./security-headers.ts";
 import { runJobs } from "./bun/jobs.ts";
 import { bunPasswords } from "./bun/password.ts";
 import { openSocket } from "./bun/socket.ts";
-import { openDatabase } from "./bun/sqlite.ts";
+import { compactDatabase, openDatabase } from "./bun/sqlite.ts";
 import { openEncryption } from "./encryption.ts";
 import { openBridge } from "./bridge.ts";
 import { notifyMac } from "./bun/notify.ts";
@@ -251,10 +251,24 @@ export async function start(options: StartOptions = {}) {
   };
   // Follows Tailscale coming up or changing address, and the local network appearing or changing.
   const addresses = { name: "addresses", everyMs: 5_000, run: () => listeners.apply() };
+  // Checked hourly and on start, so a server restarted more often than every 3 days still compacts.
+  const compact = {
+    name: "compact database",
+    everyMs: 60 * 60_000,
+    run: async () => {
+      const started = performance.now();
+      const sizes = compactDatabase(db, settings);
+      if (!sizes) return;
+      const mb = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
+      console.log(`[database] compacted from ${mb(sizes.before)} to ${mb(sizes.after)} in ${Math.round(performance.now() - started)} ms`);
+    },
+  };
+  void compact.run();
   if (compiled) void release.job.run();
   const stopJobs = runJobs([
     ...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch }),
     localSkills,
+    compact,
     ...(host ? [] : [addresses]),
     ...(compiled ? [release.job] : []),
   ]);
