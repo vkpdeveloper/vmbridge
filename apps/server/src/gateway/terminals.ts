@@ -182,7 +182,7 @@ export class Terminals {
    * `terminal.attach` and `terminal.observe`. The client's stream outlives the VM's: when the VM sleeps or its socket
    * drops, it waits, and attaches again once the VM is back. That attach resumes the session (it does not apply a
    * fresh launch's settings again) and asks for output after the last the client got, as T3 clients do when they
-   * reconnect. Only T3 ending the stream itself ends the client's.
+   * reconnect. The stream ends when T3 ends it or the VM is removed.
    */
   private async follow(call: TerminalCall) {
     const { client, payload } = call;
@@ -215,7 +215,10 @@ export class Terminals {
 
     const request = (): Wire => {
       // Undefined drops the client's own cursor once it no longer holds, as after a clear.
-      const cursor = generation !== null && last !== null ? { sessionGeneration: generation, afterSequence: last } : { sessionGeneration: undefined, afterSequence: undefined };
+      const cursor =
+        generation !== null && last !== null
+          ? { sessionGeneration: generation, afterSequence: last }
+          : { sessionGeneration: undefined, afterSequence: undefined };
       const next = { ...payload, ...cursor, ...(attaching && replied ? { resume: true } : {}) };
       return attaching ? this.launch(next, vmId) : next;
     };
@@ -223,6 +226,7 @@ export class Terminals {
     const end = () => {
       closed = true;
       this.hub.off("awake", onAwake);
+      this.hub.off("offline", onOffline);
       client.cancels.delete(id);
     };
 
@@ -232,6 +236,7 @@ export class Terminals {
       upstream?.stop();
       try {
         const stop = backend.request(call.tag, request(), (frame) => {
+          if (closed) return;
           if (frame._tag === "Chunk") {
             const events = (frame.values ?? []) as Wire[];
             for (const event of events) track(event);
@@ -257,13 +262,24 @@ export class Terminals {
     };
     const onAwake = (awoken: string) => awoken === vmId && attach();
 
-    this.hub.on("awake", onAwake);
-    client.cancels.set(id, () => {
-      closed = true;
-      this.hub.off("awake", onAwake);
+    const cancel = () => {
+      end();
       upstream?.stop();
-    });
+    };
+    const onOffline = (offline: string) => {
+      if (offline !== vmId || closed) return;
+      const vm = this.hub.store.vm(vmId);
+      if (vm && vm.state !== "gone") return;
+      cancel();
+      client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success" } });
+    };
+
+    this.hub.on("awake", onAwake);
+    this.hub.on("offline", onOffline);
+    client.cancels.set(id, cancel);
     if (this.hub.fleet.backend(vmId)) return attach();
+    onOffline(vmId);
+    if (closed) return;
     // Re-attaching and observing wait for the VM. A first attach means someone opened the terminal, so it wakes the VM.
     if (!attaching || payload.resume === true) return;
     try {

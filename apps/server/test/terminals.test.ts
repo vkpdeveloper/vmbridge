@@ -281,6 +281,20 @@ describe("terminal RPC", () => {
     hub.close();
   });
 
+  test("a sleeping VM can resume a terminal stream, but a deleted VM ends it", async () => {
+    const { store, fleet, hub, rpc } = setup({});
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "terminal.observe", { threadId: "t1", terminalId: "term-1" }));
+    store.updateVm("vm1", { state: "sleeping" });
+    fleet.emit("offline", "vm1");
+    expect(sent).toEqual([]);
+    store.deleteVm("vm1");
+    fleet.emit("offline", "vm1");
+    expect(sent).toEqual([{ _tag: "Exit", requestId: 1, exit: { _tag: "Success" } }]);
+    expect(rpcClient.cancels.size).toBe(0);
+    hub.close();
+  });
+
   test("input to a VM that is not connected fails at once, starts waking a sleeping VM, and is never sent later", async () => {
     const vm1 = fakeVm();
     const backends: Record<string, Backend | undefined> = {};
