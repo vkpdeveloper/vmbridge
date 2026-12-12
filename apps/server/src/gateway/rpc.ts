@@ -6,6 +6,7 @@ import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import type { Clones } from "./clones.ts";
 import type { FileTrees } from "./files.ts";
 import { isHeldCommand } from "./held.ts";
+import type { Terminals } from "./terminals.ts";
 import type { Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
@@ -123,6 +124,8 @@ export class Rpc {
     private readonly githubConnected: () => boolean,
     /** Answers the composer's file search while a VM sleeps. Without it, that search fails as any read of a sleeping VM. */
     private readonly files?: FileTrees,
+    /** T3's terminals on the VMs. Without it, terminal requests are refused as any request VM Bridge does not support. */
+    terminals?: Terminals,
   ) {
     this.local = {
       "server.probe": (call) => this.reply(call, {}),
@@ -211,6 +214,7 @@ export class Rpc {
         const vmId = this.hub.store.threadVm(String(call.payload.threadId));
         return vmId && this.hub.fleet.backend(vmId) ? this.forward(call) : this.reply(call, { cancelled: false });
       },
+      ...terminals?.handlers,
       "filesystem.browse": (call) => this.browse(call),
       "filesystem.getMetadata": (call) => this.metadata(call),
       "vcs.listRefs": (call) => this.listRefs(call),
