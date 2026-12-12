@@ -610,7 +610,17 @@ export class Hub extends EventEmitter<HubEvents> {
     };
   }
 
-  descriptor(): Wire {
+  private activeConfigs() {
+    const live = new Set(
+      this.store
+        .vms()
+        .filter((vm) => vm.state !== "gone")
+        .map((vm) => vm.id),
+    );
+    return [...this.configs].flatMap(([vmId, config]) => (live.has(vmId) ? [config] : []));
+  }
+
+  descriptor(configs = this.activeConfigs()): Wire {
     const native = [...this.configs.values()][0]?.environment;
     const nativeCapabilities = (native?.capabilities ?? {}) as Wire;
     const fileAttachments = nativeCapabilities.fileAttachments as { maxUploadBytes?: number } | undefined;
@@ -634,7 +644,7 @@ export class Hub extends EventEmitter<HubEvents> {
           ? { fileAttachments: { maxUploadBytes: Math.min(fileAttachments.maxUploadBytes, maxUploadBytes) } }
           : {}),
         // Thread and pull request features each VM serves for its own threads. See `capabilities.ts`.
-        ...relayedCapabilities([...this.configs].filter(([vmId]) => this.store.vm(vmId)?.state !== "gone").map(([, config]) => config)),
+        ...relayedCapabilities(configs),
         // VM Bridge signals linked thread changes itself, from every VM. See `Rpc.linkedThreadRefreshes`.
         linkedThreadRefreshes: true,
       },
@@ -656,7 +666,8 @@ export class Hub extends EventEmitter<HubEvents> {
     if (!entry) throw new Error("VM Bridge is starting its first VM. Try again in a minute.");
     const [vmId, native] = entry;
     const base = this.out(native, vmId) as ServerConfig;
-    base.environment = this.descriptor();
+    const configs = this.activeConfigs();
+    base.environment = this.descriptor(configs);
     base.auth = bridgeAuth;
     const agents = this.agents();
     base.providers = agents;
@@ -671,6 +682,17 @@ export class Hub extends EventEmitter<HubEvents> {
       base.settings.secretProviders = {};
       base.settings.usageLimitSources = {};
       base.settings.textGenerators = {};
+    }
+    // These settings belong to one server. The gateway cannot save a provider or resolve its references.
+    delete base.secretProviderSettings;
+    delete base.secretReferences;
+    delete base.secretRequestReferences;
+    if (base.featureFlags) base.featureFlags = { ...(base.featureFlags as Wire), secretProviders: false };
+    // A saved transcript has no provider catalog for resolving skill labels.
+    delete base.threadFindServerSkills;
+    for (const key of ["threadFind", "threadFindProgressive", "threadResumeCompletionMarker"]) {
+      if (configs.length && configs.every((config) => config[key] === true)) base[key] = true;
+      else delete base[key];
     }
     delete base.directEndpoints;
     base.shellResumeCompletionMarker = true;

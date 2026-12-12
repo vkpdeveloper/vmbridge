@@ -18,7 +18,17 @@ const unmeasured = { get: () => null, lastDisk: () => null };
 const newer: ServerConfig = {
   environment: {
     orchestrationProtocolVersion: 2,
-    capabilities: { threadForceStop: true, commandOutputStreaming: true, sideChats: true, freshContext: true, pullRequestChecks: true },
+    capabilities: {
+      threadForceStop: true,
+      threadStop: true,
+      commandOutputStreaming: true,
+      sideChats: true,
+      freshContext: true,
+      pullRequests: true,
+      threadPullRequests: true,
+      threadPullRequestLinking: true,
+      pullRequestChecks: true,
+    },
   },
   providers: [],
 };
@@ -133,6 +143,39 @@ describe("thread and pull request features across a mixed fleet", () => {
     store.updateVm("vm2", { state: "gone" });
     expect(hub.descriptor().capabilities).toMatchObject({ commandOutputStreaming: true });
     expect(hub.config().threadLinkMetadata).toBe(true);
+  });
+
+  test("a single machine cannot enable fleet-wide reads, thread stop or VM-local settings", () => {
+    const current = {
+      ...newer,
+      threadResumeCompletionMarker: true,
+      threadFind: true,
+      threadFindProgressive: true,
+      threadFindServerSkills: true,
+      secretProviderSettings: true,
+      secretReferences: true,
+      secretRequestReferences: true,
+      featureFlags: { secretProviders: true },
+    };
+    for (const configs of [
+      { vm1: current, vm2: older },
+      { vm1: older, vm2: current },
+    ]) {
+      const { hub } = setup({ configs });
+      const config = hub.config();
+      expect(config.threadFind).not.toBe(true);
+      expect(config.threadFindProgressive).not.toBe(true);
+      expect(config.threadResumeCompletionMarker).not.toBe(true);
+      expect(hub.descriptor().capabilities).not.toHaveProperty("threadStop");
+      hub.close();
+    }
+    const { hub } = setup({ configs: { vm1: current, vm2: current } });
+    expect(hub.descriptor().capabilities).toMatchObject({ threadStop: true, pullRequests: true, threadPullRequests: true, threadPullRequestLinking: true });
+    const config = hub.config();
+    expect(config).toMatchObject({ threadFind: true, threadFindProgressive: true, threadResumeCompletionMarker: true });
+    for (const key of ["secretProviderSettings", "secretReferences", "secretRequestReferences", "threadFindServerSkills"]) expect(config[key]).not.toBe(true);
+    expect((config.featureFlags as Wire)?.secretProviders).not.toBe(true);
+    hub.close();
   });
 
   test("a side chat, fresh context, force stop or command output on an older VM's thread is refused before it reaches the VM", async () => {

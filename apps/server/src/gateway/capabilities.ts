@@ -28,16 +28,21 @@ const unsupported: Record<Relayed, string> = {
   freshContext: "This thread's VM runs a T3 release that cannot start a fresh context.",
 };
 
-const serves = (config: ServerConfig | undefined, capability: Relayed) =>
-  (config?.environment?.capabilities as Wire | undefined)?.[capability] === true;
+const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking"] as const;
+type Capability = Relayed | (typeof fleetWide)[number];
+
+const serves = (config: ServerConfig | undefined, capability: Capability) => (config?.environment?.capabilities as Wire | undefined)?.[capability] === true;
 
 /** The relayed capabilities to advertise for a fleet whose VMs last reported these configs. */
 export function relayedCapabilities(configs: ServerConfig[]) {
-  const advertised: Partial<Record<Relayed, true>> = {};
+  const advertised: Partial<Record<Capability, true>> = {};
   if (!configs.length) return advertised;
   for (const [capability, rule] of Object.entries(relayed) as [Relayed, "every" | "any"][]) {
     const served = (config: ServerConfig) => serves(config, capability);
     if (rule === "every" ? configs.every(served) : configs.some(served)) advertised[capability] = true;
+  }
+  for (const key of fleetWide) {
+    if (configs.every((config) => serves(config, key))) advertised[key] = true;
   }
   return advertised;
 }
