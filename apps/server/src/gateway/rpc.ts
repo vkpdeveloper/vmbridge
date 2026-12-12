@@ -801,6 +801,10 @@ export class Rpc {
    *
    * A sleeping VM is woken only for a card that outlives its run (see `cards`). Otherwise VM Bridge refuses the answer
    * as T3 refuses one for an ended run: a VM only sleeps once its runs have ended.
+   *
+   * An answer that wakes its VM is accepted at once and sent once the VM is up, as a message is (see
+   * `Hub.holdsMessage`): a wake takes longer than T3 clients wait before they show a request as slow. What the VM
+   * says to it then goes only to the traffic log.
    */
   private async answerCard(call: Call, card: Card) {
     const { client } = call;
@@ -812,35 +816,45 @@ export class Rpc {
       if (state === "ready" || state === "busy") throw new Error("This thread's VM is reconnecting. Try again in a moment.");
       return client.send(tagged(call.id, { _tag: card.error, reason: "agent_stopped" }));
     }
+    // Not while wakes are refused, such as for a spent budget: the answer then fails with the reason.
+    const early = !backend && (state === "sleeping" || state === "starting") && this.hub.fleet.refusal() === null;
+    if (early) {
+      call.forwarded = true;
+      this.reply(call, null);
+    }
+    const started = performance.now();
+    const record = (ok: boolean, reason?: string) =>
+      this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", reason, durationMs: Math.round(performance.now() - started) });
     // Held until T3 answers, so the VM does not go back to sleep in between.
     const release = this.hub.fleet.lease(vmId);
     try {
       backend ??= await this.hub.fleet.ensure(vmId);
     } catch (error) {
       release();
-      throw error;
+      if (!early) throw error;
+      return record(false, `not sent, the VM did not wake: ${message(error)}`);
     }
-    // Waking can take a minute. A device that left or was removed meanwhile gets nothing sent for it.
-    if (!client.open()) return release();
-    const started = performance.now();
+    // Waking can take a minute. A device that left or was removed meanwhile gets nothing sent for it, unless its answer
+    // was already accepted.
+    if (!early && !client.open()) return release();
     let done = false;
     let stop: () => void;
     try {
       stop = backend.request(call.tag, call.payload, (frame) => {
-        client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
+        if (!early) client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
         release();
         client.cancels.delete(String(call.id));
-        const ok = (frame.exit as Wire | undefined)?._tag === "Success";
-        this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
+        record((frame.exit as Wire | undefined)?._tag === "Success");
       });
     } catch (error) {
       release();
-      throw error;
+      if (!early) throw error;
+      return record(false, message(error));
     }
     call.forwarded = true;
-    if (!done) {
+    if (!done && !early) {
       client.cancels.set(String(call.id), () => {
         release();
         stop();

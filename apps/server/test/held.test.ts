@@ -49,6 +49,7 @@ function setup() {
     lease: () => () => {},
     ensure: async (id: string) => (woken.push(id), backends.get(id)),
     machineAway: (id: string) => !backends.has(id) && away.has(id),
+    refusal: () => null,
   }) as unknown as Fleet;
   const traffic = { record: () => {} } as unknown as Traffic;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
@@ -267,19 +268,38 @@ describe("opening, renaming, pickers and deleting", () => {
     expect(forwarded.map((command) => command.type)).toEqual(["message.dispatch"]);
   });
 
-  test("a message that wakes a sleeping VM reaches it after the picker change made while it slept", async () => {
+  test("a message to a sleeping VM is answered at once, wakes it, and reaches it after the picker change made while it slept", async () => {
     const context = setup();
     await context.dispatch({ type: "thread.model-selection.set", threadId: "t1", modelSelection: { instanceId: "codex", model: "gpt-5.5" } });
+    context.store.saveProjection("t1", "vm1", null, null, { thread: { id: "t1" }, turnItems: [], visibleTurnItems: [] });
     let vm: Awaited<ReturnType<typeof connect>> | undefined;
-    Object.assign(context.fleet, { ensure: async () => ((vm = await connect(context)), context.backends.get("vm1")) });
-    const sending = context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Go" });
+    const waking = Promise.withResolvers<void>();
+    Object.assign(context.fleet, { ensure: () => waking.promise.then(async () => ((vm = await connect(context)), context.backends.get("vm1"))) });
+
+    // Answered before the wake ends: T3 clients show a send that waits that long as slow.
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", message: { text: "Go" } });
+    expect(context.sent.at(-1)?.exit?._tag).toBe("Success");
+    const notices = context.hub.sleepingProjection("t1", "vm1")?.turnItems?.map((item) => (item as { message?: string }).message);
+    expect(notices).toEqual(['Sent once the VM is back: "Go"']);
+
+    waking.resolve();
     while (!vm?.dispatched.length) await Bun.sleep(0);
     expect(vm.dispatched.map((entry) => entry.payload.type)).toEqual(["thread.model-selection.set"]);
-    expect(vm.forwarded).toEqual([]);
-
     vm.dispatched[0]!.answer(11);
-    await sending;
-    expect(vm.forwarded.map((command) => command.type)).toEqual(["message.dispatch"]);
+    while (vm.dispatched.length < 2) await Bun.sleep(0);
+    expect(vm.dispatched[1]!.payload).toMatchObject({ type: "message.dispatch", message: { text: "Go" } });
+    expect(vm.forwarded).toEqual([]);
+  });
+
+  test("a message to a sleeping VM while wakes are refused fails with the reason", async () => {
+    const context = setup();
+    Object.assign(context.fleet, {
+      refusal: () => "This month's budget is spent.",
+      ensure: () => Promise.reject(new Error("This month's budget is spent.")),
+    });
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", message: { text: "Go" } });
+    expect(context.sent.at(-1)?.exit?._tag).toBe("Failure");
+    expect(context.store.heldCommands("vm1")).toEqual([]);
   });
 
   test("a message sent while AWS has the VM waits for it, shows in the thread, and reaches it once it is back", async () => {

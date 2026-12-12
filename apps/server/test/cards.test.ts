@@ -58,6 +58,7 @@ function setup(backends: Record<string, Backend | undefined>, waking: Record<str
       leases.push(id);
       return () => leases.splice(leases.indexOf(id), 1);
     },
+    refusal: () => null,
   }) as unknown as Fleet;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
   return { db, hub, traffic, woken, leases, rpc: new Rpc(hub, {} as never, {} as never, traffic, () => false) };
@@ -236,17 +237,42 @@ describe("feedback card answers", () => {
     hub.close();
   });
 
-  test("send nothing for a device that left while its VM woke", async () => {
+  test("are answered before a sleeping VM is up, and still reach it once it is", async () => {
     const vm3 = fakeVm();
-    const { hub, rpc, woken, leases } = setup({}, { vm3: vm3.backend });
+    const { hub, rpc, woken, leases, traffic } = setup({}, { vm3: vm3.backend });
+    const waking = Promise.withResolvers<void>();
+    const ensure = hub.fleet.ensure.bind(hub.fleet);
+    Object.assign(hub.fleet, { ensure: (id: string) => waking.promise.then(() => ensure(id)) });
     let open = true;
     const { sent, rpcClient } = client(() => open);
     const pending = rpc.handle(rpcClient, feedback(1, card("t3", "send")));
+    // T3 clients show a request that waits the whole wake as slow.
+    expect(exitOf(sent, 1)).toEqual({ _tag: "Success", value: null });
+    expect(leases).toEqual(["vm3"]);
+    // Accepted, so it goes on after the device leaves.
     open = false;
+    waking.resolve();
     await pending;
     await settle();
     expect(woken).toEqual(["vm3"]);
-    expect(vm3.requests).toEqual([]);
+    expect(vm3.requests).toEqual([{ tag: "agentFeedback.answerRequest", payload: card("t3", "send") }]);
+    expect(sent).toHaveLength(1);
+    expect(leases).toEqual([]);
+    expect(traffic.recent.map((event) => [event.operation, event.vmId, event.status])).toEqual([["agentFeedback.answerRequest", "vm3", "ok"]]);
+    hub.close();
+  });
+
+  test("send nothing for a device that left while its VM reconnected", async () => {
+    const vm1 = fakeVm();
+    const { hub, rpc, woken, leases } = setup({}, { vm1: vm1.backend });
+    let open = true;
+    const { sent, rpcClient } = client(() => open);
+    const pending = rpc.handle(rpcClient, feedback(1, card("t1", "send")));
+    open = false;
+    await pending;
+    await settle();
+    expect(woken).toEqual(["vm1"]);
+    expect(vm1.requests).toEqual([]);
     expect(sent).toEqual([]);
     expect(leases).toEqual([]);
     hub.close();

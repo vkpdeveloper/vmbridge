@@ -426,19 +426,28 @@ export class Hub extends EventEmitter<HubEvents> {
     if (payload.type === "message.dispatch") {
       this.traffic.record({ kind: "system", operation: "Message held until the VM is back", vmId: vm.id });
       this.emit("wake", vm.id);
+      // An away VM comes back by itself. A failed wake shows in the thread, and the next message tries again.
+      if (!this.fleet.machineAway(vm.id)) void this.fleet.ensure(vm.id).catch(() => {});
     }
     void this.replayHeld(vm.id);
     return this.sequence;
   }
 
   /**
-   * Whether a message is held rather than sent: its thread's VM is away, because its provider has no machine for it or
-   * took it back (see `Fleet.machineAway`). It comes back by itself, and the message is sent then (see `sendHeld`).
+   * Whether a message is held rather than sent, to go out once its thread's VM connects (see `sendHeld`):
+   * - The VM is away, because its provider has no machine for it or took it back (see `Fleet.machineAway`). It comes
+   *   back by itself.
+   * - The VM is asleep or waking, which `holdCommand` wakes. A wake takes longer than T3 clients wait for an answer
+   *   before they show the send as slow, though the message goes out once the VM is up.
+   * Not while wakes are refused, such as for a spent budget: sending it then fails with the reason.
    */
   holdsMessage(payload: Wire) {
     const threadId = str(payload.threadId);
     const vmId = threadId ? this.store.threadVm(threadId) : null;
-    return payload.type === "message.dispatch" && vmId !== null && this.fleet.machineAway(vmId);
+    if (payload.type !== "message.dispatch" || vmId === null || this.fleet.backend(vmId)) return false;
+    if (this.fleet.machineAway(vmId)) return true;
+    const state = this.store.vm(vmId)?.state;
+    return (state === "sleeping" || state === "starting") && this.fleet.refusal() === null;
   }
 
   /**
