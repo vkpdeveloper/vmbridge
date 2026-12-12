@@ -43,6 +43,8 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
       woken.push(id);
       return new Promise<Backend>(() => {});
     },
+    // Placement keeps p1's new threads on its primary, vm1.
+    nextThreadVm: (projectId: string) => (projectId === "p1" ? "vm1" : null),
   }) as unknown as Fleet;
   const traffic = { record: () => {} } as unknown as Traffic;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured, budget);
@@ -88,6 +90,15 @@ describe("waking a thread's VM before its message", () => {
     const { woken, client } = setup();
     expect(await client().call("server.refreshProviders", { cwd: "/projects/p1/app", workspaceSnapshotsOnDemand: true })).toBe("Success");
     expect(woken).toEqual(["vm1"]);
+  });
+
+  test("opening a new thread's composer wakes the VM placement would put the thread on, when that is not the primary", async () => {
+    const { woken, client, hub } = setup();
+    hub.store.insertVm({ id: "vm3", provider: "boxd", name: "vm3", size: "medium", state: "sleeping", createdAt: 0 });
+    hub.store.addProjectVm("p1", "vm3");
+    Object.assign(hub.fleet, { nextThreadVm: () => "vm3" });
+    expect(await client().call("server.refreshProviders", { cwd: "/projects/p1/app", workspaceSnapshotsOnDemand: true })).toBe("Success");
+    expect(woken).toEqual(["vm1", "vm3"]);
   });
 
   test("refreshing agents with no workspace, as the model picker does, wakes nothing", async () => {

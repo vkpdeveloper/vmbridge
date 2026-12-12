@@ -830,9 +830,14 @@ export class Hub extends EventEmitter<HubEvents> {
   async refreshAgents(input: Wire) {
     const cwd = str(input.cwd);
     const routed = cwd ? this.routeOrNull({ cwd }) : null;
-    // T3 asks with a `cwd` when a key is typed in a thread's composer and its 5-minute snapshot is stale, so that VM
-    // is about to get a message.
+    // T3 asks with a `cwd` when a composer opens, or a key is typed in it, and its 5-minute snapshot is stale, so that
+    // VM is about to get a message.
     if (routed) this.prewake(routed, "typing in a thread");
+    // A cwd naming only a project is also a new thread's composer. Its first message goes where placement puts the
+    // thread, which need not be the primary, and waiting for that VM's wake makes T3 show the send as slow.
+    const { vms, projects } = cwd ? this.targets({ cwd }) : { vms: new Set<string>(), projects: [] };
+    const next = !vms.size && projects.length === 1 ? this.fleet.nextThreadVm(projects[0]!.id) : null;
+    if (next && next !== routed) this.prewake(next, "new thread");
     const vmId = routed ?? this.fleet.connected()[0];
     const backend = vmId ? this.fleet.backend(vmId) : undefined;
     if (vmId && backend) {

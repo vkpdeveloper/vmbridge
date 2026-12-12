@@ -1213,16 +1213,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const failed = new Set<string>();
       for (;;) {
         const project = this.project(projectId);
-        const vms = project.vms.flatMap(({ vmId }) => {
-          const vm = this.store.vm(vmId);
-          return vm && vm.state !== "gone" && !failed.has(vmId) ? [vm] : [];
-        });
-        const holders = only ? vms.filter((vm) => only.has(vm.id)) : [];
-        const loads = (holders.length ? holders : vms).map(this.load);
-        const retryAt = (this.overflowFailedAt.get(projectId) ?? -Infinity) + overflowRetryMs;
-        // A new VM would not have the branch either.
-        const canCreate = !holders.length && project.vms.length < maxVmsPerProject && Date.now() >= retryAt && !this.full(this.store.vm(primary)?.provider);
-        const choice = choose(loads, canCreate);
+        const choice = this.threadChoice(project, primary, failed, only);
         if (!choice) throw new Error("None of this project's VMs could start, and VM Bridge could not add one.");
         if (choice.kind === "create") {
           const like = this.store.vm(primary);
@@ -1257,6 +1248,33 @@ export class Fleet extends EventEmitter<FleetEvents> {
         return { vmId, notice: choice.room ? null : busyNotice(choice.load) };
       }
     });
+  }
+
+  /** Where `placeThread` puts a new thread now: one of the project's VMs (`failed` left out), or a new one. */
+  private threadChoice(project: ProjectRow, primary: string, failed: ReadonlySet<string>, only?: ReadonlySet<string>) {
+    const vms = project.vms.flatMap(({ vmId }) => {
+      const vm = this.store.vm(vmId);
+      return vm && vm.state !== "gone" && !failed.has(vmId) ? [vm] : [];
+    });
+    const holders = only ? vms.filter((vm) => only.has(vm.id)) : [];
+    const loads = (holders.length ? holders : vms).map(this.load);
+    const retryAt = (this.overflowFailedAt.get(project.id) ?? -Infinity) + overflowRetryMs;
+    // A new VM would not have the branch either.
+    const canCreate = !holders.length && project.vms.length < maxVmsPerProject && Date.now() >= retryAt && !this.full(this.store.vm(primary)?.provider);
+    return choose(loads, canCreate);
+  }
+
+  /**
+   * The VM a new thread of this project would go to now, for waking it early: the primary while it still needs the
+   * project set up, else the one `placeThread` would choose. Null when placement would add a VM, or there is no project.
+   */
+  nextThreadVm(projectId: string): string | null {
+    const project = this.store.project(projectId);
+    const primary = project && primaryVm(project);
+    if (!project || !primary) return null;
+    if (!primary.checkoutPath) return primary.vmId;
+    const choice = this.threadChoice(project, primary.vmId, new Set());
+    return choice?.kind === "use" ? choice.load.vmId : null;
   }
 
   private project(projectId: string): ProjectRow {

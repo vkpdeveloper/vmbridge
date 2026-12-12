@@ -727,6 +727,17 @@ describe("placing new threads", () => {
     expect(events).toEqual(["create", "wake"]);
   });
 
+  test("the VM woken early for a new thread is the one placement then gives it, and none while it would add one", async () => {
+    const { primary, turns, fleet, placeThread } = await placed();
+    expect(fleet.nextThreadVm("p1")).toBe(primary);
+    turns.set(primary, 4);
+    expect(fleet.nextThreadVm("p1")).toBeNull();
+    const second = (await placeThread()).vmId;
+    expect(second).not.toBe(primary);
+    expect(fleet.nextThreadVm("p1")).toBe(second);
+    expect((await placeThread()).vmId).toBe(second);
+  });
+
   test("a full VM gets a second one like it, which holds the same project under the same ID", async () => {
     const { primary, turns, store, settings, placeThread } = await placed();
     // A rule changed since the primary was made: the new VM still matches the primary.
