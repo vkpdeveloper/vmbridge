@@ -14,6 +14,7 @@ import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
+import { relayedCapabilities } from "./capabilities.ts";
 import { hasSettings, mergeSettings, refusedSettings } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
@@ -632,12 +633,21 @@ export class Hub extends EventEmitter<HubEvents> {
         ...(typeof fileAttachments?.maxUploadBytes === "number"
           ? { fileAttachments: { maxUploadBytes: Math.min(fileAttachments.maxUploadBytes, maxUploadBytes) } }
           : {}),
+        // Thread and pull request features each VM serves for its own threads. See `capabilities.ts`.
+        ...relayedCapabilities([...this.configs].filter(([vmId]) => this.store.vm(vmId)?.state !== "gone").map(([, config]) => config)),
+        // VM Bridge signals linked thread changes itself, from every VM. See `Rpc.linkedThreadRefreshes`.
+        linkedThreadRefreshes: true,
       },
     };
   }
 
   hasConfig() {
     return this.configs.size > 0;
+  }
+
+  /** The config a VM's T3 last reported, which says what that T3 release serves. */
+  nativeConfig(vmId: string) {
+    return this.configs.get(vmId);
   }
 
   /** T3's server config, built from one VM's and adjusted for a fleet behind one endpoint. */
@@ -667,6 +677,8 @@ export class Hub extends EventEmitter<HubEvents> {
     base.shellThreadFamilies = false;
     base.shellOlderSettled = false;
     base.threadSnapshotPagination = true;
+    // `orchestration.getThreadLinkMetadata` is answered from the merged shell, which names every VM's threads.
+    base.threadLinkMetadata = true;
     base.serverTime = new Date().toISOString();
     return base;
   }
@@ -1142,8 +1154,9 @@ export class Hub extends EventEmitter<HubEvents> {
         outgoing.workspaceStrategy = { type: "worktree", baseRef: str(strategy?.branch) ?? placed.branch ?? "HEAD" };
       }
     }
-    const created = str(payload.threadId);
-    if (payload.type === "thread.create" && created) this.store.setThreadVm(created, vmId);
+    // A fork, such as a side chat, is made on its source thread's VM.
+    const created = payload.type === "thread.create" ? str(payload.threadId) : payload.type === "thread.fork" ? str(payload.targetThreadId) : undefined;
+    if (created) this.store.setThreadVm(created, vmId);
     return { vmId, payload: outgoing };
   }
 
