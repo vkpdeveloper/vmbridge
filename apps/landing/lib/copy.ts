@@ -299,6 +299,7 @@ export const copy = {
       dashboard: "Dashboard",
       commands: "Commands",
       faq: "FAQ",
+      blog: "Blog",
       docs: "Docs",
       install: "Install",
       github: "GitHub",

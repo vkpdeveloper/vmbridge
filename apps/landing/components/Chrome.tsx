@@ -88,6 +88,7 @@ export function Footer() {
   ];
   const projectLinks = [
     { label: copy.footer.links.docs, href: "/docs" },
+    { label: copy.footer.links.blog, href: "/blog" },
     { label: copy.footer.links.install, href: "/docs#install" },
     { label: copy.footer.links.github, href: github },
     { label: copy.footer.links.releases, href: `${github}/releases/latest` },

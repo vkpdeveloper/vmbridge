@@ -28,6 +28,7 @@ ${faq
 
 - [Docs](${site.url}/docs): install, setup, pairing T3 Code, OpenCode (\`vb opencode\`), how requests flow, shared VMs, sleep and wake, providers, agent sign-ins, environment variables, skills, instructions, Tailscale, data and security, troubleshooting
 - [FAQ](${site.url}/faq): the questions answered above, on one page
+- [Blog](${site.url}/blog): release write-ups, with what changed and how to update
 - [Providers](${blob}/docs/PROVIDERS.md): sizes, sleep behaviour, safety nets and measured times for each provider
 - [README](${github}#readme): install and commands
 - [Releases](${github}/releases): binaries for macOS and Linux with checksums
