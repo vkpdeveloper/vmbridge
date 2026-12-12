@@ -1,8 +1,8 @@
 # T3 Code compatibility
 
-What VM Bridge serves of the protocol a T3 Code client speaks to a T3 server, method by method and route by route.
+This reference covers the methods and routes an unmodified T3 Code client can use through VM Bridge.
 
-Checked against T3 Code `v0.1.17-nightly.20261212.6120`, commit `5637ac704f4a`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The statuses describe VM Bridge 1.1.33 (`17093a8`).
+Checked against T3 Code `v0.1.17-nightly.20261212.6120`, commit `5637ac704f4a`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8). They exclude changes in open pull requests.
 
 ## Totals
 
@@ -10,13 +10,15 @@ Checked against T3 Code `v0.1.17-nightly.20261212.6120`, commit `5637ac704f4a`. 
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
 | RPC methods | 51 | 65 | 158 | 274 |
-| HTTP and media routes | 14 | 2 | 84 | 100 |
+| HTTP and media routes | 13 | 3 | 84 | 100 |
 
 - RPC methods: 51 of 274 compatible (19%), 116 of 274 at least partly (42%).
-- HTTP and media routes: 14 of 100 compatible (14%), 16 of 100 at least partly (16%).
+- HTTP and media routes: 13 of 100 compatible (13%), 16 of 100 at least partly (16%).
 <!-- t3-compat:totals:end -->
 
-Each surface gets two numbers: the share that is fully compatible, and the share that is at least partly compatible. Nothing is weighted.
+The first percentage counts compatible methods or routes. The second includes partial support. Every entry has the same weight, so the score does not measure how much of a typical session works.
+
+These ratings describe how the gateway handles a request. The client may hide a feature when a capability flag is missing. For example, the gateway can forward PR checks even though this version does not advertise `pullRequestChecks`. The checker verifies names and totals. It does not run each method or assign its rating.
 
 ## Reading the tables
 
@@ -379,7 +381,7 @@ VM Bridge refuses these whole families. Terminals, devices, agent sign-in and in
 
 ## HTTP and media routes
 
-VM Bridge answers routes it does not serve with 404 (`unsupported_bridge_route`), or 401 without a token.
+Unrecognized routes handled by the T3 gateway return 404 (`unsupported_bridge_route`), or 401 without a token. Other paths may be handled by the dashboard.
 
 ### Served
 
@@ -387,7 +389,7 @@ VM Bridge answers routes it does not serve with 404 (`unsupported_bridge_route`)
 | --- | --- | --- |
 | `GET /.well-known/t3/environment` | Compatible | VM Bridge's own descriptor. |
 | `GET /api/auth/session` | Compatible | |
-| `POST /oauth/token` | Compatible | Token exchange, the only grant T3 defines. DPoP proofs are not bound to the token. |
+| `POST /oauth/token` | Partial | Exchanges a pairing token for a bearer token. The nightly also accepts [renewal with a DPoP proof](https://github.com/pingdotgg/t3code/blob/5637ac704f4a/packages/contracts/src/auth.ts#L231-L249). VM Bridge does not advertise or accept that request. |
 | `POST /api/auth/websocket-ticket` | Compatible | |
 | `POST /api/auth/websocket-ticket/:use` | Compatible | `rpc` and `media`, the uses T3 defines. |
 | `GET /ws` | Compatible | Orchestration protocol 2, with a ticket, as on T3. |
