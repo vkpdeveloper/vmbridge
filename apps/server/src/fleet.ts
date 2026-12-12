@@ -172,8 +172,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** When each provider was last checked for untracked VMs, and the check running now. */
   private readonly reconciledAt = new Map<ProviderId, number>();
   private readonly reconciling = new Map<ProviderId, Promise<void>>();
-  /** VMs the provider had no machine for, such as AWS without spot capacity, and when VM Bridge last tried each. */
-  private readonly waiting = new Map<string, number>();
+  /** VMs the provider had no machine for, such as AWS without spot capacity, when VM Bridge last tried each, and how often it tried again. */
+  private readonly waiting = new Map<string, { at: number; tries: number }>();
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
   private readonly reclaimed = new Set<string>();
   private closed = false;
@@ -182,8 +182,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Pauses before each try to reconnect a VM whose T3 connection dropped. After the last, it is put to sleep. */
   reconnectPausesMs = [1_000, 5_000, 15_000];
 
-  /** How often `watchMachines` tries again to wake a VM the provider had no machine for. */
-  capacityRetryMs = 2 * 60_000;
+  /**
+   * Pauses before each try `retryWaiting` makes to wake a VM the provider had no machine for: a quick burst, since AWS
+   * often has capacity again within seconds, then longer waits. The last repeats.
+   */
+  capacityPausesMs = [5_000, 5_000, 5_000, 60_000, 2 * 60_000];
 
   /** Runs once a VM's backend is connected, before anyone else can use it. */
   onConnect: (vmId: string, backend: Backend) => Promise<void> = async () => {};
@@ -601,8 +604,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.reclaimed.add(vmId);
         this.store.recordVmEvent(vm, "reclaim");
       } else if (isNoCapacity(error) && !isTakenBack(error) && !this.waiting.has(vmId)) this.store.recordVmEvent(vm, "no_capacity");
-      // Kept trying by `watchMachines`. Any other failure ends the wait: a person asks again.
-      if (isNoCapacity(error)) this.waiting.set(vmId, Date.now());
+      // Kept trying by `retryWaiting`. Any other failure ends the wait: a person asks again.
+      if (isNoCapacity(error)) this.waiting.set(vmId, { at: Date.now(), tries: this.waiting.get(vmId)?.tries ?? 0 });
       else this.waiting.delete(vmId);
       // T3 failed after OpenCode started using the VM: it stays up for OpenCode, and the idle sweep puts it to sleep once
       // it has been idle as long as any failed VM.
@@ -858,7 +861,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         // `open` marked the VM as failed with the reason. Try again.
       }
     }
-    // Its machine is gone for now, such as a spot instance AWS took back: `watchMachines` brings it back once it can.
+    // Its machine is gone for now, such as a spot instance AWS took back: `retryWaiting` and `watchMachines` bring it back once they can.
     if (this.closed || this.backend(vmId) || this.waiting.has(vmId)) return;
     this.traffic.record({ kind: "system", operation: "Could not reconnect, sleeping VM", vmId, status: "error" });
     await this.sleep(vmId).catch(() => {});
@@ -928,19 +931,25 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return !this.backend(vmId) && (this.waiting.has(vmId) || this.reclaimed.has(vmId));
   }
 
+  /** Tries again to wake each VM the provider had no machine for, once its pause in `capacityPausesMs` is over. */
+  retryWaiting(now = Date.now()) {
+    for (const [id, { at, tries }] of this.waiting) {
+      const pause = this.capacityPausesMs[tries] ?? this.capacityPausesMs.at(-1) ?? 0;
+      if (now - at >= pause) this.retry(id, now, tries + 1);
+    }
+  }
+
   /**
-   * Brings VMs back once their machine can run. A VM the provider had no machine for is tried again every
-   * `capacityRetryMs`, and at once when its machine runs again. A sleeping VM whose machine started without VM Bridge,
-   * as when the user starts an AWS instance or AWS starts again a spot instance it took back, is connected to, so it
-   * shows as awake and the work interrupted on it goes on. The idle sweep puts it back to sleep once idle.
+   * Brings VMs back once their machine runs. A VM waiting for a machine is tried again at once. A sleeping VM whose
+   * machine started without VM Bridge, as when the user starts an AWS instance or AWS starts again a spot instance it took
+   * back, is connected to, so it shows as awake and the work interrupted on it goes on. The idle sweep puts it back to
+   * sleep once idle.
    */
   async watchMachines(now = Date.now()) {
-    const watched = this.store
-      .vms()
-      .filter((vm) => this.waiting.has(vm.id) || (vm.state === "sleeping" && providers[vm.provider].existingMachines));
     // Only providers whose machines VM Bridge does not own can start without it.
+    const watched = this.store.vms().filter((vm) => providers[vm.provider].existingMachines && (this.waiting.has(vm.id) || vm.state === "sleeping"));
     const running = new Set<string>();
-    for (const provider of new Set(watched.filter((vm) => providers[vm.provider].existingMachines).map((vm) => vm.provider))) {
+    for (const provider of new Set(watched.map((vm) => vm.provider))) {
       const states = await this.driver(provider)
         .states(this.labels())
         .catch((error: unknown) => {
@@ -951,22 +960,25 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     for (const { id } of watched) {
       const vm = this.store.vm(id);
-      // A wake, sleep or other change running now, or one that finished while the states were read.
-      if (!vm?.sandboxId || this.closed || this.locks.has(id) || this.connecting.has(id) || this.backend(id)) continue;
-      const triedAt = this.waiting.get(id);
-      if (triedAt === undefined && vm.state !== "sleeping") continue;
+      if (!vm?.sandboxId || !running.has(vm.sandboxId)) continue;
+      const waiting = this.waiting.get(id);
+      if (!waiting && vm.state !== "sleeping") continue;
       // Put to sleep after the states were read: the machine seen running was still stopping.
-      const up = running.has(vm.sandboxId) && (vm.lastSleptAt ?? 0) < now;
-      const due = triedAt !== undefined && now - triedAt >= this.capacityRetryMs;
-      if (!up && !due) continue;
-      // Waiting, so the wake says it is back.
-      this.waiting.set(id, now);
-      if (up && triedAt === undefined) this.traffic.record({ kind: "system", operation: "VM started outside VM Bridge, connecting", vmId: id, provider: vm.provider });
-      void this.ensure(id).catch((error: unknown) => {
-        // Refused before it reached the provider: nothing to wait for until someone asks again.
-        if (error instanceof BudgetReached) this.waiting.delete(id);
-      });
+      if ((vm.lastSleptAt ?? 0) >= now) continue;
+      if (!waiting) this.traffic.record({ kind: "system", operation: "VM started outside VM Bridge, connecting", vmId: id, provider: vm.provider });
+      this.retry(id, now, waiting?.tries ?? 0);
     }
+  }
+
+  private retry(id: string, now: number, tries: number) {
+    // A wake, sleep or other change running now, or one that finished meanwhile.
+    if (!this.store.vm(id)?.sandboxId || this.closed || this.locks.has(id) || this.connecting.has(id) || this.backend(id)) return;
+    // Waiting, so the wake says it is back.
+    this.waiting.set(id, { at: now, tries });
+    void this.ensure(id).catch((error: unknown) => {
+      // Refused before it reached the provider: nothing to wait for until someone asks again.
+      if (error instanceof BudgetReached) this.waiting.delete(id);
+    });
   }
 
   /**

@@ -28,7 +28,9 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
           traffic.record({ kind: "system", operation: "idle sweep", status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
     },
-    // Retries VMs that had no machine every 2 minutes, and finds machines started outside VM Bridge within half a minute.
+    // Cheap unless a VM waits for a machine: each second, so the first tries come close to 5 seconds apart.
+    { name: "retry waiting VMs", everyMs: 1_000, run: async () => fleet.retryWaiting() },
+    // Finds machines started outside VM Bridge, and VMs waiting for one whose machine runs, within half a minute.
     {
       name: "watch machines",
       everyMs: 30_000,

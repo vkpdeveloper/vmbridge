@@ -483,7 +483,7 @@ describe("machines that stop and start without VM Bridge", () => {
   afterEach(() => void delete providers.boxd.existingMachines);
   const noRoom = () => noCapacity("AWS has no capacity for this instance right now.", "aws", "sb1");
 
-  test("a wake the provider has no capacity for is tried again every 2 minutes, and says when the VM is back", async () => {
+  test("a wake the provider has no capacity for is tried 3 times 5 seconds apart, then after 1 minute and every 2 minutes, and says when the VM is back", async () => {
     const { fleet, store, driver, box, events } = idleFleet();
     Object.assign(driver, { states: async () => new Map([["sb1", "paused"]]) });
     const vm = await fleet.create();
@@ -496,20 +496,28 @@ describe("machines that stop and start without VM Bridge", () => {
       if (!capacity) throw noRoom();
       return box;
     };
+    let failures = 0;
+    fleet.on("wakeFailed", () => failures++);
     const back: string[] = [];
     fleet.on("back", (id) => back.push(id));
 
     await expect(fleet.ensure(vm.id)).rejects.toThrow("no capacity");
-    expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "AWS has no capacity for this instance right now. VM Bridge tries again every 2 minutes and tells you when it is up." });
-    const failedAt = Date.now();
-    events.length = 0;
-    await fleet.watchMachines(failedAt + 60_000);
-    expect(events).toEqual([]);
+    expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "AWS has no capacity for this instance right now. VM Bridge keeps trying and tells you when it is up." });
+    for (const pauseMs of [5_000, 5_000, 5_000, 60_000, 2 * 60_000, 2 * 60_000]) {
+      events.length = 0;
+      const failedAt = Date.now();
+      fleet.retryWaiting(failedAt + pauseMs - 1_000);
+      expect(events).toEqual([]);
+      const before = failures;
+      fleet.retryWaiting(failedAt + pauseMs);
+      await until(() => failures === before + 1);
+      await Bun.sleep(2);
+      expect(events).toEqual(["wake"]);
+    }
 
     capacity = true;
-    await fleet.watchMachines(failedAt + 2 * 60_000);
+    fleet.retryWaiting(Date.now() + 2 * 60_000);
     await until(() => Boolean(fleet.backend(vm.id)));
-    expect(events).toEqual(["wake"]);
     expect(back).toEqual([vm.id]);
     expect(fleet.waitingForMachine(vm.id)).toBe(false);
   });
@@ -604,8 +612,9 @@ describe("machines that stop and start without VM Bridge", () => {
       throw noRoom();
     };
     await expect(fleet.ensure(vm.id)).rejects.toThrow("no capacity");
-    await fleet.watchMachines(Date.now() + 2 * 60_000);
-    await fleet.watchMachines(Date.now() + 4 * 60_000);
+    fleet.retryWaiting(Date.now() + 5_000);
+    await Bun.sleep(5);
+    fleet.retryWaiting(Date.now() + 5_000);
     await Bun.sleep(5);
     expect(store.vmEventTimes(vm.id, "no_capacity", 0)).toHaveLength(1);
   });
