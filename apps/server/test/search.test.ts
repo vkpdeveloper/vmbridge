@@ -161,22 +161,33 @@ describe("message search reaches sleeping VMs from their saved threads", () => {
     hub.close();
   });
 
-  test("a search reads at most 24 saved copies it has not cached, newest first, and reads a copy again once it is saved again", async () => {
+  test("a cold search reaches older saved threads on the first request and notices updated copies", async () => {
     const saved = Object.fromEntries(Array.from({ length: 26 }, (_, n): [string, Message[]] => [`s${n}`, [["user", "deploy"]]]));
     const threads = Object.keys(saved).map((threadId, n) => row(threadId, "p2", { updatedAt: `2026-12-01T00:00:${String(n).padStart(2, "0")}.000Z` }));
     const { store, hub, rpc } = setup({ saved, threads });
     const { sent, rpcClient } = client();
     await rpc.handle(rpcClient, request(1, "orchestration.searchThreads", { query: "deploy" }));
-    const first = matchesOf(sent, 1).map((match) => match.threadId);
-    expect(first).toHaveLength(24);
-    expect(first).not.toContain("s0");
-    expect(first).not.toContain("s1");
-    await rpc.handle(rpcClient, request(2, "orchestration.searchThreads", { query: "deploy" }));
-    expect(matchesOf(sent, 2)).toHaveLength(26);
+    expect(matchesOf(sent, 1)).toHaveLength(26);
+    expect(matchesOf(sent, 1).some((match) => match.threadId === "s0")).toBe(true);
 
     store.saveProjection("s25", "vm2", null, "saved again", projection("s25", [["user", "roll back"]]));
-    await rpc.handle(rpcClient, request(3, "orchestration.searchThreads", { query: "roll back" }));
-    expect(matchesOf(sent, 3).map((match) => match.threadId)).toEqual(["s25"]);
+    await rpc.handle(rpcClient, request(2, "orchestration.searchThreads", { query: "roll back" }));
+    expect(matchesOf(sent, 2).map((match) => match.threadId)).toEqual(["s25"]);
+    hub.close();
+  });
+
+  test("interrupting a cold search prevents a late result and leaves the socket usable", async () => {
+    const saved = Object.fromEntries(Array.from({ length: 30 }, (_, n): [string, Message[]] => [`s${n}`, [["user", "deploy"]]]));
+    const { hub, rpc, woken } = setup({ saved });
+    const { sent, rpcClient } = client();
+    const pending = rpc.handle(rpcClient, request(1, "orchestration.searchThreads", { query: "deploy" }));
+    await rpc.handle(rpcClient, { _tag: "Interrupt", requestId: 1 });
+    await pending;
+    expect(sent).toEqual([]);
+    expect(rpcClient.cancels.size).toBe(0);
+    await rpc.handle(rpcClient, request(2, "orchestration.searchThreads", { query: "deploy", limit: 1 }));
+    expect(matchesOf(sent, 2)).toHaveLength(1);
+    expect(woken).toEqual([]);
     hub.close();
   });
 

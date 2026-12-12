@@ -37,13 +37,11 @@ interface SavedMessage {
   createdAt: string | null;
 }
 
-// Saved copies read per search that are not cached yet. A copy is a whole thread's history, and reading one blocks
-// the runtime for as long as it takes to parse, so a search reads a few, newest threads first, and leaves the rest to
-// the next keystroke's search.
-const loadsPerSearch = 24;
+// Yield between batches so a newer query can interrupt a cold search without dropping older threads.
+const batchSize = 8;
 // What the cache keeps: messages, not the rest of a thread's history, so it stays small enough for a Worker.
 const cacheChars = 8_000_000;
-// A thread's newest messages up to this much text. T3 also reads only the newest hits.
+// Larger threads are searched in full without retaining them in the cache.
 const threadChars = 1_000_000;
 // Matching messages read per search, as T3's MESSAGE_HIT_LIMIT.
 const hitLimit = 2_000;
@@ -59,23 +57,22 @@ export class SavedThreadSearch {
    * One hit per thread, ranked as T3 ranks one server's hits and cut to `limit`. `threads` are read in the order
    * given, so put the newest first.
    */
-  async search(query: string, limit: number, threads: readonly SavedThread[]): Promise<SearchMatch[]> {
+  async search(query: string, limit: number, threads: readonly SavedThread[], signal: AbortSignal): Promise<SearchMatch[]> {
     const matcher = messageMatcher(query);
     if (!matcher) return [];
     type Hit = { thread: SavedThread; message: SavedMessage; quality: number; offset: number };
     const best = new Map<string, Hit>();
     const counts = new Map<string, number>();
-    let loads = 0;
     let read = 0;
+    let batch = 0;
     for (const thread of threads) {
-      let messages = this.cached(thread);
-      if (!messages) {
-        if (loads >= loadsPerSearch) continue;
-        loads++;
-        messages = this.remember(thread, this.load(thread.threadId, thread.vmId));
-        // Let other requests in between copies.
+      if (batch === batchSize) {
         await sleep(0);
+        batch = 0;
       }
+      if (signal.aborted) return [];
+      batch++;
+      const messages = this.cached(thread) ?? this.remember(thread, this.load(thread.threadId, thread.vmId));
       for (const message of messages) {
         const match = matcher(message.text);
         if (!match) continue;
@@ -113,13 +110,9 @@ export class SavedThreadSearch {
   }
 
   private remember(thread: SavedThread, projection: Projection | null) {
-    const messages: SavedMessage[] = [];
-    let chars = 0;
-    for (const message of projection ? searchableMessages(projection).reverse() : []) {
-      if (chars + message.text.length > threadChars) break;
-      chars += message.text.length;
-      messages.push(message);
-    }
+    const messages = projection ? searchableMessages(projection).reverse() : [];
+    const chars = messages.reduce((total, message) => total + message.text.length, 0);
+    if (chars > threadChars) return messages;
     const previous = this.cache.get(thread.threadId);
     if (previous) this.chars -= previous.chars;
     this.cache.delete(thread.threadId);

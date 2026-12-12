@@ -913,10 +913,17 @@ export class Rpc {
     const limit = Math.min(50, Math.max(1, Math.trunc(Number(payload.limit ?? 50)) || 50));
     // Read before any wait, so a VM is searched either live or from its saved threads.
     const saved = payload.titlesOnly === true ? [] : this.savedThreads(payload.projectIds);
+    const id = String(call.id);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    call.client.cancels.set(id, cancel);
     const [answers, savedMatches] = await Promise.all([
       this.awakeAnswers<{ matches?: SearchMatch[] }>(call.tag, () => payload),
-      this.savedSearch.search((str(payload.query) ?? "").slice(0, 200), limit, saved),
-    ]);
+      this.savedSearch.search((str(payload.query) ?? "").slice(0, 200), limit, saved, controller.signal),
+    ]).finally(() => {
+      if (call.client.cancels.get(id) === cancel) call.client.cancels.delete(id);
+    });
+    if (controller.signal.aborted || !call.client.open()) return;
     const found = answers.filter((answer) => answer.value !== null);
     if (answers.length && !found.length) {
       return call.client.send(tagged(call.id, { _tag: "OrchestrationSearchThreadsError", message: "Failed to search threads" }));
