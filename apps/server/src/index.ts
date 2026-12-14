@@ -305,7 +305,11 @@ export async function start(options: StartOptions = {}) {
       await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.
-      if (!restarting) await hub.sleepIdle(15_000);
+      if (!restarting) {
+        const deadline = Date.now() + 15_000;
+        await admin.closeLogins(2_000);
+        await hub.sleepIdle(Math.max(0, deadline - Date.now()));
+      }
       hub.close();
       fleet.close();
       usage.close();

@@ -1,11 +1,12 @@
 import type { AgentKind } from "@vmbridge/contracts";
 import type { ProviderPreference } from "../settings.ts";
+import { antigravityInstance } from "../vm/runtime.ts";
 import type { ProviderEntry, Wire } from "./types.ts";
 
 const names: Record<string, string> = { antigravity: "Antigravity", codex: "Codex", claudeAgent: "Claude", opencode: "OpenCode", pi: "Pi" };
 
 /** An agent's display name from its T3 driver or instance ID. */
-export const agentName = (id: string) => names[id] ?? id;
+export const agentName = (id: string) => names[id === antigravityInstance ? "antigravity" : id] ?? id;
 
 const kinds: Record<string, AgentKind> = { antigravity: "antigravity", codex: "codex", claudeAgent: "claude", opencode: "opencode" };
 

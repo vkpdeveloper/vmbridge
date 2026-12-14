@@ -149,6 +149,10 @@ export class Admin {
 
   constructor(private readonly deps: AdminDeps) {}
 
+  closeLogins(timeoutMs: number) {
+    return this.google.closeAll(timeoutMs);
+  }
+
   async fetch(request: Request, origin: RequestOrigin): Promise<Response> {
     const path = new URL(request.url).pathname.slice("/admin/api".length);
     const { auth } = this.deps;

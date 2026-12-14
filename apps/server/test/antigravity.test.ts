@@ -85,6 +85,32 @@ test("Antigravity rejects unexpected callbacks, invalid profiles and cancelled a
   expect(calls.at(-1)).toBe("released");
 });
 
+test("shutdown removes all temporary profiles and prevents late login responses", async () => {
+  const first = vm();
+  const second = vm();
+  const logins = new AntigravityLogins();
+  await logins.start(first.fleet);
+  const starting = logins.start(second.fleet);
+  await logins.closeAll(500);
+  await expect(starting).rejects.toThrow(InvalidSignIn);
+  expect(second.calls).not.toContain("provider.auth.start");
+  for (const { calls, id } of [first, second]) {
+    expect(id()).toBe("");
+    expect(calls.filter((call) => call === "released")).toHaveLength(1);
+  }
+});
+
+test("shutdown releases the Google consent lease even when T3 stops responding", async () => {
+  const { fleet, backend, calls } = vm();
+  const logins = new AntigravityLogins();
+  const login = await logins.start(fleet);
+  expect(calls).not.toContain("released");
+  backend.call = () => new Promise(() => {});
+  await logins.closeAll(20);
+  expect(calls).toContain("released");
+  await expect(logins.finish(fleet, login.id, "code")).rejects.toThrow(InvalidSignIn);
+}, 1500);
+
 test("Antigravity configures a new VM once and removes only its managed instance", async () => {
   const { backend, calls, id } = vm();
   await configureAntigravity(backend, false, ["antigravity"]);

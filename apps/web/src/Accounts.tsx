@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -754,6 +754,8 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
   const [token, setToken] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [login, setLogin] = useState<ClaudeLogin | null>(null);
+  const abandon = useRef<(() => void) | null>(null);
+  useEffect(() => () => abandon.current?.(), []);
   const [code, setCode] = useState("");
   const action = useAction();
   const methods = [
@@ -775,6 +777,7 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
           void action
             .run(async () => {
               try {
+                abandon.current = null;
                 await api(`${endpoint}/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
               } catch (error) {
                 // A code can only be used once.
@@ -801,8 +804,9 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
           <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !code.trim()}>
             Check and save
           </Button>
-          <Button type="button" variant="ghost" size="lg" className="h-9" onClick={() => {
-            if (google) void api(`${endpoint}/${login.id}`, { method: "DELETE" }).catch(() => {});
+          <Button type="button" variant="ghost" size="lg" className="h-9" disabled={action.busy} onClick={() => {
+            abandon.current?.();
+            abandon.current = null;
             setLogin(null);
             setCode("");
           }}>
@@ -825,12 +829,25 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
             tab.opener = null;
             if (google) tab.document.body.textContent = "Preparing Antigravity on the VM. The first install can take a few minutes…";
           }
+          // Keep the request alive after unmount so we can cancel the login once we know its ID.
+          let abandoned = false;
+          abandon.current = () => {
+            abandoned = true;
+            tab?.close();
+          };
           void action.run(async () => {
             try {
               const next = await api<ClaudeLogin>(endpoint, { body: {} });
+              const cancel = () => {
+                if (google) void api(`${endpoint}/${next.id}`, { method: "DELETE" }).catch(() => {});
+              };
+              if (abandoned) return cancel();
+              abandon.current = cancel;
               if (tab && !tab.closed) tab.location.href = next.url;
               setLogin(next);
             } catch (error) {
+              abandon.current?.();
+              abandon.current = null;
               tab?.close();
               throw error;
             }

@@ -47,7 +47,7 @@ function waitFor(backend: Backend, instanceId: string, operation: "install" | "a
   });
 }
 
-async function instance(backend: Backend, instanceId: string, enabled: boolean) {
+async function instance(backend: Backend, instanceId: string, enabled: boolean, cancelled?: () => boolean) {
   const mutation = enabled
     ? { operation: "upsert", instanceId, instance: { driver: "antigravity", enabled: true, displayName: "Antigravity" } }
     : { operation: "remove", instanceId };
@@ -56,6 +56,7 @@ async function instance(backend: Backend, instanceId: string, enabled: boolean) 
   // The setting is persisted before the new driver is registered and accepts setup requests.
   for (let attempt = 0; attempt < 20; attempt++) {
     await sleep(100 + 40 * attempt);
+    if (cancelled?.()) throw new InvalidSignIn("Sign-in cancelled.");
     const config = await backend.call<ServerConfig>("server.getConfig", {}, 5000);
     if (config.providers?.some((p) => p.instanceId === instanceId && p.driver === "antigravity" && p.enabled)) return;
   }
@@ -96,7 +97,14 @@ function googleUrl(state: State) {
 
 /** Each login uses a fresh T3 profile so adding a second account cannot replace the one running on the VM. */
 export class AntigravityLogins {
-  private pending = new Map<string, { backend: Backend; flowId: string; close: () => Promise<void> }>();
+  private pending = new Map<string, { backend: Backend; flowId?: string; close: (stopping?: boolean) => Promise<void> }>();
+
+  /** Release leases before the last idle sweep, even if removing a temporary instance hangs. */
+  async closeAll(timeoutMs: number) {
+    if (!this.pending.size) return;
+    const closing = Array.from(this.pending.values(), (login) => login.close(true));
+    await Promise.race([Promise.all(closing), sleep(timeoutMs)]);
+  }
 
   async start(fleet: Fleet) {
     const vmId = fleet.connected()[0];
@@ -107,20 +115,26 @@ export class AntigravityLogins {
     const id = crypto.randomUUID();
     const instanceId = loginPrefix + id;
     let timer: ReturnType<typeof setTimeout>;
-    const close = async () => {
+    const close = async (stopping = false) => {
+      if (!this.pending.delete(id)) return;
       clearTimeout(timer);
-      this.pending.delete(id);
+      if (stopping) release();
       await instance(backend, instanceId, false).catch(() => {});
       await box.run(`rm -f ${antigravityTokenPath(instanceId)}`, { timeoutMs: 10_000 }).catch(() => {});
-      release();
+      if (!stopping) release();
     };
+    this.pending.set(id, { backend, close });
     try {
-      await instance(backend, instanceId, true);
+      await instance(backend, instanceId, true, () => !this.pending.has(id));
+      if (!this.pending.has(id)) throw new InvalidSignIn("Sign-in cancelled.");
       await install(backend, instanceId);
+      if (!this.pending.has(id)) throw new InvalidSignIn("Sign-in cancelled.");
       await backend.call("provider.auth.start", { instanceId });
       const state = await waitFor(backend, instanceId, "auth", (event) => event.phase === "waiting");
       const { url, flowId } = googleUrl(state);
-      this.pending.set(id, { backend, flowId, close });
+      const login = this.pending.get(id);
+      if (!login) throw new InvalidSignIn("Sign-in cancelled.");
+      login.flowId = flowId;
       timer = setTimeout(() => void this.cancel(id), 300_000);
       timer.unref?.();
       return { id, url };
@@ -132,14 +146,15 @@ export class AntigravityLogins {
   }
 
   async cancel(id: string) {
-    await this.pending.get(id)?.close();
+    const login = this.pending.get(id);
+    if (login?.flowId) await login.close();
   }
 
   async finish(fleet: Fleet, id: string, code: string) {
     const login = this.pending.get(id);
-    if (!login) throw new InvalidSignIn("That sign-in expired. Start again.");
-    this.pending.delete(id);
+    if (!login?.flowId) throw new InvalidSignIn("That sign-in expired. Start again.");
     const { backend, flowId } = login;
+    delete login.flowId;
     const instanceId = loginPrefix + id;
     try {
       const box = fleet.box(backend.vmId);
@@ -147,7 +162,7 @@ export class AntigravityLogins {
       await backend.call("provider.auth.respond", { instanceId, flowId, interactionId: flowId, response: { type: "credentials", values: { code } } });
       await waitFor(backend, instanceId, "auth", (state) => state.phase === "succeeded" && (!state.flowId || state.flowId === flowId));
       const text = await box.files.read(antigravityTokenPath(instanceId));
-      if (text.length > 65536) throw new Error();
+      if (!this.pending.has(id) || text.length > 65536) throw new Error();
       const { token } = JSON.parse(text);
       if (typeof token?.access_token !== "string" || !token.access_token || typeof token.refresh_token !== "string" || !token.refresh_token) throw new Error();
       return text;
