@@ -555,8 +555,9 @@ export const githubTokenHint = "Choose All repositories. Contents and pull reque
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
-export const agentNames: Record<AgentKind, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
+export const agentNames: Record<AgentKind, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode", antigravity: "Antigravity" };
 const methodNames: Record<AgentAuthMethod, string> = {
+  google: "Google account",
   chatgpt: "ChatGPT sign-in",
   "setup-token": "Claude account",
   "auth-token": "Auth token",
@@ -632,7 +633,7 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
       {open && (
         <div className="animate-in duration-300 fade-in slide-in-from-top-1 motion-reduce:animate-none">
           {agent === "codex" && <CodexForm onDone={done} onCancel={cancel} />}
-          {agent === "claude" && <ClaudeForm onDone={done} onCancel={cancel} />}
+          {(agent === "claude" || agent === "antigravity") && <BrowserSignInForm agent={agent} onDone={done} onCancel={cancel} />}
           {agent === "opencode" && <OpenCodeForm onDone={done} onCancel={cancel} />}
         </div>
       )}
@@ -744,7 +745,10 @@ function CodexForm({ onDone, onCancel }: FormProps) {
   );
 }
 
-function ClaudeForm({ onDone, onCancel }: FormProps) {
+function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "claude" | "antigravity" }) {
+  const google = agent === "antigravity";
+  const service = google ? "Google" : "Claude";
+  const endpoint = `/${agent}-login`;
   const [method, setMethod] = useState<"sign-in" | "auth-token">("sign-in");
   const [name, setName] = useState("");
   const [token, setToken] = useState("");
@@ -771,9 +775,9 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
           void action
             .run(async () => {
               try {
-                await api(`/claude-login/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
+                await api(`${endpoint}/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
               } catch (error) {
-                // The server ends a sign-in once Claude sees its code, so the next try starts fresh.
+                // A code can only be used once.
                 setLogin(null);
                 setCode("");
                 throw error;
@@ -783,21 +787,25 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
         }}
       >
         <Field data-invalid={Boolean(action.error)}>
-          <FieldLabel htmlFor="claude-code">Code from Claude</FieldLabel>
-          <Input id="claude-code" className="h-9" type="password" autoComplete="off" value={code} onChange={(event) => setCode(event.target.value)} />
-          <FieldDescription>Approve on claude.ai, then paste the code it shows.</FieldDescription>
+          <FieldLabel htmlFor={`${agent}-code`}>Code from {google ? "Antigravity" : "Claude"}</FieldLabel>
+          <Input id={`${agent}-code`} className="h-9" type="password" autoComplete="off" value={code} onChange={(event) => setCode(event.target.value)} />
+          <FieldDescription>{google ? "Approve with Google, then paste the code from the Antigravity page." : "Approve on claude.ai, then paste the code it shows."}</FieldDescription>
         </Field>
         <div className="flex flex-wrap gap-2">
           <Button asChild variant="outline" size="lg" className="h-9 px-4">
             <a href={login.url} target="_blank" rel="noreferrer">
-              Open claude.ai
+              Open {google ? "Google sign-in" : "claude.ai"}
               <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
             </a>
           </Button>
           <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !code.trim()}>
             Check and save
           </Button>
-          <Button type="button" variant="ghost" size="lg" className="h-9" onClick={() => setLogin(null)}>
+          <Button type="button" variant="ghost" size="lg" className="h-9" onClick={() => {
+            if (google) void api(`${endpoint}/${login.id}`, { method: "DELETE" }).catch(() => {});
+            setLogin(null);
+            setCode("");
+          }}>
             Cancel
           </Button>
         </div>
@@ -813,10 +821,14 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
         if (method === "sign-in") {
           // Opened here, inside the click, so browsers don't block the tab.
           const tab = window.open("", "_blank");
+          if (tab) {
+            tab.opener = null;
+            if (google) tab.document.body.textContent = "Preparing Antigravity on the VM. The first install can take a few minutes…";
+          }
           void action.run(async () => {
             try {
-              const next = await api<ClaudeLogin>("/claude-login", { body: {} });
-              if (tab) tab.location.href = next.url;
+              const next = await api<ClaudeLogin>(endpoint, { body: {} });
+              if (tab && !tab.closed) tab.location.href = next.url;
               setLogin(next);
             } catch (error) {
               tab?.close();
@@ -829,7 +841,9 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
         void action.run(() => api("/agents", { body })).then(saved);
       }}
     >
-      <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
+      {google ? (
+        <FieldDescription>Sign in through an awake VM. T3 installs Antigravity there first, which can take a few minutes. Only use trusted VMs. The selected account goes to every VM.</FieldDescription>
+      ) : <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
         {methods.map((entry) => (
           <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
             <Field orientation="horizontal">
@@ -841,9 +855,9 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
             </Field>
           </FieldLabel>
         ))}
-      </RadioGroup>
+      </RadioGroup>}
       <FieldGroup>
-        <NameField id="claude-name" value={name} onChange={setName} />
+        <NameField id={`${agent}-name`} value={name} onChange={setName} />
         {method === "auth-token" && (
           <>
             <Field data-invalid={Boolean(action.error)}>
@@ -861,7 +875,7 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
       <FormButtons
         busy={action.busy}
         disabled={method === "auth-token" && !token.trim()}
-        label={method === "sign-in" ? "Sign in with Claude" : "Check and save"}
+        label={method === "sign-in" ? `Sign in with ${service}` : "Check and save"}
         onCancel={onCancel}
       />
     </form>

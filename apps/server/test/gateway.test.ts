@@ -284,6 +284,28 @@ describe("rpc", () => {
     expect(fresh.listenerCount("config")).toBe(0);
   });
 
+  test("Antigravity shows the selected account's models without temporary sign-ins or the disabled default", () => {
+    const store = new Store(openDatabase(":memory:"), testEncryption);
+    const settings = new Settings(store.db);
+    const fleet = Object.assign(new EventEmitter(), { backend: () => undefined }) as unknown as Fleet;
+    const managed = {
+      instanceId: "vmbridge-antigravity", driver: "antigravity", enabled: true, installed: true, status: "ready",
+      auth: { status: "authenticated" }, models: [{ slug: "model" }],
+    };
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+    store.saveSnapshot("vm1", "config", {
+      environment: { orchestrationProtocolVersion: 2 },
+      providers: [managed, { ...managed, instanceId: "antigravity", enabled: false }, { ...managed, instanceId: "vmbridge-agy-login-" + crypto.randomUUID() }],
+    });
+    settings.set("agentProfiles", { antigravity: "work" });
+    const hub = new Hub(store, settings, fleet, {} as Traffic, unmeasured);
+    const reports = () => hub.agents().filter((agent) => agent.driver === "antigravity");
+    expect(reports()).toHaveLength(1);
+    expect(reports()[0]).toMatchObject({ displayName: "Antigravity", status: "ready", models: [{ slug: "model" }] });
+    settings.set("agentProfiles", {});
+    expect(reports().some((agent) => agent.enabled)).toBe(false);
+  });
+
   test("removing the last VM while a client watches the config, as with a queued turn on it, starts no VM", async () => {
     const traffic = { record: () => {} } as unknown as Traffic;
     const store = new Store(openDatabase(":memory:"), testEncryption);

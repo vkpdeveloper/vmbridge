@@ -16,7 +16,7 @@ import {
   type CodexAuthFile,
 } from "./codex.ts";
 
-/** Claude and OpenCode keep their token in the profile; Codex keeps its auth.json beside it. */
+/** Claude, Antigravity and OpenCode keep their token in the profile; Codex keeps its auth.json beside it. */
 interface StoredProfile {
   id: string;
   agent: AgentKind;
@@ -40,6 +40,7 @@ export interface AgentSecrets {
   anthropicAuthToken?: string;
   anthropicBaseUrl?: string;
   opencodeApiKey?: string;
+  antigravityToken?: string;
 }
 
 export type TokenInput =
@@ -208,6 +209,14 @@ export class AgentAuth {
     }
   }
 
+  saveAntigravity(name: string, token: string) {
+    const label = name || "Google account";
+    return this.save({
+      id: this.newId("antigravity", label), agent: "antigravity", method: "google",
+      name: label, detail: null, createdAt: Date.now(), error: null, token,
+    });
+  }
+
   use(id: string) {
     const profile = this.read(id);
     this.settings.set("agentProfiles", { ...this.settings.get("agentProfiles"), [profile.agent]: profile.id });
@@ -238,6 +247,7 @@ export class AgentAuth {
       secrets.anthropicAuthToken = claude.token;
       secrets.anthropicBaseUrl = claude.baseUrl;
     }
+    if (inUse.antigravity) secrets.antigravityToken = this.find(inUse.antigravity)?.token;
     const opencode = inUse.opencode ? this.find(inUse.opencode) : undefined;
     if (opencode) secrets.opencodeApiKey = opencode.token;
     const codex = await this.refreshCodex(false);

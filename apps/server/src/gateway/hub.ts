@@ -12,6 +12,8 @@ import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts"
 import type { Traffic } from "../traffic.ts";
 import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import type { Stats } from "../vm/stats.ts";
+import { antigravityInstance } from "../vm/runtime.ts";
+import { configureAntigravity, loginInstance } from "../agent-auth/antigravity.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { hasSettings, mergeSettings, refusedSettings } from "./fleet-settings.ts";
@@ -230,8 +232,19 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** Called by the fleet when a VM's T3 server connects: read its config and follow its streams. */
   private async attach(vmId: string, backend: Backend) {
-    const config = await backend.call<ServerConfig>("server.getConfig", {});
+    let config = await backend.call<ServerConfig>("server.getConfig", {});
     if (config.environment?.orchestrationProtocolVersion !== 2) throw new Error("The VM's T3 server changed protocol.");
+    const google = Boolean(this.settings.get("agentProfiles").antigravity);
+    const instances = config.providers?.filter((entry) => entry.driver === "antigravity").map((entry) => entry.instanceId) ?? [];
+    if (google || instances.some((id) => id === antigravityInstance || loginInstance(id))) {
+      try {
+        await configureAntigravity(backend, google, instances);
+        config = await backend.call<ServerConfig>("server.getConfig", {});
+      } catch {
+        // A failed optional install must not keep other agents offline.
+        this.traffic.record({ kind: "system", operation: "configure Antigravity", vmId, status: "error" });
+      }
+    }
     const fallback = this.settings.get("fallbackConfig");
     if (fallback) {
       this.configs.delete(fallback.vmId);
@@ -742,11 +755,16 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Agents across the fleet, preferring what a connected VM (or the given one) reports. */
   agents(preferredVm?: string): AgentReport[] {
     const byId = new Map<string, { vmId: string | null; entry: ProviderEntry }>();
+    const google = this.settings.get("agentProfiles").antigravity;
     const rank = (vmId: string) => (vmId === preferredVm ? 2 : this.fleet.backend(vmId) ? 1 : 0);
     const entries = [...this.configs].sort(([a], [b]) => rank(a) - rank(b));
     for (const [vmId, config] of entries) {
-      for (const entry of config.providers ?? []) byId.set(entry.instanceId, { vmId, entry });
+      for (const entry of config.providers ?? []) {
+        if (entry.driver === "antigravity" && (loginInstance(entry.instanceId) || (entry.instanceId === antigravityInstance && !google))) continue;
+        byId.set(entry.instanceId, { vmId, entry });
+      }
     }
+    if (byId.has(antigravityInstance) && !byId.get("antigravity")?.entry.enabled) byId.delete("antigravity");
     for (const driver of defaultAgents) if (!byId.has(driver)) byId.set(driver, { vmId: null, entry: pendingAgent(driver) });
     const preferences = this.settings.get("agentPreferences");
     const added = this.settings.get("providers");

@@ -1,6 +1,6 @@
 import {
   agentFeedbackModes,
-  agentKinds,
+  instructionAgents,
   machineNameMaxLength,
   providerIds,
   vmSizes,
@@ -17,6 +17,7 @@ import {
   type BoatOutcome,
 } from "@vmbridge/contracts";
 import { analyticsReport } from "./analytics.ts";
+import { AntigravityLogins } from "./agent-auth/antigravity.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
 import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
@@ -143,6 +144,7 @@ function timeRange(request: Request) {
 export class Admin {
   /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
   private installing = false;
+  private readonly google = new AntigravityLogins();
   private installError: string | null = null;
 
   constructor(private readonly deps: AdminDeps) {}
@@ -211,7 +213,7 @@ export class Admin {
       // One choice for everything this machine has: every local skill and every agent's global instructions file.
       if (sync) {
         skills.setSyncAll(true);
-        for (const agent of agentKinds) skills.instructions.setSync(agent, true);
+        for (const agent of instructionAgents) skills.instructions.setSync(agent, true);
       }
       settings.set("onboarded", true);
       return json({ ok: true });
@@ -515,6 +517,16 @@ export class Admin {
       agents.remove(id);
       return json({ ok: true });
     }
+    if (path === "/antigravity-login" && method === "POST") return json(await this.google.start(fleet));
+    if (section === "antigravity-login" && id && method === "DELETE") {
+      await this.google.cancel(id);
+      return json({ ok: true });
+    }
+    if (section === "antigravity-login" && id && method === "POST") {
+      const input = await body(request);
+      const name = input.name === undefined ? "" : text(input.name, "The name");
+      return json(agents.saveAntigravity(name, await this.google.finish(fleet, id, text(input.code, "The code"))));
+    }
     if (path === "/claude-login" && method === "POST") return json(agents.startClaudeLogin());
     if (section === "claude-login" && id && method === "POST") {
       const input = await body(request);
@@ -633,7 +645,7 @@ export class Admin {
       return json(skills.instructions.saved());
     }
     if (section === "instructions" && id && !action && method === "PUT") {
-      const agent = agentKinds.find((kind) => kind === id);
+      const agent = instructionAgents.find((kind) => kind === id);
       if (!agent) return json({ error: "No such agent." }, 404);
       const input = await body(request);
       if (typeof input.sync !== "boolean") throw new BadRequest("Say whether to sync it.");

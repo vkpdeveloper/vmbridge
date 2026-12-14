@@ -2,12 +2,12 @@ import type { AgentKind } from "@vmbridge/contracts";
 import type { ProviderPreference } from "../settings.ts";
 import type { ProviderEntry, Wire } from "./types.ts";
 
-const names: Record<string, string> = { codex: "Codex", claudeAgent: "Claude", opencode: "OpenCode", pi: "Pi" };
+const names: Record<string, string> = { antigravity: "Antigravity", codex: "Codex", claudeAgent: "Claude", opencode: "OpenCode", pi: "Pi" };
 
 /** An agent's display name from its T3 driver or instance ID. */
 export const agentName = (id: string) => names[id] ?? id;
 
-const kinds: Record<string, AgentKind> = { codex: "codex", claudeAgent: "claude", opencode: "opencode" };
+const kinds: Record<string, AgentKind> = { antigravity: "antigravity", codex: "codex", claudeAgent: "claude", opencode: "opencode" };
 
 /** Which of the agents VM Bridge has a logo for a T3 driver is, if any. */
 export const agentKind = (driver: string): AgentKind | null => kinds[driver] ?? null;

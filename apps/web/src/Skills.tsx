@@ -14,7 +14,7 @@ import {
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import {
-  agentKinds,
+  instructionAgents,
   instructionFor,
   instructionNames,
   type InstructionName,
@@ -471,7 +471,7 @@ function Instructions({ overview }: { overview: Overview }) {
 function PastedFile({ name, saved, onSaved }: { name: InstructionName; saved: string; onSaved: (saved: Partial<Record<InstructionName, string>>) => void }) {
   const [draft, setDraft] = useState(saved);
   const action = useAction();
-  const readers = agentKinds.filter((agent) => instructionFor[agent] === name).map((agent) => agentNames[agent]);
+  const readers = instructionAgents.filter((agent) => instructionFor[agent] === name).map((agent) => agentNames[agent]);
   const save = (text: string) =>
     void action
       .run(async () => onSaved(await api(`/instructions/${name}`, { method: "PUT", body: { text } })))

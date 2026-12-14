@@ -196,6 +196,8 @@ export async function start(options: StartOptions = {}) {
           return new Response(null, { status: 302, headers: { location: `${path.replace(/\/+$/, "")}${search}` } });
         }
         if (path.startsWith("/admin/api/")) {
+          // The first Google login waits for T3 to download and verify Antigravity.
+          if (path.startsWith("/admin/api/antigravity-login")) server.timeout(request, 255);
           return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel)).then(withSecurityHeaders);
         }
         const relay = (upgrade: Request, viewer: Viewer) => (server.upgrade(upgrade, { data: { viewer } }) ? undefined : null);

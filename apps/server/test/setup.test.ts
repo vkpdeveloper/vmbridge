@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { prepareVm, setupStamp, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { antigravityInstance, antigravityTokenPath, writeCredentials, prepareVm, setupStamp, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
@@ -97,6 +97,17 @@ const log = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(d
 const vmFile = (path: string) => join(dir, ".vmbridge", path);
 
 describe("VM setup", () => {
+  test("Antigravity puts only the managed token on disk and removes it on sign-out", async () => {
+    const path = local(antigravityTokenPath(antigravityInstance));
+    await prepareVm(box, "1.0.0", { antigravityToken: "google-private" }, "first");
+    expect(readFileSync(path, "utf8")).toBe("google-private");
+    expect(readFileSync(vmFile("env"), "utf8")).not.toContain("google-private");
+    await writeCredentials(box, { antigravityToken: "replacement" }, "second");
+    expect(readFileSync(path, "utf8")).toBe("replacement");
+    await writeCredentials(box, {}, "third");
+    expect(existsSync(path)).toBe(false);
+  });
+
   test("on a Kubi VM, installs the agents' screen tools and registers them with Claude Code, Codex and OpenCode", async () => {
     // The screen has xdotool and scrot; sudo only records what it was asked.
     for (const [name, text] of Object.entries({ xdotool: "#!/bin/sh\n", scrot: "#!/bin/sh\n", sudo: '#!/bin/sh\necho "$*" >> "$SUDO_LOG"\n' })) {

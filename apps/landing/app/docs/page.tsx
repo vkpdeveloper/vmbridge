@@ -431,6 +431,7 @@ bun run compile        # dist/vmbridge
                 head={["Sign-in", "Set on the VM as"]}
                 rows={[
                   ["Codex, signed in with ChatGPT", "auth.json in a private CODEX_HOME"],
+                  ["Antigravity, signed in with Google", "A separate T3 Antigravity profile"],
                   ["Claude account", <Code key="c">CLAUDE_CODE_OAUTH_TOKEN</Code>],
                   ["Claude auth token", <Code key="a">ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL</Code>],
                   ["OpenCode API key", <Code key="o">OPENCODE_API_KEY</Code>],
@@ -445,6 +446,12 @@ bun run compile        # dist/vmbridge
               <p>
                 VM Bridge refreshes the Codex sign-in before it expires and gives the new tokens to every awake VM, so VMs never sign each
                 other out.
+              </p>
+              <p>
+                For Antigravity, wake a VM and choose <strong>Sign in with Google</strong> under <strong>Accounts</strong>.
+                T3 installs the runtime on an awake VM. Approve access in your browser and paste the code from the Antigravity page
+                into the dashboard within five minutes. Only connect VMs you trust. Every VM gets the selected Google sign-in,
+                including new VMs and sleeping VMs when they wake. Removing a sign-in here does not revoke access at Google.
               </p>
               <p>
                 Signing in with your Claude account makes the same one-year token as <Code>claude setup-token</Code>. Approve on claude.ai, then
