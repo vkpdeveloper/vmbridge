@@ -17,6 +17,7 @@ export const agentKind = (driver: string): AgentKind | null => kinds[driver] ?? 
 export const defaultAgents = ["codex", "claudeAgent"];
 
 const forwarded = [
+  "mcpStartupFailures",
   "workspaceSnapshots",
   "workspaceRescannedAt",
   "catalogDigest",

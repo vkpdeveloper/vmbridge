@@ -29,6 +29,8 @@ export const isNoCapacity = (error: unknown): error is SandboxError =>
 export const isTakenBack = (error: unknown) => error instanceof SandboxError && error.hint === takenBackHint;
 
 export interface CreateVm {
+  /** Stop before starting another attempt. A submitted create must return its handle for cleanup. */
+  signal?: AbortSignal;
   /** VM Bridge's own VM ID, used as the provider key so a retried create finds the same sandbox. */
   key: string;
   size: VmSize;
@@ -69,6 +71,8 @@ export interface MachineInfo {
 }
 
 export interface Driver {
+  /** Expose a bridge-side peer relay on the VM's loopback interface over SSH. */
+  reverse?(id: string, remote: number, local: number): Promise<() => void>;
   readonly id: ProviderId;
   /** Throws a readable error when the credentials are missing or rejected. */
   verify(): Promise<void>;

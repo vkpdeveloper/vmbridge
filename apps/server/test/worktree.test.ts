@@ -131,13 +131,17 @@ describe("cloning a repository onto a VM", () => {
       // Another repository's checkout, named as the old fixed staging folder was.
       mkdirSync(join(dir, "app.cloning"));
       writeFileSync(join(dir, "app.cloning", "work.txt"), "unpushed");
-      const program = cloneProgram(url, `${dir}/app`, null, `${dir}/temp`);
+      const program = cloneProgram(url, `${dir}/app`, null, `${dir}/temp/attempt`);
       sh(program);
       sh(program);
       expect(sh(`git -C ${dir}/app remote get-url origin`).trim()).toBe(url);
       expect(readFileSync(join(dir, "app.cloning", "work.txt"), "utf8")).toBe("unpushed");
       expect(readdirSync(join(dir, "temp"))).toEqual([]);
-      expect(() => sh(cloneProgram("file:///elsewhere", `${dir}/app`, null, `${dir}/temp`))).toThrow("holds another repository");
+      // A late clone must not put its repository inside another checkout or a user's folder.
+      expect(() => sh(cloneProgram(url, `${dir}/app.cloning`, null, `${dir}/temp/attempt`))).toThrow();
+      expect(readdirSync(join(dir, "app.cloning"))).toEqual(["work.txt"]);
+      expect(readdirSync(join(dir, "temp"))).toEqual([]);
+      expect(() => sh(cloneProgram("file:///elsewhere", `${dir}/app`, null, `${dir}/temp/attempt`))).toThrow("holds another repository");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -262,7 +266,7 @@ describe("the resume list", () => {
     const onVm = Promise.withResolvers<{ name: string; branch: string; changedAt: number }[]>();
     const fleet = { worktreesOn: () => onVm.promise } as unknown as Hub["fleet"];
     const clones = { find: () => project } as unknown as Clones;
-    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones, traffic: new Traffic(db), hasKey: () => true, githubToken: () => undefined });
+    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones, traffic: new Traffic(db), githubToken: () => undefined });
     const ask = async () => {
       const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode?remote=x"));
       return ((await response.json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
@@ -290,7 +294,7 @@ describe("closing vmbridge opencode", () => {
     store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", name: "ab12cd34", branch: "opencode/ab12cd34", base: "main" });
     const removal = Promise.withResolvers<{ removed: boolean }>();
     const fleet = { removeWorktree: () => removal.promise } as unknown as Hub["fleet"];
-    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: {} as never, traffic: new Traffic(db), hasKey: () => true, githubToken: () => undefined });
+    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: {} as never, traffic: new Traffic(db), githubToken: () => undefined });
     const body = JSON.stringify({ projectId: "p1", vmId: "vm1", name: "ab12cd34" });
     const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }));
     expect(response.status).toBe(202);

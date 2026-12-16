@@ -1,7 +1,10 @@
 import type { Sql } from "./sql.ts";
 import { machineNameMaxLength, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
+import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
 import type { KeybindingRule } from "./gateway/keybindings.ts";
+import type { PortBinding } from "./gateway/local-servers.ts";
+import type { DraftOwner } from "./gateway/terminals.ts";
 import type { ServerConfig, Wire } from "./gateway/types.ts";
 
 export interface ProviderPreference {
@@ -66,6 +69,15 @@ interface SettingValues {
   latestRelease: { version: string; checkedAt: number } | null;
   /** When the database file was last checked for space to give back (see bun/sqlite.ts `compactDatabase`). */
   compactedAt: number | null;
+  /** The port T3 clients see for each server found listening on a VM (see gateway/local-servers.ts). */
+  previewPorts: PortBinding[];
+  terminalOwners: DraftOwner[];
+  peerOwners: { source: string; environmentId: string; label: string; linkId?: string }[];
+  previewClears: { vmId: string; profileId: string }[];
+  inboundPeers: InboundPeer[];
+  incomingRuns: (Pin & { launchProjectId?: string; requestedGrant?: string; manager: string; expiresAt: number; environmentId: string })[];
+  peerRoutes: { source: string; target: string; environmentId: string; port: number; bearerHash?: string }[];
+  provisionedLinks: Record<string, string>;
 }
 
 /** The dashboard password's hash. Older versions kept it unencrypted, as the `dashboardKeyHash` setting. */
@@ -108,6 +120,14 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   budgetNoticeMonth: () => null,
   latestRelease: () => null,
   compactedAt: () => null,
+  previewPorts: () => [],
+  terminalOwners: () => [],
+  previewClears: () => [],
+  inboundPeers: () => [],
+  incomingRuns: () => [],
+  peerOwners: () => [],
+  peerRoutes: () => [],
+  provisionedLinks: () => ({}),
 };
 
 export class Settings {
