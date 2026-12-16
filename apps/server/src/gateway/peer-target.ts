@@ -69,7 +69,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
   const environment = (await response.json()) as Wire;
   check();
   if (environment.environmentId !== environmentId || !supported(environment)) throw new Error();
-  return { backend, send, resource: (channel ? targetOrigin : new URL(preview.url).origin) + "/mcp" };
+  return { backend, send, resource: (channel ? targetOrigin : new URL(preview.url).origin) + "/mcp", tunneled: Boolean(channel) };
 }
 
 /** Mint only for the identity the manager approved, even if the VM has since restarted. */
@@ -91,7 +91,23 @@ export async function prepareTarget(hub: Hub, id: string, target: Approval, acce
 
 /** Each VM registers a separate peer. Neither the outside bearer nor its PKCE verifier goes to a VM. */
 export async function redeemTarget(hub: Hub, id: string, target: Credential, access: string, label: string, signal: AbortSignal, check?: () => void) {
-  const { send, resource } = await destination(hub, target, signal, false);
+  const { send, resource: fallbackResource, tunneled } = await destination(hub, target, signal, false);
+  // Providers whose preview proxy rewrites Host (such as Daytona) make T3 advertise a different
+  // resource URL than the external preview origin. Prefer the VM's advertised OAuth resource.
+  let resource = fallbackResource;
+  if (!tunneled) {
+    check?.();
+    const meta = await send("/.well-known/oauth-protected-resource/mcp").catch(() => null);
+    if (meta?.ok) {
+      const advertised = str(((await meta.json().catch(() => null)) as Wire | null)?.resource);
+      const parsed = advertised && !advertised.includes("#") && !advertised.includes("?") ? URL.parse(advertised) : null;
+      if (parsed && (parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.search && !parsed.hash && !parsed.username && !parsed.password) {
+        resource = advertised!;
+      }
+    } else {
+      await meta?.body?.cancel();
+    }
+  }
   const post = async (path: string, body: Wire | URLSearchParams) => {
     check?.();
     const response = await send("/oauth/mcp/" + path, body instanceof URLSearchParams ? body : JSON.stringify(body));
