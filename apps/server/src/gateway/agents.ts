@@ -3,12 +3,12 @@ import type { ProviderPreference } from "../settings.ts";
 import { antigravityInstance } from "../vm/runtime.ts";
 import type { ProviderEntry, Wire } from "./types.ts";
 
-const names: Record<string, string> = { antigravity: "Antigravity", codex: "Codex", claudeAgent: "Claude", opencode: "OpenCode", pi: "Pi" };
+const names: Record<string, string> = { antigravity: "Antigravity", codex: "Codex", claudeAgent: "Claude", opencode: "OpenCode", pi: "Pi", cursor: "Grok Build" };
 
 /** An agent's display name from its T3 driver or instance ID. */
 export const agentName = (id: string) => names[id === antigravityInstance ? "antigravity" : id] ?? id;
 
-const kinds: Record<string, AgentKind> = { antigravity: "antigravity", codex: "codex", claudeAgent: "claude", opencode: "opencode" };
+const kinds: Record<string, AgentKind> = { antigravity: "antigravity", codex: "codex", claudeAgent: "claude", opencode: "opencode", pi: "pi", cursor: "grok" };
 
 /** Which of the agents VM Bridge has a logo for a T3 driver is, if any. */
 export const agentKind = (driver: string): AgentKind | null => kinds[driver] ?? null;

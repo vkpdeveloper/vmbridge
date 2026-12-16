@@ -170,7 +170,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
             <Rows
               head={["Agent", "Threads", "Turns"]}
               rows={report.agents.map((agent) => {
-                const kind = agentKinds.find((entry) => entry === agent.agent.toLowerCase());
+                const kind = agent.agent === "Grok Build" ? "grok" : agentKinds.find((entry) => entry === agent.agent.toLowerCase());
                 return {
                   key: `${agent.agent}:${agent.model}`,
                   cells: [

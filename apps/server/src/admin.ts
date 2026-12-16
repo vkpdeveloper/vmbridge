@@ -506,6 +506,7 @@ export class Admin {
 
     if (path === "/agents" && method === "POST") {
       const input = await body(request);
+      if ((input.agent === "opencode" || input.agent === "pi") && input.method === "vm") return json(agents.useVmConfig(input.agent));
       const name = input.name === undefined ? "" : text(input.name, "The name");
       const token = text(input.token, "The token");
       if (!token) throw new BadRequest("Paste the token.");
@@ -514,7 +515,8 @@ export class Admin {
       else if (input.agent === "claude" && input.method === "auth-token") {
         const baseUrl = input.baseUrl == null ? "" : text(input.baseUrl, "The base URL");
         profile = { agent: "claude", method: "auth-token", name, token, baseUrl: baseUrl || null };
-      } else if (input.agent === "opencode" && input.method === "api-key") profile = { agent: "opencode", method: "api-key", name, token };
+      } else if ((input.agent === "opencode" || input.agent === "grok") && input.method === "api-key") profile = { agent: input.agent, method: "api-key", name, token };
+      else if (input.agent === "pi" && input.method === "api-key") profile = { agent: "pi", method: "api-key", name, token, provider: text(input.provider, "The Pi provider") };
       else throw new BadRequest("Unknown sign-in method.");
       return json(await agents.addToken(profile));
     }

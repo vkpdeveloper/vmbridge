@@ -344,6 +344,7 @@ export class Hub extends EventEmitter<HubEvents> {
         if (backend.open) this.traffic.record({ kind: "system", operation: "configure Antigravity", vmId, status: "error" });
       });
       this.antigravitySetup.set(backend, setup);
+      void setup.then(() => this.antigravitySetup.delete(backend));
     }
     // A VM may have slept through agent releases. T3 checks for them when its agents refresh
     // and reports the result on the config stream above.
@@ -625,7 +626,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (!setup) return;
     const selection = payload.modelSelection as Wire | undefined;
     const id = selection?.instanceId ?? payload.providerInstanceId ??
-      (payload.type === "message.dispatch" && this.vmThreads(vmId).find((thread) => thread.id === payload.threadId)?.providerInstanceId);
+      (payload.type === "message.dispatch" && this.threadIndex.get(vmId)?.get(String(payload.threadId))?.providerInstanceId);
     if (id === antigravityInstance) return setup;
   }
 

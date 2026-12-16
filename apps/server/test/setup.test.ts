@@ -97,6 +97,44 @@ const log = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(d
 const vmFile = (path: string) => join(dir, ".vmbridge", path);
 
 describe("VM setup", () => {
+  test("optional drivers keep local sign-ins and clean up only the settings and keys VM Bridge added", async () => {
+    const settingsPath = vmFile("t3/userdata/settings.json");
+    const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
+    const localPi = join(dir, ".pi/agent");
+    mkdirSync(localPi, { recursive: true });
+    writeFileSync(join(localPi, "auth.json"), "local");
+    const envText = () => readFileSync(vmFile("env"), "utf8");
+    await prepareVm(box, "1.0.0", { pi: { provider: "openai", key: "pi-test" }, grokApiKey: "grok-test", opencodeOnVm: true }, "first");
+    expect(settings().providerInstances).toEqual({
+      pi: { driver: "pi", enabled: true }, cursor: { driver: "cursor", enabled: true }, opencode: { driver: "opencode", enabled: true },
+    });
+    expect(envText()).toContain("CURSOR_API_KEY='grok-test'");
+    expect(envText()).not.toContain("pi-test");
+    expect(envText()).toContain(`PI_CODING_AGENT_DIR=${vmFile("pi")}`);
+    expect(JSON.parse(readFileSync(vmFile("pi/auth.json"), "utf8"))).toEqual({ openai: { type: "api_key", key: "pi-test" } });
+    expect(log("npm.log").some((line) => line.includes("--ignore-scripts") && line.includes("@earendil-works/pi-coding-agent"))).toBe(true);
+    expect(log("npm.log").some((line) => line.endsWith("opencode-ai"))).toBe(true);
+    const changed = settings();
+    changed.providerInstances.cursor.enabled = false;
+    changed.providerInstances.custom = { driver: "pi", enabled: true };
+    writeFileSync(settingsPath, JSON.stringify(changed));
+    await prepareVm(box, "1.0.0", { pi: "vm", grokApiKey: "new-key" }, "second");
+    expect(settings().providerInstances.cursor.enabled).toBe(false);
+    expect(settings().providerInstances.opencode).toBeUndefined();
+    expect(envText()).not.toContain("grok-test");
+    expect(envText()).not.toContain("export PI_CODING_AGENT_DIR=");
+    const reload = (path: string) => Bun.spawnSync(["bash", "-c", `. "${vmFile("env")}"; printf %s "$PI_CODING_AGENT_DIR"`], {
+      env: { ...env, PI_CODING_AGENT_DIR: path },
+    }).stdout.toString();
+    expect(reload(vmFile("pi"))).toBe("");
+    expect(reload(localPi)).toBe(localPi);
+    expect(existsSync(vmFile("pi/auth.json"))).toBe(false);
+    await prepareVm(box, "1.0.0", {}, "last");
+    expect(settings().providerInstances).toEqual({ cursor: { driver: "cursor", enabled: false }, custom: { driver: "pi", enabled: true } });
+    expect(envText()).not.toContain("export CURSOR_API_KEY=");
+    expect(readFileSync(join(localPi, "auth.json"), "utf8")).toBe("local");
+  });
+
   test("Antigravity puts only the managed token on disk and removes it on sign-out", async () => {
     const path = local(antigravityTokenPath(antigravityInstance));
     await prepareVm(box, "1.0.0", { antigravityToken: "google-private" }, "first");

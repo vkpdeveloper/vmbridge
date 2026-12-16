@@ -512,14 +512,15 @@ export interface Setup {
   agents: boolean;
 }
 
-export const agentKinds = [...instructionAgents, "antigravity"] as const;
+export const agentKinds = [...instructionAgents, "antigravity", "pi", "grok"] as const;
 export type AgentKind = (typeof agentKinds)[number];
 
 /**
  * How a profile signs its agent in. `chatgpt`: Codex device sign-in. `setup-token`: `claude setup-token`.
- * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL. `api-key`: OpenCode key.
+ * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL.
+ * `vm`: use each VM's own provider configuration, without copying its credentials.
  */
-export type AgentAuthMethod = "google" | "chatgpt" | "setup-token" | "auth-token" | "api-key";
+export type AgentAuthMethod = "google" | "chatgpt" | "setup-token" | "auth-token" | "api-key" | "vm";
 
 /** An agent sign-in saved in VM Bridge. Each agent uses one profile at a time on every VM. */
 export interface AgentProfile {

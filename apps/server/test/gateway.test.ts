@@ -284,6 +284,23 @@ describe("rpc", () => {
     expect(fresh.listenerCount("config")).toBe(0);
   });
 
+  test("Pi, Grok Build and OpenCode preserve the VM's full model catalogs without exposing setup", () => {
+    const store = new Store(openDatabase(":memory:"), testEncryption);
+    const fleet = Object.assign(new EventEmitter(), { backend: () => undefined }) as unknown as Fleet;
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+    const models = [{ slug: "custom/first" }, { slug: "another/second" }];
+    const providers = ["pi", "cursor", "opencode"].map((driver) => ({
+      driver, instanceId: driver, enabled: true, auth: { status: "authenticated" }, models, subProviders: ["custom", "another"],
+    }));
+    store.saveSnapshot("vm1", "config", { providers });
+    const hub = new Hub(store, new Settings(store.db), fleet, {} as Traffic, unmeasured);
+    for (const [instanceId, displayName] of [["pi", "Pi"], ["cursor", "Grok Build"], ["opencode", "OpenCode"]]) {
+      expect(hub.agents().find((entry) => entry.instanceId === instanceId)).toMatchObject({
+        displayName, models, subProviders: ["custom", "another"], configurableProviders: false,
+      });
+    }
+  });
+
   test("a slow Antigravity install delays only its own launches, not connection or Codex", async () => {
     const store = new Store(openDatabase(":memory:"), testEncryption);
     store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "starting", createdAt: 0 });
