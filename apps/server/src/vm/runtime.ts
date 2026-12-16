@@ -139,7 +139,16 @@ export function envValueProblem(value: string) {
 
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
-    `unset ${providerVars.join(" ")} CURSOR_API_KEY`,
+    `unset ${providerVars.join(" ")}`,
+    // Restore the shell's original key on reload. Keep the backup local to this shell.
+    'if [ "${VMBRIDGE_CURSOR_MANAGED:-}" = 1 ]; then',
+    '  unset CURSOR_API_KEY VMBRIDGE_CURSOR_MANAGED',
+    '  if [ "${VMBRIDGE_CURSOR_ORIGINAL+x}" ]; then',
+    '    CURSOR_API_KEY="$VMBRIDGE_CURSOR_ORIGINAL"',
+    "    export CURSOR_API_KEY",
+    "    unset VMBRIDGE_CURSOR_ORIGINAL",
+    "  fi",
+    'fi',
     `if [ "\${PI_CODING_AGENT_DIR:-}" = ${piDir} ]; then unset PI_CODING_AGENT_DIR; fi`,
     `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
@@ -149,6 +158,9 @@ function envFile(credentials: VmCredentials, fingerprint: string) {
     `VMBRIDGE_CREDENTIALS=${fingerprint}`,
   ];
   for (const [name, value] of Object.entries(managedVars(credentials))) if (value) lines.push(`export ${name}=${quote(value)}`);
+  if (credentials.grokApiKey || credentials.env?.CURSOR_API_KEY !== undefined) {
+    lines.push('if [ "${CURSOR_API_KEY+x}" ]; then VMBRIDGE_CURSOR_ORIGINAL="$CURSOR_API_KEY"; fi', "export VMBRIDGE_CURSOR_MANAGED=1");
+  }
   // Single quotes keep every value exact, newlines and `$` included. An empty one is still set. A name saved before it
   // was reserved is left out: one that bash refuses would stop setup on every VM.
   for (const [name, value] of Object.entries(credentials.env ?? {})) if (!envNameProblem(name)) lines.push(`export ${name}=${quote(value)}`);
@@ -348,6 +360,20 @@ const t3SettingsPath = `${t3DataDir}/userdata/settings.json`;
 const enabledAgentsPath = `${root}/enabled-agents`;
 const enableAgentsScript = `const fs = require("fs");
 const [path, marker, ...wanted] = process.argv.slice(1);
+const staged = path + ".vmbridge-next";
+const pending = marker + ".pending";
+// The settings rename consumes the staged file. Only then does the pending ownership list apply.
+function publish() {
+  if (fs.statSync(pending).size) fs.renameSync(pending, marker);
+  else {
+    fs.rmSync(marker, { force: true });
+    fs.unlinkSync(pending);
+  }
+}
+if (fs.existsSync(staged)) {
+  fs.rmSync(pending, { force: true });
+  fs.unlinkSync(staged);
+} else if (fs.existsSync(pending)) publish();
 const managed = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").split(" ") : [];
 let settings = {};
 try {
@@ -379,11 +405,10 @@ for (const driver of ["opencode", "pi", "cursor"]) {
 if (!changed && next.join(" ") === managed.join(" ")) process.exit(0);
 settings.providerInstances = instances;
 fs.mkdirSync(require("path").dirname(path), { recursive: true });
-const temp = path + ".vmbridge-" + require("crypto").randomUUID();
-fs.writeFileSync(temp, JSON.stringify(settings, null, 2) + "\\n");
-fs.renameSync(temp, path);
-if (next.length) fs.writeFileSync(marker, next.join(" "));
-else fs.rmSync(marker, { force: true });`;
+fs.writeFileSync(staged, JSON.stringify(settings, null, 2) + "\\n", { flag: "wx" });
+fs.writeFileSync(pending, next.join(" "), { flag: "wx" });
+fs.renameSync(staged, path);
+publish();`;
 
 /** Exits 0 when the first Codex auth.json was refreshed later than the second. */
 const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileSync(p,"utf8")).last_refresh);process.exit(at(process.argv[1])>at(process.argv[2])?0:1)`;
@@ -530,6 +555,8 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   if (credentials.opencodeApiKey || credentials.opencodeOnVm) drivers.push("opencode");
   if (credentials.pi) drivers.push("pi");
   if (credentials.grokApiKey) drivers.push("cursor");
+  const reconcile = drivers.length ? "true" :
+    `[ -f ${enabledAgentsPath} ] || [ -f ${enabledAgentsPath}.pending ] || [ -f ${t3SettingsPath}.vmbridge-next ]`;
   const node = credentials.pi ? 22019 : credentials.grokApiKey ? 22013 : 20011;
   const stamp = setupStamp(t3Version) + (node === 20011 ? "" : `-${node}`);
   // A new name each time, as for `put`.
@@ -547,7 +574,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     // Agent choices change independently of the setup stamp.
     ...(drivers.includes("opencode") ? [`${installOpenCode} || echo "OpenCode install failed" >&2`] : []),
     ...(credentials.pi ? [`command -v pi >/dev/null || npm install -g --prefix ${root}/npm --ignore-scripts --no-audit --no-fund --loglevel=error @earendil-works/pi-coding-agent >&2 || echo "Pi install failed" >&2`] : []),
-    `if ${drivers.length ? "true" : `[ -f ${enabledAgentsPath} ]`}; then node -e ${quote(enableAgentsScript)} ${t3SettingsPath} ${enabledAgentsPath} ${drivers.join(" ")}; fi`,
+    `if ${reconcile}; then node -e ${quote(enableAgentsScript)} ${t3SettingsPath} ${enabledAgentsPath} ${drivers.join(" ")}; fi`,
     ...(tools ? [screenToolsSetup(tools)] : []),
   ];
   if (credentials.codexAuthJson) {

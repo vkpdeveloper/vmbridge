@@ -1,12 +1,22 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { AntigravityLogins, configureAntigravity } from "../src/agent-auth/antigravity.ts";
 import { InvalidSignIn } from "../src/agent-auth/profiles.ts";
+import { openDatabase } from "../src/bun/sqlite.ts";
+import { Settings } from "../src/settings.ts";
 import type { Fleet } from "../src/fleet.ts";
 import type { Backend, Frame } from "../src/vm/backend.ts";
 import { antigravityInstance, antigravityTokenPath } from "../src/vm/runtime.ts";
 
 const google = "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=test";
 const token = JSON.stringify({ token: { access_token: "access", refresh_token: "refresh" } });
+
+let db: ReturnType<typeof openDatabase>;
+let logins: AntigravityLogins;
+beforeEach(() => {
+  db = openDatabase(":memory:");
+  logins = new AntigravityLogins(new Settings(db));
+});
+afterEach(() => db.close());
 
 function vm(url = google, file = token) {
   let instanceId = "";
@@ -61,7 +71,6 @@ function vm(url = google, file = token) {
 
 test("Antigravity waits for registration, installs, and completes a one-use Google login in an isolated profile", async () => {
   const { fleet, calls, id } = vm();
-  const logins = new AntigravityLogins();
   const login = await logins.start(fleet);
   expect(login.url).toBe(google);
   expect(calls.slice(1, 3)).toEqual(["server.getConfig", "server.getConfig"]);
@@ -74,7 +83,6 @@ test("Antigravity waits for registration, installs, and completes a one-use Goog
 });
 
 test("Antigravity rejects unexpected callbacks, invalid profiles and cancelled attempts", async () => {
-  const logins = new AntigravityLogins();
   const bad = vm(google + "&redirect_uri=https://example.com");
   await expect(logins.start(bad.fleet)).rejects.toThrow(InvalidSignIn);
   expect(bad.calls.at(-1)).toBe("released");
@@ -90,7 +98,6 @@ test("Antigravity rejects unexpected callbacks, invalid profiles and cancelled a
 
 test("a failed temporary token deletion blocks sign-in and can be retried without reusing the code", async () => {
   const { fleet, calls, box } = vm();
-  const logins = new AntigravityLogins();
   const login = await logins.start(fleet);
   const remove = box.run;
   box.run = async () => ({ ok: false });
@@ -106,22 +113,71 @@ test("a failed temporary token deletion blocks sign-in and can be retried withou
 
 test("a rejected token deletion retries on the affected VM's next connection", async () => {
   const { fleet, box, calls } = vm();
-  const logins = new AntigravityLogins();
   const login = await logins.start(fleet);
   const run = box.run;
   box.run = async () => { throw new Error("offline"); };
   await expect(logins.cancel(login.id)).rejects.toThrow("clean up");
   Object.assign(fleet, { box: () => ({ run }) });
-  logins.retryCleanup("other");
+  logins.retryCleanup("other", fleet, []);
   expect(calls.at(-1)).toBe("released");
-  logins.retryCleanup("vm1");
+  logins.retryCleanup("vm1", fleet, []);
   await Bun.sleep(0);
   expect(calls.at(-1)).toStartWith("rm -f ");
 });
 
+test("a takeover retries abandoned logins even after the temporary instance is gone", async () => {
+  const { fleet, box, calls, id } = vm();
+  const settings = new Settings(db);
+  const login = await logins.start(fleet);
+  expect(settings.get("temporaryLogins")).toEqual([{ vmId: "vm1", id: login.id }]);
+  const path = antigravityTokenPath(id());
+  const run = box.run;
+  box.run = async () => ({ ok: false });
+  await expect(logins.cancel(login.id)).rejects.toThrow("clean up");
+  expect(id()).toBe("");
+  box.run = run;
+  const next = new AntigravityLogins(new Settings(db));
+  const legacy = "vmbridge-agy-login-" + crypto.randomUUID();
+  next.retryCleanup("vm1", fleet, [antigravityInstance, "antigravity", legacy]);
+  await next.closeAll(500);
+  expect(calls.filter((call) => call.startsWith("rm -f")).sort()).toEqual([
+    `rm -f ${path}`, `rm -f ${antigravityTokenPath(legacy)}`,
+  ].sort());
+  expect(settings.get("temporaryLogins")).toEqual([]);
+});
+
+test("recovery leaves a live login alone and cleans up after a crash before cancellation", async () => {
+  const { fleet, id, calls } = vm();
+  await logins.start(fleet);
+  const temporary = id();
+  logins.retryCleanup("vm1", fleet, [temporary]);
+  expect(id()).toBe(temporary);
+  const next = new AntigravityLogins(new Settings(db));
+  next.retryCleanup("vm1", fleet, [temporary]);
+  await next.closeAll(500);
+  expect(id()).toBe("");
+  expect(calls.filter((call) => call.startsWith("rm -f"))).toEqual([`rm -f ${antigravityTokenPath(temporary)}`]);
+  await logins.closeAll(500);
+});
+
+test("shutdown waits for an already running cleanup retry within the deadline", async () => {
+  const { fleet, box } = vm();
+  const login = await logins.start(fleet);
+  box.run = async () => ({ ok: false });
+  await expect(logins.cancel(login.id)).rejects.toThrow("clean up");
+  const deletion = Promise.withResolvers<{ ok: boolean }>();
+  box.run = () => deletion.promise;
+  logins.retryCleanup("vm1", fleet, []);
+  let done = false;
+  const shutdown = logins.closeAll(500).then(() => { done = true; });
+  await Bun.sleep(0);
+  expect(done).toBe(false);
+  deletion.resolve({ ok: true });
+  await shutdown;
+});
+
 test("failed instance removal still deletes the token and retries at shutdown", async () => {
   const { fleet, calls, backend, id } = vm();
-  const logins = new AntigravityLogins();
   const login = await logins.start(fleet);
   const call = backend.call;
   backend.call = async () => { throw new Error("disconnected"); };
@@ -136,7 +192,6 @@ test("failed instance removal still deletes the token and retries at shutdown", 
 test("shutdown removes all temporary profiles and prevents late login responses", async () => {
   const first = vm();
   const second = vm();
-  const logins = new AntigravityLogins();
   await logins.start(first.fleet);
   const starting = logins.start(second.fleet);
   await logins.closeAll(500);
@@ -150,7 +205,6 @@ test("shutdown removes all temporary profiles and prevents late login responses"
 
 test("shutdown releases the Google consent lease even when T3 stops responding", async () => {
   const { fleet, backend, calls } = vm();
-  const logins = new AntigravityLogins();
   const login = await logins.start(fleet);
   expect(calls).not.toContain("released");
   backend.call = () => new Promise(() => {});
@@ -161,7 +215,6 @@ test("shutdown releases the Google consent lease even when T3 stops responding",
 
 test("shutdown releases a lease exactly once when cancellation is already removing the instance", async () => {
   const { fleet, backend, calls } = vm();
-  const logins = new AntigravityLogins();
   const login = await logins.start(fleet);
   const cleanup = Promise.withResolvers<void>();
   backend.call = (() => cleanup.promise) as Backend["call"];

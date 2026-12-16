@@ -135,6 +135,9 @@ describe("thread commands while the VM is away", () => {
     expect(context.sent.at(-1)?.exit?._tag).toBe("Failure");
     expect(forwarded).toHaveLength(0);
     expect(context.store.heldCommands("vm1")).toHaveLength(1);
+    await context.hub.afterHeld("vm1", { type: "project.update", projectId: "p1" });
+    await expect(context.hub.afterHeld("vm1", { providerInstanceId: antigravityInstance })).rejects.toThrow("Antigravity");
+    expect(context.store.heldCommands("vm1")).toHaveLength(1);
     await expect(context.hub.afterHeld("vm1", { threadId: "new", modelSelection: { instanceId: antigravityInstance } })).rejects.toThrow("Antigravity");
     const retry = await connect(context, Promise.resolve(true));
     await Bun.sleep(0);
@@ -168,6 +171,7 @@ describe("thread commands while the VM is away", () => {
     await Bun.sleep(0);
     expect(dispatched.map(({ payload }) => payload.threadId)).toEqual(["t2"]);
     dispatched[0]!.answer(11);
+    await context.hub.afterHeld("vm1", { type: "project.update", projectId: "p1" });
     await context.hub.afterHeld("vm1", { threadId: "t2", type: "message.dispatch" });
     await context.hub.afterHeld("vm1", { threadId: "new", modelSelection: { instanceId: "codex" } });
     expect(sent).toBe(false);

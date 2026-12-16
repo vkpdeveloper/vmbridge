@@ -339,7 +339,7 @@ export class Hub extends EventEmitter<HubEvents> {
     // The config stream reports the new instance and models. Other agents can work during installation.
     const google = Boolean(this.settings.get("agentProfiles").antigravity);
     const instances = config.providers?.filter((entry) => entry.driver === "antigravity").map((entry) => entry.instanceId) ?? [];
-    if (google || instances.some((id) => id === antigravityInstance || loginInstance(id))) {
+    if (google || instances.includes(antigravityInstance)) {
       const setup = configureAntigravity(backend, google, instances).then(() => {
         this.antigravitySetup.delete(backend);
         return true;
@@ -549,6 +549,8 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   private forget(vmId: string) {
     this.previewProfiles.forget(vmId);
+    const logins = this.settings.get("temporaryLogins");
+    if (logins.some((item) => item.vmId === vmId)) this.settings.set("temporaryLogins", logins.filter((item) => item.vmId !== vmId));
     this.reported.delete(vmId);
     this.shells.delete(vmId);
     this.clientRows.delete(vmId);
@@ -698,7 +700,7 @@ export class Hub extends EventEmitter<HubEvents> {
   async afterHeld(vmId: string, payload: Wire, signal?: AbortSignal) {
     const threadId = str(payload.threadId);
     const backend = this.fleet.backend(vmId);
-    const replayed = await this.replayHeld(vmId, threadId);
+    const replayed = !threadId || await this.replayHeld(vmId, threadId);
     if (backend && !(await this.agentReady(vmId, backend, payload))) throw new Error("Antigravity setup failed. Reconnect the VM and try again.");
     signal?.throwIfAborted();
     if (!replayed) throw new Error("An earlier command is still queued. Reconnect the VM and try again.");

@@ -128,7 +128,7 @@ describe("attachments through VM Bridge", () => {
     const vm = fakeVm();
     backends.vm1 = vm.backend;
     hub.fleet.emit("awake", "vm1");
-    await hub.afterHeld("vm1", {});
+    await hub.afterHeld("vm1", { threadId: threadUuid });
     expect(vm.uploads).toHaveLength(1);
     expect(vm.uploads[0]!.bytes).toEqual(file);
     const sends = vm.requests.filter(({ tag }) => tag === "orchestration.dispatchCommand");

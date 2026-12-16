@@ -2,6 +2,7 @@ import type { Fleet } from "../fleet.ts";
 import type { ServerConfig } from "../gateway/types.ts";
 import type { Box } from "../providers/index.ts";
 import { sleep } from "../runtime.ts";
+import type { Settings } from "../settings.ts";
 import type { Backend } from "../vm/backend.ts";
 import { antigravityInstance, antigravityTokenPath } from "../vm/runtime.ts";
 import { InvalidSignIn } from "./profiles.ts";
@@ -74,9 +75,6 @@ async function install(backend: Backend, instanceId: string) {
 
 /** Use T3's own installer and a dedicated instance, leaving any manually configured Google account alone. */
 export async function configureAntigravity(backend: Backend, enabled: boolean, instances: string[]) {
-  for (const id of instances) {
-    if (loginInstance(id)) await instance(backend, id, false);
-  }
   if (enabled !== instances.includes(antigravityInstance)) await instance(backend, antigravityInstance, enabled);
   // A new installation probes models itself. On a restart T3's cheap health check only probes the binary.
   if (enabled && !(await install(backend, antigravityInstance))) {
@@ -105,8 +103,11 @@ interface Cleanup {
 /** Each login uses a fresh T3 profile so adding a second account cannot replace the one running on the VM. */
 export class AntigravityLogins {
   private pending = new Map<string, { backend: Backend; flowId?: string; close: () => Promise<void> }>();
-  private closing = new Map<() => void, Promise<void>>();
+  private closing = new Map<string, Promise<void>>();
+  private leases = new Set<() => void>();
   private failed = new Map<string, Cleanup>();
+
+  constructor(private readonly settings: Settings) {}
 
   /** Release leases before the last idle sweep, even if removing a temporary instance hangs. */
   async closeAll(timeoutMs: number) {
@@ -114,24 +115,50 @@ export class AntigravityLogins {
     const closing = [...this.closing.values()];
     for (const id of this.failed.keys()) closing.push(this.cancel(id));
     for (const login of this.pending.values()) closing.push(login.close());
-    for (const release of this.closing.keys()) release();
-    this.closing.clear();
+    for (const release of this.leases) release();
+    this.leases.clear();
     if (closing.length) await Promise.race([Promise.allSettled(closing), sleep(timeoutMs)]);
   }
 
-  retryCleanup(vmId: string) {
-    for (const [id, job] of this.failed) {
-      if (job.vmId === vmId) void this.cancel(id).catch(() => {});
+  retryCleanup(vmId: string, fleet: Fleet, instances: string[]) {
+    const logins = this.settings.get("temporaryLogins");
+    // Also adopt temporary instances left by versions that did not record the login ID.
+    const previous = logins.length;
+    for (const instanceId of instances) {
+      if (!loginInstance(instanceId)) continue;
+      const id = instanceId.slice(loginPrefix.length);
+      if (!logins.some((item) => item.vmId === vmId && item.id === id)) logins.push({ vmId, id });
+    }
+    if (logins.length !== previous) this.settings.set("temporaryLogins", logins);
+    for (const { id, vmId: owner } of logins) {
+      if (owner !== vmId || this.closing.has(id)) continue;
+      const login = this.pending.get(id);
+      if (login) {
+        if (login.backend !== fleet.backend(vmId)) void login.close().catch(() => {});
+        continue;
+      }
+      void this.cleanup(id, { vmId, fleet, removed: !instances.includes(loginPrefix + id) }).catch(() => {});
     }
   }
 
-  private async cleanup(id: string, job: Cleanup, backend?: Backend, box?: Box) {
+  private cleanup(id: string, job: Cleanup, backend?: Backend, box?: Box) {
+    this.failed.delete(id);
+    const task = this.remove(id, job, job.fleet.backend(job.vmId) ?? backend, job.fleet.box(job.vmId) ?? box);
+    this.closing.set(id, task);
+    return task.finally(() => this.closing.delete(id));
+  }
+
+  private async remove(id: string, job: Cleanup, backend?: Backend, box?: Box) {
     const instanceId = loginPrefix + id;
     if (!job.removed && backend) job.removed = await instance(backend, instanceId, false).then(() => true, () => false);
     // Even when T3 is unreachable, try deleting the token through the VM provider.
     const deleted = await box?.run(`rm -f ${antigravityTokenPath(instanceId)}`, { timeoutMs: 10_000 })
       .then((result) => result.ok, () => false);
-    if (job.removed && deleted) return;
+    if (job.removed && deleted) {
+      const logins = this.settings.get("temporaryLogins");
+      this.settings.set("temporaryLogins", logins.filter((item) => item.id !== id || item.vmId !== job.vmId));
+      return;
+    }
     this.failed.set(id, job);
     console.warn(`[antigravity] Could not clean up a temporary sign-in on VM ${job.vmId}.`);
     throw new InvalidSignIn("Could not clean up the temporary Google sign-in on the VM. Check the VM connection.");
@@ -142,19 +169,19 @@ export class AntigravityLogins {
     const backend = vmId && fleet.backend(vmId);
     const box = vmId && fleet.box(vmId);
     if (!vmId || !backend || !box) throw new InvalidSignIn("Wake a trusted VM in the dashboard first, then sign in again.");
-    const release = fleet.lease(vmId);
     const id = crypto.randomUUID();
+    this.settings.set("temporaryLogins", [...this.settings.get("temporaryLogins"), { vmId, id }]);
+    const release = fleet.lease(vmId);
+    this.leases.add(release);
     const instanceId = loginPrefix + id;
     let timer: ReturnType<typeof setTimeout>;
     const close = async () => {
       if (!this.pending.delete(id)) return;
       clearTimeout(timer);
-      const task = this.cleanup(id, { vmId, fleet, removed: false }, backend, box);
-      this.closing.set(release, task);
       try {
-        await task;
+        await this.cleanup(id, { vmId, fleet, removed: false }, backend, box);
       } finally {
-        if (this.closing.delete(release)) release();
+        if (this.leases.delete(release)) release();
       }
     };
     this.pending.set(id, { backend, close });
@@ -183,9 +210,8 @@ export class AntigravityLogins {
     const login = this.pending.get(id);
     if (login?.flowId) return login.close();
     const job = this.failed.get(id);
-    if (!job) return;
-    this.failed.delete(id);
-    await this.cleanup(id, job, job.fleet.backend(job.vmId), job.fleet.box(job.vmId));
+    if (job) return this.cleanup(id, job);
+    return this.closing.get(id);
   }
 
   async finish(fleet: Fleet, id: string, code: string) {

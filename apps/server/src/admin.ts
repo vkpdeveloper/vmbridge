@@ -145,11 +145,15 @@ function timeRange(request: Request) {
 export class Admin {
   /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
   private installing = false;
-  private readonly google = new AntigravityLogins();
+  private readonly google: AntigravityLogins;
   private installError: string | null = null;
 
   constructor(private readonly deps: AdminDeps) {
-    deps.fleet.on("awake", (vmId) => this.google.retryCleanup(vmId));
+    this.google = new AntigravityLogins(deps.settings);
+    deps.fleet.on("awake", (vmId) => {
+      const providers = deps.hub.nativeConfig(vmId)?.providers ?? [];
+      this.google.retryCleanup(vmId, deps.fleet, providers.filter((p) => p.driver === "antigravity").map((p) => p.instanceId));
+    });
   }
 
   closeLogins(timeoutMs: number) {

@@ -97,6 +97,51 @@ const log = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(d
 const vmFile = (path: string) => join(dir, ".vmbridge", path);
 
 describe("VM setup", () => {
+  test("Cursor keeps the VM key and clears only a bridge override on reload", async () => {
+    await writeCredentials(box, {}, "plain");
+    const plain = readFileSync(vmFile("env"), "utf8");
+    const source = (script: string, key?: string) => Bun.spawnSync(["bash", "-euc", script], {
+      env: { ...env, ...(key && { CURSOR_API_KEY: key }) },
+    });
+    const check = (expected: string) => `[ "\${CURSOR_API_KEY:-}" = "${expected}" ]`;
+    expect(source(plain + check("inherited"), "inherited").exitCode).toBe(0);
+    for (const credentials of [{ grokApiKey: "managed" }, { env: { CURSOR_API_KEY: "managed" } }]) {
+      await writeCredentials(box, credentials, "managed");
+      const override = readFileSync(vmFile("env"), "utf8") + check("managed") + "\n";
+      expect(source(override + plain + check("inherited"), "inherited").exitCode).toBe(0);
+      expect(source(override + plain + check("")).exitCode).toBe(0);
+    }
+  });
+
+  test.each(["before", "after"])("an interruption %s publishing settings preserves switch ownership", async (when) => {
+    const settingsPath = vmFile("t3/userdata/settings.json");
+    mkdirSync(vmFile("t3/userdata"), { recursive: true });
+    const original = { providerInstances: { pi: { driver: "pi", enabled: true } } };
+    writeFileSync(settingsPath, JSON.stringify(original));
+    const interrupt = join(dir, "interrupt.cjs");
+    writeFileSync(interrupt, `
+      const fs = require("node:fs");
+      const rename = fs.renameSync;
+      fs.renameSync = (src, dest) => {
+        if (dest !== ${JSON.stringify(settingsPath)}) return rename(src, dest);
+        if ("${when}" === "after") rename(src, dest);
+        process.exit(73);
+      };
+    `);
+    env.NODE_OPTIONS = `--require="${interrupt}"`;
+    await expect(prepareVm(box, "1.0.0", { opencodeOnVm: true }, "first")).rejects.toThrow("exit 73");
+    delete env.NODE_OPTIONS;
+    if (when === "before") {
+      // The operator enabled OpenCode while the bridge was down.
+      Object.assign(original.providerInstances, { opencode: { driver: "opencode", enabled: true } });
+      writeFileSync(settingsPath, JSON.stringify(original));
+    }
+    await prepareVm(box, "1.0.0", {}, "removed");
+    expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual(original);
+    expect(existsSync(vmFile("enabled-agents"))).toBe(false);
+    expect(existsSync(vmFile("enabled-agents.pending"))).toBe(false);
+  });
+
   test("optional drivers keep local sign-ins and clean up only the settings and keys VM Bridge added", async () => {
     // Simulate a VM with Pi's minimum Node version even when the test runner has an older Node.
     const version = join(dir, "node-version.cjs");

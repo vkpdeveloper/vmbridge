@@ -1637,7 +1637,7 @@ export class Rpc {
       if (mutating) {
         outgoing = await this.hub.attachments.handOver(routed.payload, vmId, backend, signal);
         check();
-        await this.hub.afterHeld(vmId, routed.payload, signal);
+        if (tag !== "orchestration.forceStopThread") await this.hub.afterHeld(vmId, routed.payload, signal);
         check();
       }
       routed.claim?.();
