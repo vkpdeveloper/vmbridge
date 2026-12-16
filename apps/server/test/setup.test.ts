@@ -98,6 +98,10 @@ const vmFile = (path: string) => join(dir, ".vmbridge", path);
 
 describe("VM setup", () => {
   test("optional drivers keep local sign-ins and clean up only the settings and keys VM Bridge added", async () => {
+    // Simulate a VM with Pi's minimum Node version even when the test runner has an older Node.
+    const version = join(dir, "node-version.cjs");
+    writeFileSync(version, 'Object.defineProperty(process.versions, "node", { value: "22.19.0" });');
+    env.NODE_OPTIONS = `--require="${version}"`;
     const settingsPath = vmFile("t3/userdata/settings.json");
     const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
     const localPi = join(dir, ".pi/agent");

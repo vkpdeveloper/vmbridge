@@ -148,7 +148,9 @@ export class Admin {
   private readonly google = new AntigravityLogins();
   private installError: string | null = null;
 
-  constructor(private readonly deps: AdminDeps) {}
+  constructor(private readonly deps: AdminDeps) {
+    deps.fleet.on("awake", (vmId) => this.google.retryCleanup(vmId));
+  }
 
   closeLogins(timeoutMs: number) {
     return this.google.closeAll(timeoutMs);

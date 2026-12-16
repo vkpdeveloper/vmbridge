@@ -48,12 +48,15 @@ function vm(url = google, file = token) {
       expect(instanceId).not.toBe(antigravityInstance);
       return file;
     } },
-    run: async (command: string) => calls.push(command),
+    run: async (command: string) => {
+      calls.push(command);
+      return { ok: true };
+    },
   };
   const fleet = {
     connected: () => ["vm1"], backend: () => backend, box: () => box, lease: () => () => calls.push("released"),
   } as unknown as Fleet;
-  return { fleet, backend, calls, id: () => instanceId };
+  return { fleet, backend, box, calls, id: () => instanceId };
 }
 
 test("Antigravity waits for registration, installs, and completes a one-use Google login in an isolated profile", async () => {
@@ -83,6 +86,51 @@ test("Antigravity rejects unexpected callbacks, invalid profiles and cancelled a
   const second = await logins.start(fleet);
   await expect(logins.finish(fleet, second.id, "code")).rejects.toThrow("Could not verify");
   expect(calls.at(-1)).toBe("released");
+});
+
+test("a failed temporary token deletion blocks sign-in and can be retried without reusing the code", async () => {
+  const { fleet, calls, box } = vm();
+  const logins = new AntigravityLogins();
+  const login = await logins.start(fleet);
+  const remove = box.run;
+  box.run = async () => ({ ok: false });
+  await expect(logins.finish(fleet, login.id, "code")).rejects.toThrow("clean up");
+  expect(calls).toContain("released");
+  await expect(logins.finish(fleet, login.id, "code")).rejects.toThrow("expired");
+  box.run = remove;
+  await logins.cancel(login.id);
+  await logins.cancel(login.id);
+  expect(calls.filter((call) => call.startsWith("rm -f"))).toHaveLength(1);
+  expect(calls.filter((call) => call === "released")).toHaveLength(1);
+});
+
+test("a rejected token deletion retries on the affected VM's next connection", async () => {
+  const { fleet, box, calls } = vm();
+  const logins = new AntigravityLogins();
+  const login = await logins.start(fleet);
+  const run = box.run;
+  box.run = async () => { throw new Error("offline"); };
+  await expect(logins.cancel(login.id)).rejects.toThrow("clean up");
+  Object.assign(fleet, { box: () => ({ run }) });
+  logins.retryCleanup("other");
+  expect(calls.at(-1)).toBe("released");
+  logins.retryCleanup("vm1");
+  await Bun.sleep(0);
+  expect(calls.at(-1)).toStartWith("rm -f ");
+});
+
+test("failed instance removal still deletes the token and retries at shutdown", async () => {
+  const { fleet, calls, backend, id } = vm();
+  const logins = new AntigravityLogins();
+  const login = await logins.start(fleet);
+  const call = backend.call;
+  backend.call = async () => { throw new Error("disconnected"); };
+  await expect(logins.cancel(login.id)).rejects.toThrow("clean up");
+  expect(calls).toContain(`rm -f ${antigravityTokenPath(id())}`);
+  backend.call = call;
+  await logins.closeAll(500);
+  expect(id()).toBe("");
+  expect(calls.filter((call) => call === "released")).toHaveLength(1);
 });
 
 test("shutdown removes all temporary profiles and prevents late login responses", async () => {
