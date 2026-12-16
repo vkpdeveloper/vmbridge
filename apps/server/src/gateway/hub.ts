@@ -653,15 +653,26 @@ export class Hub extends EventEmitter<HubEvents> {
     if (!ids.size) return;
     const stop = Promise.withResolvers<void>();
     this.stopping.set(stop.promise, ids);
-    return (success: boolean) => {
-      this.stopping.delete(stop.promise);
+    return (outcome: "stopped" | "not stopped" | "unknown") => {
+      if (!this.stopping.delete(stop.promise)) return;
       stop.resolve();
-      if (!success) return;
-      for (const id of ids) {
-        this.store.dropHeldCommand(id);
-        this.answered.delete(id);
+      if (outcome === "not stopped") return;
+      // A lost reply can mean T3 already stopped the thread. Never replay those messages on reconnect.
+      this.store.db.transaction(() => {
+        for (const id of ids) this.store.dropHeldCommand(id);
+      });
+      for (const id of ids) this.answered.delete(id);
+      if (outcome === "unknown") {
+        this.traffic.record({ kind: "system", operation: "force stop", vmId, status: "error", reason: "no confirmation from T3, cancelled queued messages for this thread" });
       }
       this.emit("wake", vmId);
+      // Failed setup may have ended the replay just before the stop removed its blocker.
+      const backend = this.fleet.backend(vmId);
+      const running = backend && this.replaying.get(backend)?.get(threadId);
+      if (!running) void this.replayHeld(vmId, threadId);
+      else void running.then((sent) => {
+        if (!sent && this.fleet.backend(vmId) === backend) void this.replayHeld(vmId, threadId);
+      });
     };
   }
 

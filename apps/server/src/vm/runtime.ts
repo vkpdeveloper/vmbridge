@@ -140,6 +140,10 @@ export function envValueProblem(value: string) {
 }
 
 function envFile(credentials: VmCredentials, fingerprint: string) {
+  const drivers = [];
+  if (credentials.opencodeApiKey || credentials.opencodeOnVm) drivers.push("opencode");
+  if (credentials.pi) drivers.push("pi");
+  if (credentials.grokApiKey) drivers.push("cursor");
   const lines = [
     `unset ${providerVars.join(" ")}`,
     // Restore the shell's original key on reload. Keep the backup local to this shell.
@@ -156,8 +160,9 @@ function envFile(credentials: VmCredentials, fingerprint: string) {
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
     "export IS_SANDBOX=1",
-    // Not exported: only start-t3.sh reads it, to record what the server starts with.
+    // Only start-t3.sh reads these. Keep the switches and the credentials in the same atomic write.
     `VMBRIDGE_CREDENTIALS=${fingerprint}`,
+    `VMBRIDGE_DRIVERS=${quote(drivers.join(" "))}`,
   ];
   for (const [name, value] of Object.entries(managedVars(credentials))) if (value) lines.push(`export ${name}=${quote(value)}`);
   if (credentials.grokApiKey || credentials.env?.CURSOR_API_KEY !== undefined) {
@@ -336,10 +341,14 @@ export function setupStamp(t3Version: string) {
 
 // Sets only VMBRIDGE_ variables, which the dashboard cannot: assigning a name the env file exported would change it for T3
 // and its agents, and a value set in the dashboard would change the script.
-const startScript = `#!/bin/bash
+const startScript = () => `#!/bin/bash
 set -euo pipefail
 . ${root}/env
 mkdir -p ${t3DataDir}
+# Reconcile before T3 starts, never while a running T3 can save settings.
+if [ -n "\${VMBRIDGE_DRIVERS:-}" ] || [ -f ${enabledAgentsPath} ] || [ -f ${enabledAgentsPath}.pending ] || [ -f ${t3SettingsPath}.vmbridge-next ]; then
+  (umask 077; node -e ${quote(enableAgentsScript)} ${t3SettingsPath} ${enabledAgentsPath} $VMBRIDGE_DRIVERS)
+fi
 printf '%s' "$VMBRIDGE_CREDENTIALS" > ${startedCredentialsPath}
 # T3 refuses to start when a runtime record from before a VM stop names a dead or reused PID.
 VMBRIDGE_RUNTIME=${t3DataDir}/userdata/server-runtime.json
@@ -369,19 +378,28 @@ function version(file) {
   const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
   return stat && [stat.dev, stat.ino, stat.mtimeNs, stat.size].join(":");
 }
+function owned() {
+  return fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").split("\\n")[0].split(" ") : [];
+}
 function publish() {
   const [drivers, revision] = fs.readFileSync(pending, "utf8").split("\\n");
-  if (drivers && revision && revision === version(path)) fs.renameSync(pending, marker);
-  else {
+  if (drivers && revision && revision === version(path)) return fs.renameSync(pending, marker);
+  // A newer save supersedes new claims, but not switches owned before this change.
+  const retained = owned().filter(driver => drivers.split(" ").includes(driver));
+  if (retained.length) {
+    fs.writeFileSync(staged, retained.join(" "), { flag: "wx" });
+    fs.renameSync(staged, marker);
+  } else {
     fs.rmSync(marker, { force: true });
-    fs.unlinkSync(pending);
   }
+  fs.unlinkSync(pending);
 }
 if (fs.existsSync(staged)) {
   fs.rmSync(pending, { force: true });
   fs.unlinkSync(staged);
 } else if (fs.existsSync(pending)) publish();
-const managed = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").split("\\n")[0].split(" ") : [];
+const managed = owned();
+const original = version(path);
 let settings = {};
 try {
   settings = JSON.parse(fs.readFileSync(path, "utf8"));
@@ -414,6 +432,7 @@ settings.providerInstances = instances;
 fs.mkdirSync(require("path").dirname(path), { recursive: true });
 fs.writeFileSync(staged, JSON.stringify(settings, null, 2) + "\\n", { flag: "wx" });
 fs.writeFileSync(pending, next.join(" ") + "\\n" + version(staged), { flag: "wx" });
+if (version(path) !== original) throw new Error("T3 settings changed during startup. Retry the connection.");
 fs.renameSync(staged, path);
 publish();`;
 
@@ -559,12 +578,6 @@ export interface PreparedVm {
  */
 export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string, signal?: AbortSignal): Promise<PreparedVm> {
   const { files, removed } = signIns(credentials, fingerprint);
-  const drivers = [];
-  if (credentials.opencodeApiKey || credentials.opencodeOnVm) drivers.push("opencode");
-  if (credentials.pi) drivers.push("pi");
-  if (credentials.grokApiKey) drivers.push("cursor");
-  const reconcile = drivers.length ? "true" :
-    `[ -f ${enabledAgentsPath} ] || [ -f ${enabledAgentsPath}.pending ] || [ -f ${t3SettingsPath}.vmbridge-next ]`;
   const node = credentials.pi ? 22019 : credentials.grokApiKey ? 22013 : 20011;
   const stamp = setupStamp(t3Version) + (node === 20011 ? "" : `-${node}`);
   // A new name each time, as for `put`.
@@ -574,15 +587,14 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     "umask 077",
     `mkdir -p ${root} && chmod 700 ${root}`,
     put,
-    writes({ ...files, ...(tools ? screenToolsFiles(tools) : {}), [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
+    writes({ ...files, ...(tools ? screenToolsFiles(tools) : {}), [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript() }),
     `rm -f ${removed.join(" ")}`,
     `. ${root}/env`,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
     `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} ${node} >&2; fi`,
     // Agent choices change independently of the setup stamp.
-    ...(drivers.includes("opencode") ? [`${installOpenCode} || echo "OpenCode install failed" >&2`] : []),
+    ...(credentials.opencodeApiKey || credentials.opencodeOnVm ? [`${installOpenCode} || echo "OpenCode install failed" >&2`] : []),
     ...(credentials.pi ? [`command -v pi >/dev/null || npm install -g --prefix ${root}/npm --ignore-scripts --no-audit --no-fund --loglevel=error @earendil-works/pi-coding-agent >&2 || echo "Pi install failed" >&2`] : []),
-    `if ${reconcile}; then node -e ${quote(enableAgentsScript)} ${t3SettingsPath} ${enabledAgentsPath} ${drivers.join(" ")}; fi`,
     ...(tools ? [screenToolsSetup(tools)] : []),
   ];
   if (credentials.codexAuthJson) {

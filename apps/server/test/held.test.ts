@@ -145,6 +145,20 @@ describe("thread commands while the VM is away", () => {
     retry.dispatched[0]!.answer(11);
   });
 
+  test("a force stop restarts a thread whose failed setup blocked a later model change", async () => {
+    const context = setup();
+    context.thread.providerInstanceId = antigravityInstance;
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Blocked" });
+    await context.dispatch({ type: "thread.model-selection.set", threadId: "t1", modelSelection: { instanceId: "codex" } });
+    const { dispatched } = await connect(context, Promise.resolve(false));
+    await Bun.sleep(0);
+    expect(dispatched).toHaveLength(0);
+    context.hub.beginForceStop("vm1", "t1")!("stopped");
+    await Bun.sleep(0);
+    expect(dispatched.map(({ payload }) => payload.type)).toEqual(["thread.model-selection.set"]);
+    dispatched[0]!.answer(11);
+  });
+
   test("reconnecting during setup lets only the new connection replay the message", async () => {
     const context = setup();
     context.thread.providerInstanceId = antigravityInstance;
@@ -173,7 +187,7 @@ describe("thread commands while the VM is away", () => {
     };
     const finish = context.hub.beginForceStop("vm1", "t1")!;
     context.store.holdCommand("later", "vm1", { type: "message.dispatch", threadId: "t1", text: "Later" }, Date.now());
-    finish(true);
+    finish("stopped");
     install.resolve(true);
     await Bun.sleep(0);
     expect(dispatched[0]?.payload.type).toBe("thread.pin");

@@ -1625,7 +1625,7 @@ export class Rpc {
     signal.addEventListener("abort", release, { once: true });
     let done = false;
     let stop: () => void;
-    let finishStop: ((success: boolean) => void) | undefined;
+    let finishStop: ReturnType<Hub["beginForceStop"]>;
     try {
       progress(awake ? "Preparing the workspace" : "Starting the VM");
       check();
@@ -1650,7 +1650,7 @@ export class Rpc {
       stop = backend.request(tag, outgoing, (frame) => {
         if (done) return;
         const ok = (frame.exit as Wire | undefined)?._tag === "Success";
-        if (frame._tag === "Exit") finishStop?.(ok);
+        if (frame._tag === "Exit") finishStop?.(ok ? "stopped" : backend.open ? "not stopped" : "unknown");
         client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
@@ -1660,7 +1660,7 @@ export class Rpc {
         if (launching) this.hub.reportSetup(launching, ok ? "Workspace handed to T3" : "T3 could not start the thread.", ok ? "done" : "failed");
       });
     } catch (error) {
-      finishStop?.(false);
+      finishStop?.("not stopped");
       if (!signal.aborted) release();
       throw error;
     } finally {
@@ -1670,7 +1670,7 @@ export class Rpc {
     if (!done) {
       client.cancels.set(String(call.id), () => {
         done = true;
-        finishStop?.(false);
+        finishStop?.("unknown");
         release();
         // Interrupting the RPC after handoff does not confirm that T3 cancelled the worktree.
         stop();

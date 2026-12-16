@@ -138,7 +138,7 @@ describe("thread and pull request features across a mixed fleet", () => {
     expect(store.heldCommands("vm1")).toHaveLength(0);
   });
 
-  test.each(["before", "after", "rejected"])("force stop during attachment handoff, response %s upload", async (when) => {
+  test.each(["before", "after", "unsent", "rejected", "lost reply", "client disconnected"])("force stop during attachment handoff (%s)", async (when) => {
     const vm = fakeVm();
     const { store, rpc, hub } = setup({ awake: { vm1: vm.backend }, configs: { vm1: newer } });
     const upload = Promise.withResolvers<void>();
@@ -157,9 +157,11 @@ describe("thread and pull request features across a mixed fleet", () => {
     await started.promise;
     const { sent, rpcClient } = client();
     let respond!: () => void;
+    Object.assign(vm.backend, { open: true });
     vm.backend.request = (tag, _, send) => {
       expect(tag).toBe("orchestration.forceStopThread");
-      respond = () => send({ _tag: "Exit", exit: { _tag: when === "rejected" ? "Failure" : "Success" } });
+      if (when === "unsent") throw new Error("Nothing was sent.");
+      respond = () => send({ _tag: "Exit", exit: { _tag: when === "rejected" || when === "lost reply" ? "Failure" : "Success" } });
       return () => {};
     };
     await rpc.handle(rpcClient, request(1, "orchestration.forceStopThread", { threadId: "t1" }));
@@ -167,11 +169,14 @@ describe("thread and pull request features across a mixed fleet", () => {
     if (when === "before") respond();
     upload.resolve();
     await Bun.sleep(0);
-    expect(vm.requests).toHaveLength(0);
-    if (when !== "before") respond();
+    if (when !== "unsent") expect(vm.requests).toHaveLength(0);
+    if (when === "lost reply") Object.assign(vm.backend, { open: false });
+    if (when === "client disconnected") rpcClient.cancels.get("1")!();
+    else if (when !== "before" && when !== "unsent") respond();
     await replay;
-    expect(exitOf(sent, 1)._tag).toBe(when === "rejected" ? "Failure" : "Success");
-    expect(vm.requests.map(({ tag }) => tag)).toEqual(when === "rejected" ? ["orchestration.dispatchCommand"] : []);
+    const retry = when === "unsent" || when === "rejected";
+    if (when !== "client disconnected") expect(exitOf(sent, 1)._tag).toBe(retry || when === "lost reply" ? "Failure" : "Success");
+    expect(vm.requests.map(({ tag }) => tag)).toEqual(retry ? ["orchestration.dispatchCommand"] : []);
     expect(store.heldCommands("vm1").map(({ id }) => id)).toEqual(["other"]);
   });
 

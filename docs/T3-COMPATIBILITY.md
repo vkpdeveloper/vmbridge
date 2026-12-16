@@ -95,7 +95,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `orchestration.subscribeCommandOutput` | Partial | Streams on an awake VM. A sleeping VM needs a saved copy containing the finished command. |
 | `orchestration.subscribePromptSuggestion` | Partial | Awake only. |
 | `orchestration.stopWorkflow` | Compatible | Wakes. |
-| `orchestration.forceStopThread` | Compatible | Wakes the owner and checks that it supports force stop. A successful stop also cancels messages already queued for this thread. A failed stop leaves them eligible for replay. |
+| `orchestration.forceStopThread` | Compatible | Wakes the owner and checks that it supports force stop. A successful stop cancels messages already queued for this thread and resumes remaining changes. If the reply is lost or the client disconnects after sending the stop, those messages are cancelled because T3 may have stopped the thread. An unsent stop or explicit refusal keeps them eligible for replay. |
 
 ### Server
 
