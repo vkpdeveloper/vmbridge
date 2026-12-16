@@ -159,6 +159,31 @@ describe("thread commands while the VM is away", () => {
     current.dispatched[0]!.answer(11);
   });
 
+  test("a stop during setup skips the cancelled upload but keeps settings and later messages", async () => {
+    const context = setup();
+    context.thread.providerInstanceId = antigravityInstance;
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Cancel me" });
+    await context.dispatch({ type: "thread.pin", threadId: "t1" });
+    const install = Promise.withResolvers<boolean>();
+    const { dispatched } = await connect(context, install.promise);
+    const uploads: unknown[] = [];
+    context.hub.attachments.handOver = async (payload) => {
+      uploads.push((payload as Wire).text);
+      return payload;
+    };
+    const finish = context.hub.beginForceStop("vm1", "t1")!;
+    context.store.holdCommand("later", "vm1", { type: "message.dispatch", threadId: "t1", text: "Later" }, Date.now());
+    finish(true);
+    install.resolve(true);
+    await Bun.sleep(0);
+    expect(dispatched[0]?.payload.type).toBe("thread.pin");
+    dispatched[0]!.answer(11);
+    await Bun.sleep(0);
+    expect(uploads).toEqual(["Later"]);
+    expect(dispatched[1]?.payload.text).toBe("Later");
+    dispatched[1]!.answer(12);
+  });
+
   test("a held Antigravity turn blocks only its own thread during setup", async () => {
     const context = setup();
     context.thread.providerInstanceId = antigravityInstance;

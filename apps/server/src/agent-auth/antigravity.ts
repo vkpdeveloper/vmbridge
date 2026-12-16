@@ -4,7 +4,7 @@ import type { Box } from "../providers/index.ts";
 import { sleep } from "../runtime.ts";
 import type { Settings } from "../settings.ts";
 import type { Backend } from "../vm/backend.ts";
-import { antigravityInstance, antigravityTokenPath } from "../vm/runtime.ts";
+import { antigravityInstance, antigravityTokenPath, antigravityUsageTokenPath } from "../vm/runtime.ts";
 import { InvalidSignIn } from "./profiles.ts";
 
 const loginPrefix = "vmbridge-agy-login-";
@@ -104,6 +104,7 @@ interface Cleanup {
 export class AntigravityLogins {
   private pending = new Map<string, { backend: Backend; flowId?: string; close: () => Promise<void> }>();
   private closing = new Map<string, Promise<void>>();
+  private finishing = new Set<string>();
   private leases = new Set<() => void>();
   private failed = new Map<string, Cleanup>();
 
@@ -152,7 +153,7 @@ export class AntigravityLogins {
     const instanceId = loginPrefix + id;
     if (!job.removed && backend) job.removed = await instance(backend, instanceId, false).then(() => true, () => false);
     // Even when T3 is unreachable, try deleting the token through the VM provider.
-    const deleted = await box?.run(`rm -f ${antigravityTokenPath(instanceId)}`, { timeoutMs: 10_000 })
+    const deleted = await box?.run(`rm -f ${antigravityTokenPath(instanceId)} ${antigravityUsageTokenPath(instanceId)}`, { timeoutMs: 10_000 })
       .then((result) => result.ok, () => false);
     if (job.removed && deleted) {
       const logins = this.settings.get("temporaryLogins");
@@ -207,6 +208,7 @@ export class AntigravityLogins {
   }
 
   async cancel(id: string) {
+    if (this.finishing.has(id)) throw new InvalidSignIn("This sign-in is already being completed. Check Accounts for the result.");
     const login = this.pending.get(id);
     if (login?.flowId) return login.close();
     const job = this.failed.get(id);
@@ -218,6 +220,7 @@ export class AntigravityLogins {
     const login = this.pending.get(id);
     if (!login?.flowId) throw new InvalidSignIn("That sign-in expired. Start again.");
     const { backend, flowId } = login;
+    this.finishing.add(id);
     delete login.flowId;
     const instanceId = loginPrefix + id;
     try {
@@ -233,7 +236,7 @@ export class AntigravityLogins {
     } catch {
       throw new InvalidSignIn("Could not verify the Antigravity sign-in. Start again with a fresh code.");
     } finally {
-      await login.close();
+      await login.close().finally(() => this.finishing.delete(id));
     }
   }
 }

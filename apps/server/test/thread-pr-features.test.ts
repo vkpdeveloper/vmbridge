@@ -135,7 +135,44 @@ describe("thread and pull request features across a mixed fleet", () => {
     await Bun.sleep(0);
     expect(vm.requests.map((entry) => entry.tag)).toEqual(["orchestration.forceStopThread"]);
     expect(exitOf(sent, 1)._tag).toBe("Success");
-    expect(store.heldCommands("vm1")).toHaveLength(1);
+    expect(store.heldCommands("vm1")).toHaveLength(0);
+  });
+
+  test.each(["before", "after", "rejected"])("force stop during attachment handoff, response %s upload", async (when) => {
+    const vm = fakeVm();
+    const { store, rpc, hub } = setup({ awake: { vm1: vm.backend }, configs: { vm1: newer } });
+    const upload = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const handOver = hub.attachments.handOver.bind(hub.attachments);
+    hub.attachments.handOver = async (payload, ...args) => {
+      if ((payload as Wire).type === "message.dispatch") {
+        started.resolve();
+        await upload.promise;
+      }
+      return handOver(payload, ...args);
+    };
+    store.holdCommand("queued", "vm1", { type: "message.dispatch", threadId: "t1" }, 0);
+    store.holdCommand("other", "vm1", { type: "message.dispatch", threadId: "t2" }, 1);
+    const replay = hub.afterHeld("vm1", { threadId: "t1" });
+    await started.promise;
+    const { sent, rpcClient } = client();
+    let respond!: () => void;
+    vm.backend.request = (tag, _, send) => {
+      expect(tag).toBe("orchestration.forceStopThread");
+      respond = () => send({ _tag: "Exit", exit: { _tag: when === "rejected" ? "Failure" : "Success" } });
+      return () => {};
+    };
+    await rpc.handle(rpcClient, request(1, "orchestration.forceStopThread", { threadId: "t1" }));
+    await Bun.sleep(0);
+    if (when === "before") respond();
+    upload.resolve();
+    await Bun.sleep(0);
+    expect(vm.requests).toHaveLength(0);
+    if (when !== "before") respond();
+    await replay;
+    expect(exitOf(sent, 1)._tag).toBe(when === "rejected" ? "Failure" : "Success");
+    expect(vm.requests.map(({ tag }) => tag)).toEqual(when === "rejected" ? ["orchestration.dispatchCommand"] : []);
+    expect(store.heldCommands("vm1").map(({ id }) => id)).toEqual(["other"]);
   });
 
   test("actions show while any VM's T3 serves them, reads only while every VM's does", () => {

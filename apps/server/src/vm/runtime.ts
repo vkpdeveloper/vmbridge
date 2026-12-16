@@ -10,8 +10,10 @@ export const t3Port = 3773;
 export const t3DataDir = `${root}/t3`;
 /** T3 keys each private Antigravity CLI profile by the SHA-256 of the instance ID. */
 export const antigravityInstance = "vmbridge-antigravity";
-export const antigravityTokenPath = (id: string) =>
-  `${t3DataDir}/userdata/providers/antigravity/${createHash("sha256").update(id).digest("hex")}/antigravity-acp/antigravity-oauth-token`;
+const antigravityDir = (id: string) => `${t3DataDir}/userdata/providers/antigravity/${createHash("sha256").update(id).digest("hex")}`;
+export const antigravityTokenPath = (id: string) => `${antigravityDir(id)}/antigravity-acp/antigravity-oauth-token`;
+/** T3 copies the credential into a separate home for quota probes. */
+export const antigravityUsageTokenPath = (id: string) => `${antigravityDir(id)}/usage-home/.gemini/antigravity-cli/antigravity-oauth-token`;
 /** VM Bridge clones each project's repository here. */
 export const checkoutRoot = "/workspace";
 
@@ -362,9 +364,14 @@ const enableAgentsScript = `const fs = require("fs");
 const [path, marker, ...wanted] = process.argv.slice(1);
 const staged = path + ".vmbridge-next";
 const pending = marker + ".pending";
-// The settings rename consumes the staged file. Only then does the pending ownership list apply.
+// Rename preserves inode and mtime. A later VM save, even of the same values, supersedes this claim.
+function version(file) {
+  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && [stat.dev, stat.ino, stat.mtimeNs, stat.size].join(":");
+}
 function publish() {
-  if (fs.statSync(pending).size) fs.renameSync(pending, marker);
+  const [drivers, revision] = fs.readFileSync(pending, "utf8").split("\\n");
+  if (drivers && revision && revision === version(path)) fs.renameSync(pending, marker);
   else {
     fs.rmSync(marker, { force: true });
     fs.unlinkSync(pending);
@@ -374,7 +381,7 @@ if (fs.existsSync(staged)) {
   fs.rmSync(pending, { force: true });
   fs.unlinkSync(staged);
 } else if (fs.existsSync(pending)) publish();
-const managed = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").split(" ") : [];
+const managed = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").split("\\n")[0].split(" ") : [];
 let settings = {};
 try {
   settings = JSON.parse(fs.readFileSync(path, "utf8"));
@@ -406,7 +413,7 @@ if (!changed && next.join(" ") === managed.join(" ")) process.exit(0);
 settings.providerInstances = instances;
 fs.mkdirSync(require("path").dirname(path), { recursive: true });
 fs.writeFileSync(staged, JSON.stringify(settings, null, 2) + "\\n", { flag: "wx" });
-fs.writeFileSync(pending, next.join(" "), { flag: "wx" });
+fs.writeFileSync(pending, next.join(" ") + "\\n" + version(staged), { flag: "wx" });
 fs.renameSync(staged, path);
 publish();`;
 
@@ -512,6 +519,7 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
   const google = antigravityTokenPath(antigravityInstance);
   if (credentials.antigravityToken) files[google] = credentials.antigravityToken;
   else removed.push(google);
+  removed.push(antigravityUsageTokenPath(antigravityInstance));
   const pi = credentials.pi;
   if (pi && pi !== "vm") files[`${piDir}/auth.json`] = JSON.stringify({ [pi.provider]: { type: "api_key", key: pi.key } });
   else removed.push(`${piDir}/auth.json`);

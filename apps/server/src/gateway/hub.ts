@@ -141,6 +141,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly answered = new Map<string, number>();
   /** One ordered replay per thread and connection. A new connection retries any unsent commands. */
   private readonly replaying = new WeakMap<Backend, Map<string, Promise<boolean>>>();
+  /** A stop covers only messages already queued on its thread when it was sent. */
+  private readonly stopping = new Map<Promise<void>, Set<string>>();
   private readonly configs: Map<string, ServerConfig>;
   private readonly antigravitySetup = new WeakMap<Backend, Promise<boolean>>();
   private readonly schedules: Map<string, ScheduledTasks>;
@@ -644,6 +646,25 @@ export class Hub extends EventEmitter<HubEvents> {
     return id === antigravityInstance ? setup : true;
   }
 
+  beginForceStop(vmId: string, threadId: string) {
+    const ids = new Set(this.store.heldCommands(vmId)
+      .filter(({ id, payload }) => payload.threadId === threadId && payload.type === "message.dispatch" && !this.answered.has(id))
+      .map(({ id }) => id));
+    if (!ids.size) return;
+    const stop = Promise.withResolvers<void>();
+    this.stopping.set(stop.promise, ids);
+    return (success: boolean) => {
+      this.stopping.delete(stop.promise);
+      stop.resolve();
+      if (!success) return;
+      for (const id of ids) {
+        this.store.dropHeldCommand(id);
+        this.answered.delete(id);
+      }
+      this.emit("wake", vmId);
+    };
+  }
+
   /** Accepted commands stay overlaid until T3 echoes them. Unanswered commands stay queued for retry. */
   private async sendHeld(vmId: string, threadId: string, backend: Backend) {
     while (true) {
@@ -651,9 +672,11 @@ export class Hub extends EventEmitter<HubEvents> {
       const index = commands.findIndex((row) => !this.answered.has(row.id));
       const held = commands[index];
       if (!held) return true;
-      if (!(await this.agentReady(vmId, backend, held.payload, commands.slice(0, index)))) return false;
+      const ready = await this.agentReady(vmId, backend, held.payload, commands.slice(0, index));
       if (this.fleet.backend(vmId) !== backend) return false;
       const isMessage = held.payload.type === "message.dispatch";
+      if (isMessage && !this.store.hasHeldCommand(held.id)) continue;
+      if (!ready) return false;
       // As a message sent now would fail after a setting refused for its thread (see `afterHeld`).
       if (isMessage && this.refusedSettings.delete(threadId)) {
         this.store.dropHeldCommand(held.id);
@@ -663,6 +686,12 @@ export class Hub extends EventEmitter<HubEvents> {
       let reason = "";
       // A held message's files go to the VM first, as they would have when it was sent.
       const payload = isMessage ? await this.attachments.handOver(held.payload, vmId, backend).catch((error: unknown) => ((reason = message(error)), null)) : held.payload;
+      if (isMessage) {
+        // A stop may have arrived or completed while the upload was running.
+        for (const [stop, ids] of this.stopping) if (ids.has(held.id)) await stop;
+        if (this.fleet.backend(vmId) !== backend) return false;
+        if (!this.store.hasHeldCommand(held.id)) continue;
+      }
       if (!payload) {
         this.traffic.record({ kind: "system", operation: "replay message.dispatch", vmId, status: "error", reason: `its files could not be sent, tried again later: ${reason}` });
         return false;
@@ -674,6 +703,8 @@ export class Hub extends EventEmitter<HubEvents> {
           return error instanceof T3Rejected ? ("rejected" as const) : ("unanswered" as const);
         },
       );
+      // A stop can also succeed while T3 is answering the dispatch.
+      if (isMessage && !this.store.hasHeldCommand(held.id)) continue;
       const replayed = `replay ${String(held.payload.type)}`;
       if (typeof outcome === "number") this.traffic.record({ kind: "system", operation: replayed, vmId, status: "ok" });
       else {

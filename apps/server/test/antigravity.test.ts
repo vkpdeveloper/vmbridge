@@ -69,6 +69,23 @@ function vm(url = google, file = token) {
   return { fleet, backend, box, calls, id: () => instanceId };
 }
 
+const removeTokens = (path: string) => `rm -f ${path} ${path.replace("/antigravity-acp/", "/usage-home/.gemini/antigravity-cli/")}`;
+
+test("a concurrent cancel reports that finish already owns the sign-in, including during cleanup", async () => {
+  const { fleet, box } = vm();
+  const login = await logins.start(fleet);
+  const cleanup = Promise.withResolvers<{ ok: boolean }>();
+  const removing = Promise.withResolvers<void>();
+  box.run = () => { removing.resolve(); return cleanup.promise; };
+  const finishing = logins.finish(fleet, login.id, "code");
+  await expect(logins.cancel(login.id)).rejects.toThrow("already being completed");
+  await removing.promise;
+  const cancel = logins.cancel(login.id);
+  cleanup.resolve({ ok: true });
+  await expect(cancel).rejects.toThrow("already being completed");
+  expect(await finishing).toBe(token);
+});
+
 test("Antigravity waits for registration, installs, and completes a one-use Google login in an isolated profile", async () => {
   const { fleet, calls, id } = vm();
   const login = await logins.start(fleet);
@@ -78,7 +95,7 @@ test("Antigravity waits for registration, installs, and completes a one-use Goog
   const path = antigravityTokenPath(id());
   expect(await logins.finish(fleet, login.id, "code")).toBe(token);
   expect(id()).toBe("");
-  expect(calls.slice(-2)).toEqual([`rm -f ${path}`, "released"]);
+  expect(calls.slice(-2)).toEqual([removeTokens(path), "released"]);
   await expect(logins.finish(fleet, login.id, "code")).rejects.toThrow(InvalidSignIn);
 });
 
@@ -141,7 +158,7 @@ test("a takeover retries abandoned logins even after the temporary instance is g
   next.retryCleanup("vm1", fleet, [antigravityInstance, "antigravity", legacy]);
   await next.closeAll(500);
   expect(calls.filter((call) => call.startsWith("rm -f")).sort()).toEqual([
-    `rm -f ${path}`, `rm -f ${antigravityTokenPath(legacy)}`,
+    removeTokens(path), removeTokens(antigravityTokenPath(legacy)),
   ].sort());
   expect(settings.get("temporaryLogins")).toEqual([]);
 });
@@ -156,7 +173,7 @@ test("recovery leaves a live login alone and cleans up after a crash before canc
   next.retryCleanup("vm1", fleet, [temporary]);
   await next.closeAll(500);
   expect(id()).toBe("");
-  expect(calls.filter((call) => call.startsWith("rm -f"))).toEqual([`rm -f ${antigravityTokenPath(temporary)}`]);
+  expect(calls.filter((call) => call.startsWith("rm -f"))).toEqual([removeTokens(antigravityTokenPath(temporary))]);
   await logins.closeAll(500);
 });
 
@@ -182,7 +199,7 @@ test("failed instance removal still deletes the token and retries at shutdown", 
   const call = backend.call;
   backend.call = async () => { throw new Error("disconnected"); };
   await expect(logins.cancel(login.id)).rejects.toThrow("clean up");
-  expect(calls).toContain(`rm -f ${antigravityTokenPath(id())}`);
+  expect(calls).toContain(removeTokens(antigravityTokenPath(id())));
   backend.call = call;
   await logins.closeAll(500);
   expect(id()).toBe("");

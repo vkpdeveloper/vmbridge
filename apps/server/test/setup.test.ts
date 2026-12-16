@@ -113,7 +113,7 @@ describe("VM setup", () => {
     }
   });
 
-  test.each(["before", "after"])("an interruption %s publishing settings preserves switch ownership", async (when) => {
+  test.each(["before", "after", "resaved"])("interrupted settings publication preserves switch ownership (%s)", async (when) => {
     const settingsPath = vmFile("t3/userdata/settings.json");
     mkdirSync(vmFile("t3/userdata"), { recursive: true });
     const original = { providerInstances: { pi: { driver: "pi", enabled: true } } };
@@ -124,17 +124,18 @@ describe("VM setup", () => {
       const rename = fs.renameSync;
       fs.renameSync = (src, dest) => {
         if (dest !== ${JSON.stringify(settingsPath)}) return rename(src, dest);
-        if ("${when}" === "after") rename(src, dest);
+        if ("${when}" !== "before") rename(src, dest);
         process.exit(73);
       };
     `);
     env.NODE_OPTIONS = `--require="${interrupt}"`;
     await expect(prepareVm(box, "1.0.0", { opencodeOnVm: true }, "first")).rejects.toThrow("exit 73");
     delete env.NODE_OPTIONS;
-    if (when === "before") {
+    if (when !== "after") {
       // The operator enabled OpenCode while the bridge was down.
       Object.assign(original.providerInstances, { opencode: { driver: "opencode", enabled: true } });
-      writeFileSync(settingsPath, JSON.stringify(original));
+      // Re-saving identical bytes must also count as a VM-owned choice.
+      writeFileSync(settingsPath, when === "resaved" ? readFileSync(settingsPath) : JSON.stringify(original));
     }
     await prepareVm(box, "1.0.0", {}, "removed");
     expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual(original);
@@ -186,13 +187,22 @@ describe("VM setup", () => {
 
   test("Antigravity puts only the managed token on disk and removes it on sign-out", async () => {
     const path = local(antigravityTokenPath(antigravityInstance));
+    const usage = (file: string) => file.replace("/antigravity-acp/", "/usage-home/.gemini/antigravity-cli/");
+    const localToken = local(antigravityTokenPath("antigravity"));
     await prepareVm(box, "1.0.0", { antigravityToken: "google-private" }, "first");
     expect(readFileSync(path, "utf8")).toBe("google-private");
     expect(readFileSync(vmFile("env"), "utf8")).not.toContain("google-private");
     await writeCredentials(box, { antigravityToken: "replacement" }, "second");
     expect(readFileSync(path, "utf8")).toBe("replacement");
+    for (const file of [usage(path), localToken, usage(localToken)]) {
+      mkdirSync(join(file, ".."), { recursive: true });
+      writeFileSync(file, "probe");
+    }
     await writeCredentials(box, {}, "third");
     expect(existsSync(path)).toBe(false);
+    expect(existsSync(usage(path))).toBe(false);
+    expect(readFileSync(localToken, "utf8")).toBe("probe");
+    expect(readFileSync(usage(localToken), "utf8")).toBe("probe");
   });
 
   test("on a Kubi VM, installs the agents' screen tools and registers them with Claude Code, Codex and OpenCode", async () => {

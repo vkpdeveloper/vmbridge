@@ -10,14 +10,16 @@ its disk. Removing an account in the dashboard alone does not clean that disk.
    that should stay enabled. Do not copy credentials or dump the environment.
 2. In **Accounts**, remove every Antigravity, Pi, Grok Build and OpenCode profile, including
    “on the VM” profiles. Removing the selected profile can select another one. Remove any
-   dashboard `CURSOR_API_KEY` override for the handoff. Leave VM-owned credentials alone.
+   dashboard overrides for `CURSOR_API_KEY` and `PI_CODING_AGENT_DIR` before the handoff.
+   A custom Pi path set in the dashboard stays in the generated environment even after
+   removing all Pi profiles. Leave VM-owned credentials and local shell settings alone.
 3. Use the current bridge to sleep and wake each idle VM, or wake it if already asleep.
    Wait for it to reconnect, for **Update pending** to clear and for T3 to restart with the
    new sign-ins. Check for temporary sign-in cleanup errors. Retry a failed cleanup by
    reconnecting with this version.
 4. Run this read-only check in a fresh terminal on **each VM** as the account that runs T3.
    Compare the driver names it prints with the VM's own choices. The check refuses unknown
-   Google token directories, including those left after a temporary instance disappeared.
+   Google tokens, including quota-probe copies left after a temporary instance disappeared.
 
 ```sh
 node <<'NODE'
@@ -44,7 +46,10 @@ try {
   const allowed = new Set([...local].map(id => createHash('sha256').update(id).digest('hex')));
   const dir = 't3/userdata/providers/antigravity';
   for (const hash of exists(dir) ? fs.readdirSync(dir) : []) {
-    if (!allowed.has(hash) && exists(dir + '/' + hash + '/antigravity-acp/antigravity-oauth-token')) throw Error();
+    if (allowed.has(hash)) continue;
+    const profile = dir + '/' + hash;
+    if (exists(profile + '/antigravity-acp/antigravity-oauth-token') ||
+        exists(profile + '/usage-home/.gemini/antigravity-cli/antigravity-oauth-token')) throw Error();
   }
   for (const driver of ['pi', 'cursor', 'opencode']) {
     const entry = instances[driver];
