@@ -111,6 +111,20 @@ test("shutdown releases the Google consent lease even when T3 stops responding",
   await expect(logins.finish(fleet, login.id, "code")).rejects.toThrow(InvalidSignIn);
 }, 1500);
 
+test("shutdown releases a lease exactly once when cancellation is already removing the instance", async () => {
+  const { fleet, backend, calls } = vm();
+  const logins = new AntigravityLogins();
+  const login = await logins.start(fleet);
+  const cleanup = Promise.withResolvers<void>();
+  backend.call = (() => cleanup.promise) as Backend["call"];
+  const cancelling = logins.cancel(login.id);
+  await logins.closeAll(20);
+  expect(calls).toContain("released");
+  cleanup.resolve();
+  await cancelling;
+  expect(calls.filter((call) => call === "released")).toHaveLength(1);
+});
+
 test("Antigravity configures a new VM once and removes only its managed instance", async () => {
   const { backend, calls, id } = vm();
   await configureAntigravity(backend, false, ["antigravity"]);

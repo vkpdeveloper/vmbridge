@@ -97,13 +97,18 @@ function googleUrl(state: State) {
 
 /** Each login uses a fresh T3 profile so adding a second account cannot replace the one running on the VM. */
 export class AntigravityLogins {
-  private pending = new Map<string, { backend: Backend; flowId?: string; close: (stopping?: boolean) => Promise<void> }>();
+  private pending = new Map<string, { backend: Backend; flowId?: string; close: () => Promise<void> }>();
+  private closing = new Map<() => void, Promise<void>>();
 
   /** Release leases before the last idle sweep, even if removing a temporary instance hangs. */
   async closeAll(timeoutMs: number) {
-    if (!this.pending.size) return;
-    const closing = Array.from(this.pending.values(), (login) => login.close(true));
-    await Promise.race([Promise.all(closing), sleep(timeoutMs)]);
+    for (const login of this.pending.values()) void login.close();
+    if (!this.closing.size) return;
+    // Cancel or finish may already have consumed a login but still be waiting on the VM.
+    const closing = Promise.all(this.closing.values());
+    for (const release of this.closing.keys()) release();
+    this.closing.clear();
+    await Promise.race([closing, sleep(timeoutMs)]);
   }
 
   async start(fleet: Fleet) {
@@ -115,13 +120,15 @@ export class AntigravityLogins {
     const id = crypto.randomUUID();
     const instanceId = loginPrefix + id;
     let timer: ReturnType<typeof setTimeout>;
-    const close = async (stopping = false) => {
+    const close = async () => {
       if (!this.pending.delete(id)) return;
       clearTimeout(timer);
-      if (stopping) release();
-      await instance(backend, instanceId, false).catch(() => {});
-      await box.run(`rm -f ${antigravityTokenPath(instanceId)}`, { timeoutMs: 10_000 }).catch(() => {});
-      if (!stopping) release();
+      const cleanup = instance(backend, instanceId, false).catch(() => {})
+        .then(() => box.run(`rm -f ${antigravityTokenPath(instanceId)}`, { timeoutMs: 10_000 }))
+        .then(() => {}, () => {});
+      this.closing.set(release, cleanup);
+      await cleanup;
+      if (this.closing.delete(release)) release();
     };
     this.pending.set(id, { backend, close });
     try {

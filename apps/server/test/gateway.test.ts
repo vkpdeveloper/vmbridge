@@ -284,6 +284,31 @@ describe("rpc", () => {
     expect(fresh.listenerCount("config")).toBe(0);
   });
 
+  test("a slow Antigravity install delays only its own launches, not connection or Codex", async () => {
+    const store = new Store(openDatabase(":memory:"), testEncryption);
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "starting", createdAt: 0 });
+    const settings = new Settings(store.db);
+    settings.set("agentProfiles", { antigravity: "work" });
+    const install = Promise.withResolvers<void>();
+    const backend = {
+      call: async () => ({ environment: { orchestrationProtocolVersion: 2 }, providers: [{ instanceId: "vmbridge-antigravity", driver: "antigravity" }] }),
+      request(tag: string, _: unknown, send: (frame: Wire) => void) {
+        if (tag === "provider.install.subscribe") void install.promise.then(() => send({ _tag: "Chunk", values: [{ installedVersion: "1.5.30" }] }));
+        return () => {};
+      },
+    } as unknown as Backend;
+    const fleet = Object.assign(new EventEmitter(), { backend: () => backend }) as unknown as Fleet;
+    const hub = new Hub(store, settings, fleet, { record() {} } as unknown as Traffic, unmeasured);
+    await fleet.onConnect("vm1", backend);
+    let sent = false;
+    const launch = hub.afterHeld("vm1", { modelSelection: { instanceId: "vmbridge-antigravity" } }).then(() => { sent = true; });
+    await hub.afterHeld("vm1", { modelSelection: { instanceId: "codex" } });
+    expect(sent).toBe(false);
+    install.resolve();
+    await launch;
+    expect(sent).toBe(true);
+  }, 1500);
+
   test("Antigravity shows the selected account's models without temporary sign-ins or the disabled default", () => {
     const store = new Store(openDatabase(":memory:"), testEncryption);
     const settings = new Settings(store.db);

@@ -142,6 +142,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /** VMs being sent their held commands, so each gets them one at a time and in order. */
   private readonly replaying = new Map<string, Promise<void>>();
   private readonly configs: Map<string, ServerConfig>;
+  private readonly antigravitySetup = new WeakMap<Backend, Promise<void>>();
   private readonly schedules: Map<string, ScheduledTasks>;
   private readonly scheduledStarts = new Map<string, { at: number; failures: number; running: boolean }>();
   private readonly setupProgress = new Map<string, Wire>();
@@ -291,19 +292,8 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** Called by the fleet when a VM's T3 server connects: read its config and follow its streams. */
   private async attach(vmId: string, backend: Backend) {
-    let config = await backend.call<ServerConfig>("server.getConfig", {});
+    const config = await backend.call<ServerConfig>("server.getConfig", {});
     if (config.environment?.orchestrationProtocolVersion !== 2) throw new Error("The VM's T3 server changed protocol.");
-    const google = Boolean(this.settings.get("agentProfiles").antigravity);
-    const instances = config.providers?.filter((entry) => entry.driver === "antigravity").map((entry) => entry.instanceId) ?? [];
-    if (google || instances.some((id) => id === antigravityInstance || loginInstance(id))) {
-      try {
-        await configureAntigravity(backend, google, instances);
-        config = await backend.call<ServerConfig>("server.getConfig", {});
-      } catch {
-        // A failed optional install must not keep other agents offline.
-        this.traffic.record({ kind: "system", operation: "configure Antigravity", vmId, status: "error" });
-      }
-    }
     const fallback = this.settings.get("fallbackConfig");
     if (fallback) {
       this.configs.delete(fallback.vmId);
@@ -346,6 +336,15 @@ export class Hub extends EventEmitter<HubEvents> {
       }
       this.emit("scheduledTasks");
     });
+    // The config stream reports the new instance and models. Other agents can work during installation.
+    const google = Boolean(this.settings.get("agentProfiles").antigravity);
+    const instances = config.providers?.filter((entry) => entry.driver === "antigravity").map((entry) => entry.instanceId) ?? [];
+    if (google || instances.some((id) => id === antigravityInstance || loginInstance(id))) {
+      const setup = configureAntigravity(backend, google, instances).then(() => {}, () => {
+        if (backend.open) this.traffic.record({ kind: "system", operation: "configure Antigravity", vmId, status: "error" });
+      });
+      this.antigravitySetup.set(backend, setup);
+    }
     // A VM may have slept through agent releases. T3 checks for them when its agents refresh
     // and reports the result on the config stream above.
     void backend.call("server.refreshProviders", { omitProviders: true }, 5 * 60_000).catch(() => {});
@@ -620,11 +619,22 @@ export class Hub extends EventEmitter<HubEvents> {
     return replay;
   }
 
+  private waitForAgent(vmId: string, payload: Wire) {
+    const backend = this.fleet.backend(vmId);
+    const setup = backend && this.antigravitySetup.get(backend);
+    if (!setup) return;
+    const selection = payload.modelSelection as Wire | undefined;
+    const id = selection?.instanceId ?? payload.providerInstanceId ??
+      (payload.type === "message.dispatch" && this.vmThreads(vmId).find((thread) => thread.id === payload.threadId)?.providerInstanceId);
+    if (id === antigravityInstance) return setup;
+  }
+
   private async sendHeld(vmId: string) {
     while (true) {
       const backend = this.fleet.backend(vmId);
       const held = this.store.heldCommands(vmId).find((row) => !this.answered.has(row.id));
       if (!backend || !held) return;
+      await this.waitForAgent(vmId, held.payload);
       const threadId = str(held.payload.threadId);
       const isMessage = held.payload.type === "message.dispatch";
       // As a message sent now would fail after a setting refused for its thread (see `afterHeld`).
@@ -673,6 +683,7 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   async afterHeld(vmId: string, payload: Wire, signal?: AbortSignal) {
     await this.replayHeld(vmId);
+    await this.waitForAgent(vmId, payload);
     signal?.throwIfAborted();
     const threadId = str(payload.threadId);
     if (payload.type !== "message.dispatch" || !threadId || !this.refusedSettings.delete(threadId)) return;
