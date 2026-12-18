@@ -39,6 +39,7 @@ const startedCredentialsPath = `${t3DataDir}/credentials`;
 /** Credentials VM Bridge passes into a VM. Agents and git use only these, never the provider's. */
 export interface VmCredentials extends AgentSecrets {
   github?: { token: string; login: string; name: string; email: string };
+  githubOwners?: { owner: string; login: string; token: string }[];
   /** Environment variables set in the dashboard. Absent rather than empty, so having none leaves the fingerprint as it was. */
   env?: Record<string, string>;
   /** Set on Kubi VMs only, whose agents get browser and desktop tools (see screen-tools.ts). */
@@ -135,7 +136,7 @@ export function envValueProblem(value: string) {
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
-    `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
+    `export PATH="${root}/github-bin:${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
     "export IS_SANDBOX=1",
@@ -156,14 +157,19 @@ const gitValue = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAl
  * Git setup every VM includes from its global config. The empty helper drops any credential helper
  * the provider set for github.com, so git only ever uses VM Bridge's token.
  */
-function gitConfig(github: VmCredentials["github"]) {
+function gitConfig({ github, githubOwners }: VmCredentials) {
   const lines = ['[credential "https://github.com"]', "\thelper ="];
+  if (githubOwners?.length) lines.push("\tuseHttpPath = true", `\thelper = !bash ${root}/github-owners`);
+  else if (github) lines.push(`\thelper = store --file ${gitCredentialsPath}`);
   if (github) {
     lines.push(
-      `\thelper = store --file ${gitCredentialsPath}`,
       "[user]",
       `\tname = ${gitValue(github.name)}`,
       `\temail = ${gitValue(github.email)}`,
+    );
+  }
+  if (github || githubOwners?.length) {
+    lines.push(
       // SSH remotes go over HTTPS with the token: VMs have no SSH key for GitHub.
       '[url "https://github.com/"]',
       "\tinsteadOf = git@github.com:",
@@ -172,6 +178,109 @@ function gitConfig(github: VmCredentials["github"]) {
   }
   return `${lines.join("\n")}\n`;
 }
+
+// Keep the secrets in the file older releases replace or remove on reconnect. Never source that file.
+function ownerCredentials({ github, githubOwners = [] }: VmCredentials) {
+  const rows = githubOwners.map(({ owner, login, token }) => `${owner}\t${login}\t${token}`);
+  if (github) rows.push(`*\t${github.login}\t${github.token}`);
+  return rows.join("\n") + "\n";
+}
+
+const githubHelper = `select_token() {
+  local owner target
+  target=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')
+  while IFS=$'\\t' read -r owner login password; do
+    if [[ "$owner" = "$target" || "$owner" = "*" ]]; then return 0; fi
+  done < ${gitCredentialsPath}
+  return 1
+}
+if [ "$1" = get ]; then
+  protocol= host= path=
+  while IFS='=' read -r key value && [ -n "$key" ]; do
+    case "$key" in protocol) protocol=$value ;; host) host=$value ;; path) path=$value ;; esac
+  done
+  [ "$protocol" = https ] && [ "$host" = github.com ] || exit 0
+  select_token "\${path%%/*}" || exit 0
+  printf 'username=%s\\npassword=%s\\n' "$login" "$password"
+fi
+`;
+
+// gh uses a process-wide token. Pick it per invocation, leaving the shared T3 environment alone.
+const ghWrapperPath = `${root}/github-bin/gh`;
+const ghWrapper = `#!/bin/bash
+# Keep this wrapper on PATH even before the first rule, including in long-running agent shells.
+wrapper=${root}/github-bin:
+export PATH="\${PATH//\${wrapper}/}"
+[ -f ${root}/github-owners ] || exec gh "$@"
+. ${root}/github-owners gh || exit 1
+repo="\${GH_REPO:-}"
+# Parse a copy of the arguments. Only commands that take a repository or endpoint
+# accept positional targets; a PR title, branch or clone directory can look like owner/repo.
+target_repo() {
+  local target= selector= command="$2"
+  case "$1" in
+    api) target=api; shift ;;
+    pr|issue)
+      case "$2" in
+        view|checkout|checks|close|comment|diff|edit|lock|merge|ready|reopen|review|revert|unlock|update-branch|delete|develop|pin|transfer|unpin) target="$1"; shift 2 ;;
+      esac ;;
+    repo)
+      case "$2" in
+        view|clone|fork|create|edit|archive|unarchive|delete|sync|set-default) target="$2"; shift 2 ;;
+      esac ;;
+  esac
+  while (( $# )); do
+    case "$1" in
+      -R|--repo) repo="$2"; shift ;;
+      --repo=*|-R=*) repo="\${1#*=}" ;;
+      -R?*) repo="\${1#-R}" ;;
+      --) shift; selector="\${selector:-$1}"; break ;;
+      -*)
+        [ -n "$target" ] || { shift; continue; }
+        if [[ "$target" = pr || "$target" = issue ]]; then
+          case "$1" in
+            --body|--body-file|--title|--reason|--comment|--add-*|--remove-*|--milestone|--base|--match-head-commit|--subject|--strategy|--name|--branch|--json|--jq|--template|--author-email|--format|--type|-b|-F|-t|-q|-B) shift ;;
+            -c) if [ "$command" = close ]; then shift; fi ;;
+            -m) if [ "$command" = edit ]; then shift; fi ;;
+          esac
+          shift
+          continue
+        fi
+        case "$1" in
+          -X|--method|-H|--header|-F|--field|-f|--raw-field|-p|--preview|--cache|--hostname|--input|-q|--jq|-t) shift ;;
+          -b|--branch|--json|-s|--source|-u|--upstream-remote-name|--org|--fork-name|--remote-name) shift ;;
+          -d|--description|-h|--homepage|--team|-r|-g|--gitignore|-l|--license|--hash-algorithm) shift ;;
+          --add-topic|--remove-topic|--default-branch|--squash-merge-commit-message|--visibility) shift ;;
+          --remote) if [ "$target" = create ]; then shift; fi ;;
+          --template) if [ "$target" != edit ]; then shift; fi ;;
+        esac ;;
+      *)
+        if [[ "$target" = pr || "$target" = issue ]]; then
+          selector="\${selector:-$1}"
+        elif [ -n "$target" ]; then break; fi ;;
+    esac
+    shift
+  done
+  # gh expands {owner} from GH_REPO or the checkout. Only a literal owner overrides that context.
+  if [ "$target" = api ]; then
+    if [[ "$1" =~ ^(https://api[.]github[.]com/|/)?repos/([a-zA-Z0-9-]+/[^/?]+) ]]; then repo="\${BASH_REMATCH[2]}"; fi
+  elif [ "$target" = pr ] || [ "$target" = issue ]; then
+    if [[ "$selector" =~ ^https://github[.]com/([a-zA-Z0-9-]+/[^/?#]+)/(pull|issues)/[0-9]+([/?#].*)?$ ]]; then repo="\${BASH_REMATCH[1]}"; fi
+  elif [[ -n "$target" && "$1" = */* ]]; then
+    repo="$1"
+  fi
+}
+target_repo "$@"
+if [ -z "$repo" ]; then repo=$(git remote get-url origin 2>/dev/null); fi
+case "$repo" in
+  https://github.com/*|ssh://git@github.com/*|github.com/*) repo="\${repo#*github.com/}" ;;
+  git@github.com:*) repo="\${repo#*:}" ;;
+esac
+if [[ "$repo" =~ ^([a-zA-Z0-9-]+)/[^/]+/?$ ]] && select_token "\${BASH_REMATCH[1]}"; then
+  export GH_TOKEN="$password" GITHUB_TOKEN="$password"
+fi
+exec gh "$@"
+`;
 
 /** Written by the setup script once it succeeds, holding `setupStamp` of the version it set up. */
 export const setupStampPath = `${root}/setup-stamp`;
@@ -389,7 +498,8 @@ export async function check(box: Box, command: string, what: string, timeoutMs =
  */
 export function credentialsFingerprint(credentials: VmCredentials, encryption: Encryption) {
   const { codexAuthJson: _refreshes, ...rest } = credentials;
-  return encryption.fingerprint(JSON.stringify(rest));
+  // Older agents need one idle restart to inherit the permanent gh wrapper on PATH.
+  return encryption.fingerprint(JSON.stringify({ ghWrapper: 1, ...rest }));
 }
 
 /** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
@@ -400,7 +510,13 @@ const installOpenCode = `command -v opencode >/dev/null || npm install -g --pref
  * while Boat restores a VM's disk after resuming it on another machine, a file made under a name that the disk's last
  * snapshot recorded as deleted can vanish, which a name reused on every wake always is.
  */
-export const put = `put() { local temp; mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" && { base64 -d > "$temp" && mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }; }; }`;
+export const put = `put() {
+  local temp
+  mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" || return 1
+  base64 -d > "$temp" &&
+    { [ "$1" != ${ghWrapperPath} ] || chmod 700 "$temp"; } &&
+    mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }
+}`;
 
 /**
  * Shell lines writing each file with `put`. The content goes as base64 in a quoted heredoc, so it never reaches a
@@ -454,12 +570,19 @@ export async function runProgram(box: Box, body: string, what: string, timeoutMs
 
 /** The sign-in files to write, Codex's aside, and those to delete because their sign-in is gone. */
 function signIns(credentials: VmCredentials, fingerprint: string) {
-  const { github, codexAuthJson } = credentials;
-  const files: Record<string, string> = { [`${root}/env`]: envFile(credentials, fingerprint), [gitConfigPath]: gitConfig(github) };
-  if (github) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
+  const { github, githubOwners, codexAuthJson } = credentials;
+  const files: Record<string, string> = { [`${root}/env`]: envFile(credentials, fingerprint), [gitConfigPath]: gitConfig(credentials) };
+  files[ghWrapperPath] = ghWrapper;
+  if (githubOwners?.length) {
+    files[`${root}/github-owners`] = githubHelper;
+    files[gitCredentialsPath] = ownerCredentials(credentials);
+  } else if (github) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
   // Older versions kept the GitHub token in `github` too.
-  const removed = [`${root}/github`, ...(github ? [] : [gitCredentialsPath]), ...(codexAuthJson ? [] : [codexAuthPath])];
-  return { files, removed };
+  const removed = [`${root}/github`];
+  if (!files[gitCredentialsPath]) removed.push(gitCredentialsPath);
+  if (!githubOwners?.length) removed.push(`${root}/github-owners`);
+  if (!codexAuthJson) removed.push(codexAuthPath);
+  return { files, cleanup: `rm -f ${removed.join(" ")}` };
 }
 
 /**
@@ -467,9 +590,9 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
  * agents get them from T3's environment, so only once T3 restarts.
  */
 export async function writeCredentials(box: Box, credentials: VmCredentials, fingerprint: string) {
-  const { files, removed } = signIns(credentials, fingerprint);
+  const { files, cleanup } = signIns(credentials, fingerprint);
   if (credentials.codexAuthJson) files[codexAuthPath] = credentials.codexAuthJson;
-  await runProgram(box, ["umask 077", put, writes(files), `rm -f ${removed.join(" ")}`].join("\n"), "Writing sign-ins");
+  await runProgram(box, ["umask 077", put, writes(files), cleanup].join("\n"), "Writing sign-ins");
 }
 
 /** What `startT3` needs to know about a T3 server, as found in the VM. */
@@ -494,7 +617,7 @@ export interface PreparedVm {
  * `fingerprint` is the credentials' `credentialsFingerprint`, which T3 records when it starts with them.
  */
 export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string, signal?: AbortSignal): Promise<PreparedVm> {
-  const { files, removed } = signIns(credentials, fingerprint);
+  const { files, cleanup } = signIns(credentials, fingerprint);
   const stamp = setupStamp(t3Version);
   // A new name each time, as for `put`.
   const incoming = `${codexAuthPath}.incoming-${crypto.randomUUID()}`;
@@ -504,7 +627,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     `mkdir -p ${root} && chmod 700 ${root}`,
     put,
     writes({ ...files, ...(tools ? screenToolsFiles(tools) : {}), [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
-    `rm -f ${removed.join(" ")}`,
+    cleanup,
     `. ${root}/env`,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
     `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
