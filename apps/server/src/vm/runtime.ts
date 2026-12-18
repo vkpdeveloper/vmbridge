@@ -8,6 +8,12 @@ import { opencodeConfigPath, screenToolsFiles, screenToolsSetup, type ScreenTool
 export const root = "/workspace/.vmbridge";
 export const t3Port = 3773;
 export const t3DataDir = `${root}/t3`;
+/** T3 keys each private Antigravity CLI profile by the SHA-256 of the instance ID. */
+export const antigravityInstance = "vmbridge-antigravity";
+const antigravityDir = (id: string) => `${t3DataDir}/userdata/providers/antigravity/${createHash("sha256").update(id).digest("hex")}`;
+export const antigravityTokenPath = (id: string) => `${antigravityDir(id)}/antigravity-acp/antigravity-oauth-token`;
+/** T3 copies the credential into a separate home for quota probes. */
+export const antigravityUsageTokenPath = (id: string) => `${antigravityDir(id)}/usage-home/.gemini/antigravity-cli/antigravity-oauth-token`;
 /** VM Bridge clones each project's repository here. */
 export const checkoutRoot = "/workspace";
 
@@ -29,6 +35,7 @@ else
 fi`;
 }
 
+const piDir = `${root}/pi`;
 const codexAuthPath = `${root}/codex/auth.json`;
 
 const gitConfigPath = `${root}/gitconfig`;
@@ -133,19 +140,40 @@ export function envValueProblem(value: string) {
 }
 
 function envFile(credentials: VmCredentials, fingerprint: string) {
+  const drivers = [];
+  if (credentials.opencodeApiKey || credentials.opencodeOnVm) drivers.push("opencode");
+  if (credentials.pi) drivers.push("pi");
+  if (credentials.grokApiKey) drivers.push("cursor");
   const lines = [
     `unset ${providerVars.join(" ")}`,
+    // Restore the shell's original key on reload. Keep the backup local to this shell.
+    'if [ "${VMBRIDGE_CURSOR_MANAGED:-}" = 1 ]; then',
+    '  unset CURSOR_API_KEY VMBRIDGE_CURSOR_MANAGED',
+    '  if [ "${VMBRIDGE_CURSOR_ORIGINAL+x}" ]; then',
+    '    CURSOR_API_KEY="$VMBRIDGE_CURSOR_ORIGINAL"',
+    "    export CURSOR_API_KEY",
+    "    unset VMBRIDGE_CURSOR_ORIGINAL",
+    "  fi",
+    'fi',
+    `if [ "\${PI_CODING_AGENT_DIR:-}" = ${piDir} ]; then unset PI_CODING_AGENT_DIR; fi`,
     `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
     "export IS_SANDBOX=1",
-    // Not exported: only start-t3.sh reads it, to record what the server starts with.
+    // Only start-t3.sh reads these. Keep the switches and the credentials in the same atomic write.
     `VMBRIDGE_CREDENTIALS=${fingerprint}`,
+    `VMBRIDGE_DRIVERS=${quote(drivers.join(" "))}`,
   ];
   for (const [name, value] of Object.entries(managedVars(credentials))) if (value) lines.push(`export ${name}=${quote(value)}`);
+  if (credentials.grokApiKey || credentials.env?.CURSOR_API_KEY !== undefined) {
+    lines.push('if [ "${CURSOR_API_KEY+x}" ]; then VMBRIDGE_CURSOR_ORIGINAL="$CURSOR_API_KEY"; fi', "export VMBRIDGE_CURSOR_MANAGED=1");
+  }
   // Single quotes keep every value exact, newlines and `$` included. An empty one is still set. A name saved before it
   // was reserved is left out: one that bash refuses would stop setup on every VM.
   for (const [name, value] of Object.entries(credentials.env ?? {})) if (!envNameProblem(name)) lines.push(`export ${name}=${quote(value)}`);
+  // An active profile takes precedence over dashboard variables only while in use.
+  if (credentials.grokApiKey) lines.push(`export CURSOR_API_KEY=${quote(credentials.grokApiKey)}`);
+  if (credentials.pi && credentials.pi !== "vm") lines.push(`export PI_CODING_AGENT_DIR=${piDir}`);
   return `${lines.join("\n")}\n`;
 }
 
@@ -235,12 +263,12 @@ if ! "$root/gh/bin/gh" --version 2>/dev/null | grep -Fq "version $ghversion "; t
 fi
 mkdir -p "$root/gh-config"
 
-# t3 needs Node 20.11 or later (import.meta.dirname). E2B's base image has 20.9.
+# Pi and Grok Build need newer Node than the base T3 installation.
 node_ok() {
   command -v node >/dev/null || return 1
-  node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 20 || (major === 20 && minor >= 11) ? 0 : 1)'
+  node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major * 1000 + minor >= Number(process.argv[1]) ? 0 : 1)' "$1"
 }
-if ! node_ok; then
+if ! node_ok "\${3:-20011}"; then
   case "$(uname -m)" in x86_64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) echo "unsupported CPU" >&2; exit 70 ;; esac
   base=https://nodejs.org/dist/latest-v22.x
   file="$(fetch "$base/SHASUMS256.txt" | awk -v a="linux-$arch.tar.gz" '$2 ~ a { print $2 }')"
@@ -313,10 +341,14 @@ export function setupStamp(t3Version: string) {
 
 // Sets only VMBRIDGE_ variables, which the dashboard cannot: assigning a name the env file exported would change it for T3
 // and its agents, and a value set in the dashboard would change the script.
-const startScript = `#!/bin/bash
+const startScript = () => `#!/bin/bash
 set -euo pipefail
 . ${root}/env
 mkdir -p ${t3DataDir}
+# Reconcile before T3 starts, never while a running T3 can save settings.
+if [ -n "\${VMBRIDGE_DRIVERS:-}" ] || [ -f ${enabledAgentsPath} ] || [ -f ${enabledAgentsPath}.pending ] || [ -f ${t3SettingsPath}.vmbridge-next ]; then
+  (umask 077; node -e ${quote(enableAgentsScript)} ${t3SettingsPath} ${enabledAgentsPath} $VMBRIDGE_DRIVERS)
+fi
 printf '%s' "$VMBRIDGE_CREDENTIALS" > ${startedCredentialsPath}
 # T3 refuses to start when a runtime record from before a VM stop names a dead or reused PID.
 VMBRIDGE_RUNTIME=${t3DataDir}/userdata/server-runtime.json
@@ -335,12 +367,39 @@ const probe = `. ${root}/env && node -e ${quote(probeScript)}`;
 /** T3's settings file, which it reloads whenever the file changes. */
 const t3SettingsPath = `${t3DataDir}/userdata/settings.json`;
 
-/**
- * Switches on T3's OpenCode instance, which T3 ships switched off. Leaves the file alone when it already says whether
- * OpenCode is on, so a user who switched it off on the VM keeps it off, and when it is not a settings object.
- */
-const enableOpenCodeScript = `const fs = require("fs");
-const path = process.argv[1];
+/** Only undo switches we made. A VM's explicit choice, including a disabled driver, wins. */
+const enabledAgentsPath = `${root}/enabled-agents`;
+const enableAgentsScript = `const fs = require("fs");
+const [path, marker, ...wanted] = process.argv.slice(1);
+const staged = path + ".vmbridge-next";
+const pending = marker + ".pending";
+// Rename preserves inode and mtime. A later VM save, even of the same values, supersedes this claim.
+function version(file) {
+  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && [stat.dev, stat.ino, stat.mtimeNs, stat.size].join(":");
+}
+function owned() {
+  return fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").split("\\n")[0].split(" ") : [];
+}
+function publish() {
+  const [drivers, revision] = fs.readFileSync(pending, "utf8").split("\\n");
+  if (drivers && revision && revision === version(path)) return fs.renameSync(pending, marker);
+  // A newer save supersedes new claims, but not switches owned before this change.
+  const retained = owned().filter(driver => drivers.split(" ").includes(driver));
+  if (retained.length) {
+    fs.writeFileSync(staged, retained.join(" "), { flag: "wx" });
+    fs.renameSync(staged, marker);
+  } else {
+    fs.rmSync(marker, { force: true });
+  }
+  fs.unlinkSync(pending);
+}
+if (fs.existsSync(staged)) {
+  fs.rmSync(pending, { force: true });
+  fs.unlinkSync(staged);
+} else if (fs.existsSync(pending)) publish();
+const managed = owned();
+const original = version(path);
 let settings = {};
 try {
   settings = JSON.parse(fs.readFileSync(path, "utf8"));
@@ -351,14 +410,31 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 if (!isObject(settings)) process.exit(0);
 const instances = settings.providerInstances ?? {};
 if (!isObject(instances)) process.exit(0);
-const opencode = instances.opencode;
-if (opencode !== undefined && !isObject(opencode)) process.exit(0);
-if (typeof opencode?.enabled === "boolean" || typeof opencode?.config?.enabled === "boolean") process.exit(0);
-settings.providerInstances = { ...instances, opencode: { driver: "opencode", ...opencode, enabled: true } };
+const next = [];
+let changed = false;
+for (const driver of ["opencode", "pi", "cursor"]) {
+  const entry = instances[driver];
+  if (entry !== undefined && (!isObject(entry) || (entry.driver && entry.driver !== driver))) continue;
+  if (typeof entry?.config?.enabled === "boolean" || entry?.enabled === false) continue;
+  if (wanted.includes(driver)) {
+    if (entry?.enabled === true && !managed.includes(driver)) continue;
+    next.push(driver);
+    if (entry?.enabled === true) continue;
+    instances[driver] = { driver, ...entry, enabled: true };
+  } else if (managed.includes(driver) && entry?.enabled === true) {
+    delete entry.enabled;
+    if (Object.keys(entry).every(key => key === "driver")) delete instances[driver];
+  } else continue;
+  changed = true;
+}
+if (!changed && next.join(" ") === managed.join(" ")) process.exit(0);
+settings.providerInstances = instances;
 fs.mkdirSync(require("path").dirname(path), { recursive: true });
-const temp = path + ".vmbridge-" + require("crypto").randomUUID();
-fs.writeFileSync(temp, JSON.stringify(settings, null, 2) + "\\n");
-fs.renameSync(temp, path);`;
+fs.writeFileSync(staged, JSON.stringify(settings, null, 2) + "\\n", { flag: "wx" });
+fs.writeFileSync(pending, next.join(" ") + "\\n" + version(staged), { flag: "wx" });
+if (version(path) !== original) throw new Error("T3 settings changed during startup. Retry the connection.");
+fs.renameSync(staged, path);
+publish();`;
 
 /** Exits 0 when the first Codex auth.json was refreshed later than the second. */
 const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileSync(p,"utf8")).last_refresh);process.exit(at(process.argv[1])>at(process.argv[2])?0:1)`;
@@ -459,6 +535,13 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
   if (github) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
   // Older versions kept the GitHub token in `github` too.
   const removed = [`${root}/github`, ...(github ? [] : [gitCredentialsPath]), ...(codexAuthJson ? [] : [codexAuthPath])];
+  const google = antigravityTokenPath(antigravityInstance);
+  if (credentials.antigravityToken) files[google] = credentials.antigravityToken;
+  else removed.push(google);
+  removed.push(antigravityUsageTokenPath(antigravityInstance));
+  const pi = credentials.pi;
+  if (pi && pi !== "vm") files[`${piDir}/auth.json`] = JSON.stringify({ [pi.provider]: { type: "api_key", key: pi.key } });
+  else removed.push(`${piDir}/auth.json`);
   return { files, removed };
 }
 
@@ -495,7 +578,8 @@ export interface PreparedVm {
  */
 export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string, signal?: AbortSignal): Promise<PreparedVm> {
   const { files, removed } = signIns(credentials, fingerprint);
-  const stamp = setupStamp(t3Version);
+  const node = credentials.pi ? 22019 : credentials.grokApiKey ? 22013 : 20011;
+  const stamp = setupStamp(t3Version) + (node === 20011 ? "" : `-${node}`);
   // A new name each time, as for `put`.
   const incoming = `${codexAuthPath}.incoming-${crypto.randomUUID()}`;
   const tools: ScreenTools | undefined = credentials.screen && { screenId: box.id, kubi: Boolean(credentials.screen.kubiKey) };
@@ -503,17 +587,14 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     "umask 077",
     `mkdir -p ${root} && chmod 700 ${root}`,
     put,
-    writes({ ...files, ...(tools ? screenToolsFiles(tools) : {}), [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
+    writes({ ...files, ...(tools ? screenToolsFiles(tools) : {}), [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript() }),
     `rm -f ${removed.join(" ")}`,
     `. ${root}/env`,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
-    `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
-    // Outside setup, as it follows the sign-ins rather than the image. Only with a sign-in: without one the CLI is not
-    // installed, and T3 would list OpenCode as broken.
-    `if [ -n "\${OPENCODE_API_KEY:-}" ]; then`,
-    `  ${installOpenCode}`,
-    `  node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`,
-    "fi",
+    `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} ${node} >&2; fi`,
+    // Agent choices change independently of the setup stamp.
+    ...(credentials.opencodeApiKey || credentials.opencodeOnVm ? [`${installOpenCode} || echo "OpenCode install failed" >&2`] : []),
+    ...(credentials.pi ? [`command -v pi >/dev/null || npm install -g --prefix ${root}/npm --ignore-scripts --no-audit --no-fund --loglevel=error @earendil-works/pi-coding-agent >&2 || echo "Pi install failed" >&2`] : []),
     ...(tools ? [screenToolsSetup(tools)] : []),
   ];
   if (credentials.codexAuthJson) {

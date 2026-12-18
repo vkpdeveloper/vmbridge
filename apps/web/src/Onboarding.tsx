@@ -369,7 +369,7 @@ function AgentsStep({ overview, back, onNext }: { overview: Overview; back: Reac
         </>
       }
     >
-      {(["claude", "codex"] as const).map((agent) => (
+      {(["claude", "codex", "opencode", "pi", "grok"] as const).map((agent) => (
         <div key={agent} className="rounded-xl border p-4 sm:p-5">
           <AgentSection agent={agent} profiles={overview.agents.filter((profile) => profile.agent === agent)} collapsed />
         </div>

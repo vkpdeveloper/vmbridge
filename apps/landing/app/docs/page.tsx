@@ -255,7 +255,7 @@ bun run compile        # dist/vmbridge
                     <strong>GitHub.</strong> A personal access token so agents can clone, push and open pull requests.
                   </>,
                   <>
-                    <strong>Agent sign-in.</strong> Sign in to Codex with ChatGPT and to Claude with your Claude account, or add a token or an OpenCode key.
+                    <strong>Agent sign-in.</strong> Set up Codex, Claude, OpenCode, Pi or Grok Build. You can also add Antigravity in Accounts after waking a VM.
                   </>,
                 ]}
               />
@@ -440,16 +440,20 @@ bun run compile        # dist/vmbridge
 
             <Section id="sign-in" title="Agent sign-ins and GitHub">
               <p>
-                Agents and git sign in only with what you add in Accounts, never with sign-ins from the VM provider. Each agent sign-in is a profile saved, encrypted, in{" "}
-                <Code>~/.vmbridge/main.db</Code>. Each agent uses one profile at a time, and VMs get it when they start.
+                VM Bridge stores profiles encrypted in <Code>~/.vmbridge/main.db</Code>. Each agent uses one profile at a time.
+                Every VM gets the selected credentials when it starts. Only connect VMs you trust.
               </p>
               <Table
                 head={["Sign-in", "Set on the VM as"]}
                 rows={[
                   ["Codex, signed in with ChatGPT", "auth.json in a private CODEX_HOME"],
+                  ["Antigravity, signed in with Google", "A separate T3 Antigravity profile"],
                   ["Claude account", <Code key="c">CLAUDE_CODE_OAUTH_TOKEN</Code>],
                   ["Claude auth token", <Code key="a">ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL</Code>],
                   ["OpenCode API key", <Code key="o">OPENCODE_API_KEY</Code>],
+                  ["Pi provider ID and API key", "auth.json in a private PI_CODING_AGENT_DIR"],
+                  ["Grok Build API key", <Code key="gb">CURSOR_API_KEY</Code>],
+                  ["Pi or OpenCode with VM configuration", "The agent’s existing models and sign-ins on that VM"],
                   ["GitHub token", <Code key="g">GH_TOKEN, GITHUB_TOKEN</Code>],
                 ]}
               />
@@ -461,6 +465,22 @@ bun run compile        # dist/vmbridge
               <p>
                 VM Bridge refreshes the Codex sign-in before it expires and gives the new tokens to every awake VM, so VMs never sign each
                 other out.
+              </p>
+              <p>
+                For Pi or OpenCode, choose <strong>Use VM configuration</strong> to discover models you already set up on the VM.
+                Configure each VM separately, then refresh providers in T3. Anyone using the environment can use those models.
+                This option does not copy credentials from your computer. Removing the profile leaves the VM’s own sign-ins intact.
+              </p>
+              <p>
+                For a Pi API key, enter the built-in provider ID, such as <Code>openai</Code>. For Grok Build, use a key for the
+                Cursor SDK from an eligible account. T3 still calls this driver <Code>cursor</Code>. An xAI API key will not work here.
+                VM Bridge installs missing Pi and OpenCode CLIs and respects agents you explicitly disabled on a VM.
+              </p>
+              <p>
+                For Antigravity, wake a VM and choose <strong>Sign in with Google</strong> under <strong>Accounts</strong>.
+                T3 installs the runtime on an awake VM. Approve access in your browser and paste the code from the Antigravity page
+                into the dashboard within five minutes. Only connect VMs you trust. Every VM gets the selected Google sign-in,
+                including new VMs and sleeping VMs when they wake. Removing a sign-in here does not revoke access at Google.
               </p>
               <p>
                 Signing in with your Claude account makes the same one-year token as <Code>claude setup-token</Code>. Approve on claude.ai, then

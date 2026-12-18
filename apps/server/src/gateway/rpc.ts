@@ -1625,6 +1625,7 @@ export class Rpc {
     signal.addEventListener("abort", release, { once: true });
     let done = false;
     let stop: () => void;
+    let finishStop: ReturnType<Hub["beginForceStop"]>;
     try {
       progress(awake ? "Preparing the workspace" : "Starting the VM");
       check();
@@ -1637,24 +1638,29 @@ export class Rpc {
       if (mutating) {
         outgoing = await this.hub.attachments.handOver(routed.payload, vmId, backend, signal);
         check();
-        await this.hub.afterHeld(vmId, payload, signal);
+        if (tag !== "orchestration.forceStopThread") await this.hub.afterHeld(vmId, routed.payload, signal);
         check();
       }
       routed.claim?.();
       detach();
       const started = performance.now();
+      if (tag === "orchestration.forceStopThread" && typeof payload.threadId === "string") {
+        finishStop = this.hub.beginForceStop(vmId, payload.threadId);
+      }
       stop = backend.request(tag, outgoing, (frame) => {
         if (done) return;
+        const ok = (frame.exit as Wire | undefined)?._tag === "Success";
+        if (frame._tag === "Exit") finishStop?.(ok ? "stopped" : backend.open ? "not stopped" : "unknown");
         client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
         release();
         client.cancels.delete(String(call.id));
-        const ok = (frame.exit as Wire | undefined)?._tag === "Success";
         this.traffic.record({ kind: "rpc", operation: tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
         if (launching) this.hub.reportSetup(launching, ok ? "Workspace handed to T3" : "T3 could not start the thread.", ok ? "done" : "failed");
       });
     } catch (error) {
+      finishStop?.("not stopped");
       if (!signal.aborted) release();
       throw error;
     } finally {
@@ -1664,6 +1670,7 @@ export class Rpc {
     if (!done) {
       client.cancels.set(String(call.id), () => {
         done = true;
+        finishStop?.("unknown");
         release();
         // Interrupting the RPC after handoff does not confirm that T3 cancelled the worktree.
         stop();

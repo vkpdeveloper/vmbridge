@@ -65,6 +65,48 @@ async function signInCodex(auth: AgentAuth, file: CodexAuthFile) {
 }
 
 describe("agent sign-in profiles", () => {
+  test("Pi, Grok Build and OpenCode switch between encrypted keys and VM configuration", async () => {
+    const { auth, db } = setup();
+    const calls = fakeFetch(() => Response.json({ data: [] }));
+    const pi = await auth.addToken({ agent: "pi", method: "api-key", name: "", provider: "openai", token: "pi-secret" });
+    const grok = await auth.addToken({ agent: "grok", method: "api-key", name: "", token: "grok-secret" });
+    const native = auth.useVmConfig("opencode");
+    expect(auth.useVmConfig("opencode").id).toBe(native.id);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify(auth.list())).not.toContain("-secret");
+    for (const profile of [pi, grok]) expect(stored(db, profile.id).profile).not.toContain("-secret");
+    expect(await auth.vmSecrets()).toEqual({ pi: { provider: "openai", key: "pi-secret" }, grokApiKey: "grok-secret", opencodeOnVm: true });
+    const key = await auth.addToken({ agent: "opencode", method: "api-key", name: "", token: "oc-secret" });
+    auth.use(key.id);
+    auth.use(auth.useVmConfig("pi").id);
+    auth.remove(grok.id);
+    expect(await auth.vmSecrets()).toEqual({ pi: "vm", opencodeApiKey: "oc-secret" });
+    for (const profile of auth.list()) auth.remove(profile.id);
+    expect(await auth.vmSecrets()).toEqual({});
+  });
+
+  test("Pi accepts literal keys only and rejects invalid provider IDs", async () => {
+    const { auth } = setup();
+    for (const [provider, token] of [["openai", "!command"], ["../auth", "key"], ["__proto__", "key"], ["openai", "a\nb"]] as const) {
+      await expect(auth.addToken({ agent: "pi", method: "api-key", name: "", provider, token })).rejects.toThrow(InvalidSignIn);
+    }
+    expect(auth.list()).toEqual([]);
+  });
+
+  test("Antigravity encrypts Google profiles, switches accounts and drops the last sign-in", async () => {
+    const { auth, db } = setup();
+    const first = auth.saveAntigravity("Personal", "one-secret");
+    const second = auth.saveAntigravity("Work", "two-secret");
+    expect(stored(db, first.id).profile).not.toContain("one-secret");
+    expect(JSON.stringify(auth.list())).not.toContain("-secret");
+    expect(await auth.vmSecrets()).toEqual({ antigravityToken: "one-secret" });
+    auth.use(second.id);
+    expect(await auth.vmSecrets()).toEqual({ antigravityToken: "two-secret" });
+    auth.remove(second.id);
+    auth.remove(first.id);
+    expect(await auth.vmSecrets()).toEqual({});
+  });
+
   test("keeps tokens encrypted and never lists them", async () => {
     const { db, auth } = setup();
     fakeFetch(() => Response.json({ data: [] }));

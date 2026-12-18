@@ -284,6 +284,70 @@ describe("rpc", () => {
     expect(fresh.listenerCount("config")).toBe(0);
   });
 
+  test("Pi, Grok Build and OpenCode preserve the VM's full model catalogs without exposing setup", () => {
+    const store = new Store(openDatabase(":memory:"), testEncryption);
+    const fleet = Object.assign(new EventEmitter(), { backend: () => undefined }) as unknown as Fleet;
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+    const models = [{ slug: "custom/first" }, { slug: "another/second" }];
+    const providers = ["pi", "cursor", "opencode"].map((driver) => ({
+      driver, instanceId: driver, enabled: true, auth: { status: "authenticated" }, models, subProviders: ["custom", "another"],
+    }));
+    store.saveSnapshot("vm1", "config", { providers });
+    const hub = new Hub(store, new Settings(store.db), fleet, {} as Traffic, unmeasured);
+    for (const [instanceId, displayName] of [["pi", "Pi"], ["cursor", "Grok Build"], ["opencode", "OpenCode"]]) {
+      expect(hub.agents().find((entry) => entry.instanceId === instanceId)).toMatchObject({
+        displayName, models, subProviders: ["custom", "another"], configurableProviders: false,
+      });
+    }
+  });
+
+  test("a slow Antigravity install delays only its own launches, not connection or Codex", async () => {
+    const store = new Store(openDatabase(":memory:"), testEncryption);
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "starting", createdAt: 0 });
+    const settings = new Settings(store.db);
+    settings.set("agentProfiles", { antigravity: "work" });
+    const install = Promise.withResolvers<void>();
+    const backend = {
+      call: async () => ({ environment: { orchestrationProtocolVersion: 2 }, providers: [{ instanceId: "vmbridge-antigravity", driver: "antigravity" }] }),
+      request(tag: string, _: unknown, send: (frame: Wire) => void) {
+        if (tag === "provider.install.subscribe") void install.promise.then(() => send({ _tag: "Chunk", values: [{ installedVersion: "1.5.30" }] }));
+        return () => {};
+      },
+    } as unknown as Backend;
+    const fleet = Object.assign(new EventEmitter(), { backend: () => backend }) as unknown as Fleet;
+    const hub = new Hub(store, settings, fleet, { record() {} } as unknown as Traffic, unmeasured);
+    await fleet.onConnect("vm1", backend);
+    let sent = false;
+    const launch = hub.afterHeld("vm1", { modelSelection: { instanceId: "vmbridge-antigravity" } }).then(() => { sent = true; });
+    await hub.afterHeld("vm1", { modelSelection: { instanceId: "codex" } });
+    expect(sent).toBe(false);
+    install.resolve();
+    await launch;
+    expect(sent).toBe(true);
+  }, 1500);
+
+  test("Antigravity shows the selected account's models without temporary sign-ins or the disabled default", () => {
+    const store = new Store(openDatabase(":memory:"), testEncryption);
+    const settings = new Settings(store.db);
+    const fleet = Object.assign(new EventEmitter(), { backend: () => undefined }) as unknown as Fleet;
+    const managed = {
+      instanceId: "vmbridge-antigravity", driver: "antigravity", enabled: true, installed: true, status: "ready",
+      auth: { status: "authenticated" }, models: [{ slug: "model" }],
+    };
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+    store.saveSnapshot("vm1", "config", {
+      environment: { orchestrationProtocolVersion: 2 },
+      providers: [managed, { ...managed, instanceId: "antigravity", enabled: false }, { ...managed, instanceId: "vmbridge-agy-login-" + crypto.randomUUID() }],
+    });
+    settings.set("agentProfiles", { antigravity: "work" });
+    const hub = new Hub(store, settings, fleet, {} as Traffic, unmeasured);
+    const reports = () => hub.agents().filter((agent) => agent.driver === "antigravity");
+    expect(reports()).toHaveLength(1);
+    expect(reports()[0]).toMatchObject({ displayName: "Antigravity", status: "ready", models: [{ slug: "model" }] });
+    settings.set("agentProfiles", {});
+    expect(reports().some((agent) => agent.enabled)).toBe(false);
+  });
+
   test("removing the last VM while a client watches the config, as with a queued turn on it, starts no VM", async () => {
     const traffic = { record: () => {} } as unknown as Traffic;
     const store = new Store(openDatabase(":memory:"), testEncryption);

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -570,8 +570,10 @@ export const githubTokenHint = "Choose All repositories. Contents and pull reque
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
-export const agentNames: Record<AgentKind, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
+export const agentNames: Record<AgentKind, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode", antigravity: "Antigravity", pi: "Pi", grok: "Grok Build" };
 const methodNames: Record<AgentAuthMethod, string> = {
+  vm: "Use each VM’s configuration",
+  google: "Google account",
   chatgpt: "ChatGPT sign-in",
   "setup-token": "Claude account",
   "auth-token": "Auth token",
@@ -635,7 +637,9 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
               onClick={() =>
                 void action
                   .run(() => api(`/agents/${profile.id}`, { method: "DELETE" }))
-                  .then((ok) => ok && toast.success(`${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
+                  .then((ok) => ok && toast.success(profile.method === "vm"
+                    ? "Profile removed. Local sign-ins stay on each VM."
+                    : `${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
               }
             >
               Remove
@@ -647,8 +651,10 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
       {open && (
         <div className="animate-in duration-300 fade-in slide-in-from-top-1 motion-reduce:animate-none">
           {agent === "codex" && <CodexForm onDone={done} onCancel={cancel} />}
-          {agent === "claude" && <ClaudeForm onDone={done} onCancel={cancel} />}
-          {agent === "opencode" && <OpenCodeForm onDone={done} onCancel={cancel} />}
+          {(agent === "claude" || agent === "antigravity") && <BrowserSignInForm agent={agent} onDone={done} onCancel={cancel} />}
+          {(agent === "opencode" || agent === "pi" || agent === "grok") && (
+            <AgentKeyForm agent={agent} hasVm={profiles.some((profile) => profile.method === "vm")} onDone={done} onCancel={cancel} />
+          )}
         </div>
       )}
     </Section>
@@ -759,12 +765,17 @@ function CodexForm({ onDone, onCancel }: FormProps) {
   );
 }
 
-function ClaudeForm({ onDone, onCancel }: FormProps) {
+function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "claude" | "antigravity" }) {
+  const google = agent === "antigravity";
+  const service = google ? "Google" : "Claude";
+  const endpoint = `/${agent}-login`;
   const [method, setMethod] = useState<"sign-in" | "auth-token">("sign-in");
   const [name, setName] = useState("");
   const [token, setToken] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [login, setLogin] = useState<ClaudeLogin | null>(null);
+  const abandon = useRef<(() => void) | null>(null);
+  useEffect(() => () => abandon.current?.(), []);
   const [code, setCode] = useState("");
   const action = useAction();
   const methods = [
@@ -786,9 +797,10 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
           void action
             .run(async () => {
               try {
-                await api(`/claude-login/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
+                abandon.current = null;
+                await api(`${endpoint}/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
               } catch (error) {
-                // The server ends a sign-in once Claude sees its code, so the next try starts fresh.
+                // A code can only be used once.
                 setLogin(null);
                 setCode("");
                 throw error;
@@ -798,21 +810,26 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
         }}
       >
         <Field data-invalid={Boolean(action.error)}>
-          <FieldLabel htmlFor="claude-code">Code from Claude</FieldLabel>
-          <Input id="claude-code" className="h-9" type="password" autoComplete="off" value={code} onChange={(event) => setCode(event.target.value)} />
-          <FieldDescription>Approve on claude.ai, then paste the code it shows.</FieldDescription>
+          <FieldLabel htmlFor={`${agent}-code`}>Code from {google ? "Antigravity" : "Claude"}</FieldLabel>
+          <Input id={`${agent}-code`} className="h-9" type="password" autoComplete="off" value={code} onChange={(event) => setCode(event.target.value)} />
+          <FieldDescription>{google ? "Approve with Google, then paste the code from the Antigravity page." : "Approve on claude.ai, then paste the code it shows."}</FieldDescription>
         </Field>
         <div className="flex flex-wrap gap-2">
           <Button asChild variant="outline" size="lg" className="h-9 px-4">
             <a href={login.url} target="_blank" rel="noreferrer">
-              Open claude.ai
+              Open {google ? "Google sign-in" : "claude.ai"}
               <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
             </a>
           </Button>
           <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !code.trim()}>
             Check and save
           </Button>
-          <Button type="button" variant="ghost" size="lg" className="h-9" onClick={() => setLogin(null)}>
+          <Button type="button" variant="ghost" size="lg" className="h-9" disabled={action.busy} onClick={() => {
+            abandon.current?.();
+            abandon.current = null;
+            setLogin(null);
+            setCode("");
+          }}>
             Cancel
           </Button>
         </div>
@@ -828,12 +845,29 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
         if (method === "sign-in") {
           // Opened here, inside the click, so browsers don't block the tab.
           const tab = window.open("", "_blank");
+          if (tab) {
+            tab.opener = null;
+            if (google) tab.document.body.textContent = "Preparing Antigravity on the VM. The first install can take a few minutes…";
+          }
+          // Keep the request alive after unmount so we can cancel the login once we know its ID.
+          let abandoned = false;
+          abandon.current = () => {
+            abandoned = true;
+            tab?.close();
+          };
           void action.run(async () => {
             try {
-              const next = await api<ClaudeLogin>("/claude-login", { body: {} });
-              if (tab) tab.location.href = next.url;
+              const next = await api<ClaudeLogin>(endpoint, { body: {} });
+              const cancel = () => {
+                if (google) void api(`${endpoint}/${next.id}`, { method: "DELETE" }).catch(() => {});
+              };
+              if (abandoned) return cancel();
+              abandon.current = cancel;
+              if (tab && !tab.closed) tab.location.href = next.url;
               setLogin(next);
             } catch (error) {
+              abandon.current?.();
+              abandon.current = null;
               tab?.close();
               throw error;
             }
@@ -844,7 +878,9 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
         void action.run(() => api("/agents", { body })).then(saved);
       }}
     >
-      <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
+      {google ? (
+        <FieldDescription>Sign in through an awake VM. T3 installs Antigravity there first, which can take a few minutes. Only use trusted VMs. The selected account goes to every VM.</FieldDescription>
+      ) : <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
         {methods.map((entry) => (
           <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
             <Field orientation="horizontal">
@@ -856,9 +892,9 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
             </Field>
           </FieldLabel>
         ))}
-      </RadioGroup>
+      </RadioGroup>}
       <FieldGroup>
-        <NameField id="claude-name" value={name} onChange={setName} />
+        <NameField id={`${agent}-name`} value={name} onChange={setName} />
         {method === "auth-token" && (
           <>
             <Field data-invalid={Boolean(action.error)}>
@@ -876,14 +912,17 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
       <FormButtons
         busy={action.busy}
         disabled={method === "auth-token" && !token.trim()}
-        label={method === "sign-in" ? "Sign in with Claude" : "Check and save"}
+        label={method === "sign-in" ? `Sign in with ${service}` : "Check and save"}
         onCancel={onCancel}
       />
     </form>
   );
 }
 
-function OpenCodeForm({ onDone, onCancel }: FormProps) {
+function AgentKeyForm({ agent, hasVm, onDone, onCancel }: FormProps & { agent: "opencode" | "pi" | "grok"; hasVm: boolean }) {
+  const [method, setMethod] = useState("api-key");
+  const vm = agent !== "grok" && !hasVm && method === "vm";
+  const [provider, setProvider] = useState("");
   const [name, setName] = useState("");
   const [token, setToken] = useState("");
   const action = useAction();
@@ -892,22 +931,44 @@ function OpenCodeForm({ onDone, onCancel }: FormProps) {
       className="flex flex-col gap-6"
       onSubmit={(event) => {
         event.preventDefault();
-        void action.run(() => api("/agents", { body: { agent: "opencode", method: "api-key", name: name.trim(), token } })).then((ok) => {
-          if (!ok) return;
-          toast.success(savedToast);
+        const body = vm ? { agent, method: "vm" } : { agent, method: "api-key", name: name.trim(), token, provider: agent === "pi" ? provider.trim() : undefined };
+        void action.run(async () => {
+          const profile = await api<AgentProfile>("/agents", { body });
+          toast.success(profile.inUse ? savedToast : "Saved. Select Use to switch to this profile.");
           onDone();
         });
       }}
     >
-      <FieldGroup>
-        <NameField id="opencode-name" value={name} onChange={setName} />
-        <Field data-invalid={Boolean(action.error)}>
-          <FieldLabel htmlFor="opencode-key">API key</FieldLabel>
-          <Input id="opencode-key" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
-        </Field>
-      </FieldGroup>
+      {agent !== "grok" && !hasVm && (
+        <RadioGroup aria-label={`${agentNames[agent]} sign-in`} value={method} onValueChange={setMethod} className="flex flex-wrap gap-4">
+          <FieldLabel htmlFor={`${agent}-api`}><RadioGroupItem value="api-key" id={`${agent}-api`} /> API key</FieldLabel>
+          <FieldLabel htmlFor={`${agent}-vm`}><RadioGroupItem value="vm" id={`${agent}-vm`} /> Use VM configuration</FieldLabel>
+        </RadioGroup>
+      )}
+      {vm ? (
+        <FieldDescription>
+          Use the models and sign-ins already configured for {agentNames[agent]} on each trusted VM. Set up each VM separately.
+          Anyone with access to this environment can use those models.
+        </FieldDescription>
+      ) : (
+        <FieldGroup>
+          <NameField id={`${agent}-name`} value={name} onChange={setName} />
+          {agent === "pi" && (
+            <Field>
+              <FieldLabel htmlFor="pi-provider">Pi provider ID</FieldLabel>
+              <Input id="pi-provider" className="h-9" placeholder="openai" value={provider} onChange={(event) => setProvider(event.target.value)} autoComplete="off" />
+              <FieldDescription>Use a built-in Pi provider. For custom models, use the VM configuration.</FieldDescription>
+            </Field>
+          )}
+          <Field data-invalid={Boolean(action.error)}>
+            <FieldLabel htmlFor={`${agent}-key`}>{agent === "grok" ? "Grok Build key (CURSOR_API_KEY)" : "API key"}</FieldLabel>
+            <Input id={`${agent}-key`} className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
+            {agent !== "opencode" && <FieldDescription>Each trusted VM receives the selected key. {agentNames[agent]} checks it on the VM.</FieldDescription>}
+          </Field>
+        </FieldGroup>
+      )}
       {action.error && <FieldError>{action.error}</FieldError>}
-      <FormButtons busy={action.busy} disabled={!token.trim()} label="Check and save" onCancel={onCancel} />
+      <FormButtons busy={action.busy} disabled={!vm && (!token.trim() || (agent === "pi" && !provider.trim()))} label={vm ? "Add VM configuration" : agent === "opencode" ? "Check and save" : "Save key"} onCancel={onCancel} />
     </form>
   );
 }

@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
-import type { AgentKind } from "@vmbridge/contracts";
+import type { InstructionAgent } from "@vmbridge/contracts";
 import { SkillError, skillDescription, type Machine } from "../skills.ts";
 import type { SkillFile } from "../vm/skills.ts";
 
@@ -27,7 +27,7 @@ function localRoots() {
  * Where each agent reads its global instructions on this machine. Claude Code reads CLAUDE.md in its config folder,
  * Codex AGENTS.md in its home, and OpenCode AGENTS.md in its XDG config folder.
  */
-const instructionPath: Record<AgentKind, () => string> = {
+const instructionPath: Record<InstructionAgent, () => string> = {
   claude: () => join(process.env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "CLAUDE.md"),
   codex: () => join(process.env.CODEX_HOME || join(home, ".codex"), "AGENTS.md"),
   opencode: () => join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "opencode", "AGENTS.md"),

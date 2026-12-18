@@ -10,6 +10,7 @@ import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected, type Backend } from "../src/vm/backend.ts";
+import { antigravityInstance } from "../src/vm/runtime.ts";
 import { testEncryption } from "./key.ts";
 
 /** No resource readings: placement goes by thread counts and size labels alone. */
@@ -65,18 +66,25 @@ function setup() {
  * Connects vm1 with a T3 server whose dispatch answers wait for the test, and whose shell stream the test drives.
  * Its first shell is `thread` at sequence 10.
  */
-async function connect({ fleet, backends, thread }: ReturnType<typeof setup>) {
+async function connect({ fleet, backends, thread, hub }: ReturnType<typeof setup>, install?: Promise<boolean>) {
+  if (install) hub.settings.set("agentProfiles", { antigravity: "work" });
   const dispatched: { payload: Wire; answer: (sequence: number) => void; reject: (error: Error) => void }[] = [];
   /** Commands forwarded to the VM as they are, such as messages, answered at once. */
   const forwarded: Wire[] = [];
   let shellStream: (frame: unknown) => void = () => {};
   const backend = {
     call: (tag: string, payload: Wire) => {
-      if (tag === "server.getConfig") return Promise.resolve({ environment: { orchestrationProtocolVersion: 2 } });
+      if (tag === "server.getConfig") return Promise.resolve({
+        environment: { orchestrationProtocolVersion: 2 },
+        providers: install ? [{ instanceId: antigravityInstance, driver: "antigravity" }] : [],
+      });
       if (tag !== "orchestration.dispatchCommand") return Promise.resolve(null);
       return new Promise((resolve, reject) => dispatched.push({ payload, answer: (sequence) => resolve({ sequence }), reject }));
     },
     request: (tag: string, payload: Wire, handler: (frame: unknown) => void) => {
+      if (tag === "provider.install.subscribe" && install) void install.then((ok) => handler(ok
+        ? { _tag: "Chunk", values: [{ installedVersion: "1.5.30" }] }
+        : { _tag: "Exit" }));
       if (tag === "orchestration.subscribeShell") shellStream = handler;
       if (tag === "orchestration.dispatchCommand") {
         forwarded.push(payload);
@@ -98,6 +106,122 @@ async function connect({ fleet, backends, thread }: ReturnType<typeof setup>) {
 const settledOverride = (hub: Hub) => hub.shell().threads?.find((row) => row.id === "t1")?.settledOverride;
 
 describe("thread commands while the VM is away", () => {
+  test("a later model change cannot bypass setup for an earlier message", async () => {
+    const context = setup();
+    context.thread.providerInstanceId = antigravityInstance;
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "First" });
+    await context.dispatch({ type: "thread.model-selection.set", threadId: "t1", modelSelection: { instanceId: "codex" } });
+    const install = Promise.withResolvers<boolean>();
+    const { dispatched } = await connect(context, install.promise);
+    await Bun.sleep(0);
+    expect(dispatched).toHaveLength(0);
+    install.resolve(true);
+    await Bun.sleep(0);
+    expect(dispatched.map(({ payload }) => payload.type)).toEqual(["message.dispatch"]);
+    dispatched[0]!.answer(11);
+    await Bun.sleep(0);
+    expect(dispatched[1]?.payload.type).toBe("thread.model-selection.set");
+    dispatched[1]!.answer(12);
+  });
+
+  test("failed setup holds the message until reconnect and refuses new sends on that thread", async () => {
+    const context = setup();
+    context.thread.providerInstanceId = antigravityInstance;
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Keep me" });
+    const { dispatched, forwarded } = await connect(context, Promise.resolve(false));
+    await Bun.sleep(0);
+    expect(dispatched).toHaveLength(0);
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Later" });
+    expect(context.sent.at(-1)?.exit?._tag).toBe("Failure");
+    expect(forwarded).toHaveLength(0);
+    expect(context.store.heldCommands("vm1")).toHaveLength(1);
+    await context.hub.afterHeld("vm1", { type: "project.update", projectId: "p1" });
+    await expect(context.hub.afterHeld("vm1", { providerInstanceId: antigravityInstance })).rejects.toThrow("Antigravity");
+    expect(context.store.heldCommands("vm1")).toHaveLength(1);
+    await expect(context.hub.afterHeld("vm1", { threadId: "new", modelSelection: { instanceId: antigravityInstance } })).rejects.toThrow("Antigravity");
+    const retry = await connect(context, Promise.resolve(true));
+    await Bun.sleep(0);
+    expect(retry.dispatched.map(({ payload }) => payload.text)).toEqual(["Keep me"]);
+    retry.dispatched[0]!.answer(11);
+  });
+
+  test("a force stop restarts a thread whose failed setup blocked a later model change", async () => {
+    const context = setup();
+    context.thread.providerInstanceId = antigravityInstance;
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Blocked" });
+    await context.dispatch({ type: "thread.model-selection.set", threadId: "t1", modelSelection: { instanceId: "codex" } });
+    const { dispatched } = await connect(context, Promise.resolve(false));
+    await Bun.sleep(0);
+    expect(dispatched).toHaveLength(0);
+    context.hub.beginForceStop("vm1", "t1")!("stopped");
+    await Bun.sleep(0);
+    expect(dispatched.map(({ payload }) => payload.type)).toEqual(["thread.model-selection.set"]);
+    dispatched[0]!.answer(11);
+  });
+
+  test("reconnecting during setup lets only the new connection replay the message", async () => {
+    const context = setup();
+    context.thread.providerInstanceId = antigravityInstance;
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Once" });
+    const install = Promise.withResolvers<boolean>();
+    const old = await connect(context, install.promise);
+    const current = await connect(context, Promise.resolve(true));
+    install.resolve(true);
+    await Bun.sleep(0);
+    expect(old.dispatched).toHaveLength(0);
+    expect(current.dispatched.map(({ payload }) => payload.text)).toEqual(["Once"]);
+    current.dispatched[0]!.answer(11);
+  });
+
+  test("a stop during setup skips the cancelled upload but keeps settings and later messages", async () => {
+    const context = setup();
+    context.thread.providerInstanceId = antigravityInstance;
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Cancel me" });
+    await context.dispatch({ type: "thread.pin", threadId: "t1" });
+    const install = Promise.withResolvers<boolean>();
+    const { dispatched } = await connect(context, install.promise);
+    const uploads: unknown[] = [];
+    context.hub.attachments.handOver = async (payload) => {
+      uploads.push((payload as Wire).text);
+      return payload;
+    };
+    const finish = context.hub.beginForceStop("vm1", "t1")!;
+    context.store.holdCommand("later", "vm1", { type: "message.dispatch", threadId: "t1", text: "Later" }, Date.now());
+    finish("stopped");
+    install.resolve(true);
+    await Bun.sleep(0);
+    expect(dispatched[0]?.payload.type).toBe("thread.pin");
+    dispatched[0]!.answer(11);
+    await Bun.sleep(0);
+    expect(uploads).toEqual(["Later"]);
+    expect(dispatched[1]?.payload.text).toBe("Later");
+    dispatched[1]!.answer(12);
+  });
+
+  test("a held Antigravity turn blocks only its own thread during setup", async () => {
+    const context = setup();
+    context.thread.providerInstanceId = antigravityInstance;
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Wait" });
+    context.store.holdCommand("other", "vm1", { type: "message.dispatch", threadId: "t2", providerInstanceId: "codex" }, Date.now());
+    const install = Promise.withResolvers<boolean>();
+    const { dispatched } = await connect(context, install.promise);
+    let sent = false;
+    const later = context.hub.afterHeld("vm1", { threadId: "t1", type: "message.dispatch" }).then(() => { sent = true; });
+    await Bun.sleep(0);
+    expect(dispatched.map(({ payload }) => payload.threadId)).toEqual(["t2"]);
+    dispatched[0]!.answer(11);
+    await context.hub.afterHeld("vm1", { type: "project.update", projectId: "p1" });
+    await context.hub.afterHeld("vm1", { threadId: "t2", type: "message.dispatch" });
+    await context.hub.afterHeld("vm1", { threadId: "new", modelSelection: { instanceId: "codex" } });
+    expect(sent).toBe(false);
+    install.resolve(true);
+    await Bun.sleep(0);
+    expect(dispatched[1]?.payload.threadId).toBe("t1");
+    expect(sent).toBe(false);
+    dispatched[1]!.answer(12);
+    await later;
+  }, 1500);
+
   test("settle succeeds without waking the VM, persists, and replays when the VM connects", async () => {
     const { store, fleet, hub, backends, traffic, sent, dispatch } = setup();
 
