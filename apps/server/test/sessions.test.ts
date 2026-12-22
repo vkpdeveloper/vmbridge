@@ -30,8 +30,18 @@ test("a VM's sessions name their agent and model as T3 lists them", async () => 
     ],
   };
   const thread = (id: string, provider: string, model: string) => ({ id, projectId: null, title: id, status: "idle", providerInstanceId: provider, modelSelection: { provider, model } });
-  const shell = { snapshotSequence: 1, projects: [], threads: [thread("t1", "claudeAgent", "claude-opus-5-5"), thread("t2", "codex", "gpt-6"), thread("t3", "pi", "pi-1")], archivedThreads: [] };
-  for (const id of ["t1", "t2", "t3"]) db.run("INSERT INTO threads (id, vm_id) VALUES (?, 'a1b2c3d4e5f6')", id);
+  const shell = {
+    snapshotSequence: 1,
+    projects: [],
+    threads: [
+      thread("t1", "claudeAgent", "claude-opus-5-5"),
+      thread("t2", "codex", "gpt-6"),
+      thread("t3", "pi", "pi-1"),
+      thread("t4", "customAgent", "custom-1"),
+    ],
+    archivedThreads: [],
+  };
+  for (const id of ["t1", "t2", "t3", "t4"]) db.run("INSERT INTO threads (id, vm_id) VALUES (?, 'a1b2c3d4e5f6')", id);
   db.run("INSERT INTO vm_snapshots (vm_id, config, shell) VALUES ('a1b2c3d4e5f6', ?, ?)", JSON.stringify(config), JSON.stringify(shell));
   db.close();
 
@@ -49,7 +59,8 @@ test("a VM's sessions name their agent and model as T3 lists them", async () => 
     { agent: { kind: "claude", name: "Claude" }, model: "Claude Opus 5.5" },
     // A model its agent does not list keeps its ID. An agent VM Bridge has no logo for keeps its name.
     { agent: { kind: "codex", name: "Codex" }, model: "gpt-6" },
-    { agent: { kind: null, name: "Pi" }, model: "pi-1" },
+    { agent: { kind: "pi", name: "Pi" }, model: "pi-1" },
+    { agent: { kind: null, name: "customAgent" }, model: "custom-1" },
   ]);
 });
 
