@@ -22,7 +22,7 @@ const unmeasured = { get: () => null, lastDisk: () => null };
 /** Two VMs, each with a project and one thread, and whichever backends the test gives the fleet. */
 function setup(backends: Record<string, Backend | undefined>) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "kubi", name: id, size: "medium", state: "ready", createdAt: 0 });
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "kubi", name: id, size: "4x8", state: "ready", createdAt: 0 });
   store.setThreadVm("t1", "vm1");
   store.setThreadVm("t2", "vm2");
   const fleet = Object.assign(new EventEmitter(), {

@@ -74,7 +74,7 @@ function threadRow(index: number, vmId: string, projectId: string, archived: boo
 function setup() {
   const store = new Store(openDatabase(":memory:"), new Encryption(new Uint8Array(32).fill(7)));
   for (const id of vmIds) {
-    store.insertVm({ id, provider: "boxd", name: id, size: "medium", state: "ready", createdAt: 0 });
+    store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
     store.updateVm(id, { t3Token: `token-${id}` });
   }
   projectIds.forEach((id, index) => {

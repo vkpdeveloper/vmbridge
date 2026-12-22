@@ -2,11 +2,11 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
-import { hasScreen, providers, type Box, type Driver } from "./providers/index.ts";
+import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
-import { busyNotice, choose, labelVcpus, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
+import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
@@ -189,8 +189,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly openCodePreviews = new WeakMap<Box, Promise<Preview>>();
   /** When each OpenCode worktree's base branch was last fetched, by `<vmId>/<name>`. */
   private readonly baseFetchedAt = new Map<string, number>();
-  /** Previews of the relay to dev servers' ports (see `portPreview`), by the machine they were made on. */
-  private readonly relayPreviews = new WeakMap<Box, Promise<Preview>>();
+  /** Previews of the relay to dev servers' ports (see `portPreview`), by the machine they were made on, with the driver that made them. */
+  private readonly relayPreviews = new WeakMap<Box, { driver: Driver; preview: Promise<Preview> }>();
   /** Connections `runningOpenCode` made to read OpenCode, for the machine they were made on. */
   private readonly openCodeReaders = new WeakMap<Box, Promise<OpenCodeServer>>();
   private readonly placing = new Map<string, Promise<string>>();
@@ -205,6 +205,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly latest = new Map<ProviderId, string>();
   /** VMs whose T3 server could not be restarted for these sign-ins, so the idle sweep stops trying. */
   private readonly unrestartable = new Map<string, string>();
+  /** The T3 version VMs should run, as last looked up: the pinned one or npm's latest. */
+  private t3Target: string | null = null;
+  /** VMs that could not move to this T3 version, so the idle sweep stops trying until a newer one comes out. */
+  private readonly notUpdated = new Map<string, string>();
+  /** VMs installing a new T3 version while the old one still serves. */
+  private readonly installingT3 = new Set<string>();
   /** When adding a VM to each project last failed. */
   private readonly overflowFailedAt = new Map<string, number>();
   /** When each provider was last checked for untracked VMs, and the check running now. */
@@ -237,7 +243,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     vmId: vm.id,
     awake: Boolean(this.backend(vm.id)),
     turns: 0,
-    vcpus: labelVcpus(providers[vm.provider].sizes[vm.size]),
+    vcpus: sizeOf(vm.provider, vm.size).vcpus,
     memory: null,
     disk: null,
   });
@@ -340,7 +346,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** The size new VMs on a provider get unless a repository rule picks another. */
   private defaultSize(provider: ProviderId): VmSize {
-    return this.settings.get("vmSize") ?? providers[provider].defaultSize;
+    return this.settings.get("vmSizes")[provider] ?? providers[provider].defaultSize;
   }
 
   /** The base snapshot new VMs on a provider start from, at the size they get by default. */
@@ -380,9 +386,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const provider = choice.provider ?? this.available();
     if (!this.settings.get("providers").includes(provider)) throw new Error(`Add ${providers[provider].label} in Accounts first.`);
     if (this.settingUp(provider)) throw new SettingUp(provider);
+    const size = choice.size ?? this.defaultSize(provider);
+    if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
     const driver = this.driver(provider);
     const id = shortId();
-    const size = choice.size ?? this.defaultSize(provider);
     this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now() });
     this.emit("changed");
     // Under the VM's lock, so deleting a VM that is still being created waits and then deletes it at the provider too.
@@ -392,7 +399,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let box: Box;
       let based: boolean;
       try {
-        ({ box, based } = await this.createBox(provider, driver, { key: id, size, labels: this.labels(), ports: vmPorts, signal: choice.signal }));
+        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, signal: choice.signal }));
         watch.lap(based ? "provider create from base snapshot" : "provider create");
       } catch (error) {
         this.traffic.record({ kind: "provider", operation: "create VM", vmId: id, status: "error" });
@@ -446,10 +453,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (Date.now() - (this.reconciledAt.get(provider) ?? -Infinity) >= reconcileEveryMs) await this.reconcile(provider);
     signal?.throwIfAborted();
     // Without the t3 version there is no telling which snapshot is current. Opening the VM will report the failure.
-    const version = await resolveT3Version(this.settings.get("t3Version")).catch(() => null);
+    const version = await this.t3Version().catch(() => null);
     signal?.throwIfAborted();
     if (!version) return { box: await driver.create(input), based: false };
-    const choice = this.bases.choose(provider, input.size, version);
+    const choice = this.bases.choose(provider, input.size.id, version);
     let rebuild = choice.rebuild;
     let created: { box: Box; based: boolean } | undefined;
     if (choice.from) {
@@ -462,7 +469,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         // errors leave a working one alone and fall back to a plain create.
         if (error instanceof SandboxError && error.code === "quota") throw error;
         if (error instanceof SandboxError && error.code === "not_found") {
-          this.bases.failed(provider, input.size, choice.from);
+          this.bases.failed(provider, input.size.id, choice.from);
           rebuild = true;
         }
       }
@@ -471,7 +478,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       signal?.throwIfAborted();
       created = { box: await driver.create(input), based: false };
     }
-    if (rebuild && !signal?.aborted) this.bases.rebuild(provider, input.size, version);
+    if (rebuild && !signal?.aborted) this.bases.rebuild(provider, input.size.id, version);
     return created;
   }
 
@@ -483,7 +490,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   prepareBase(provider: ProviderId, retry = false) {
     if (!this.bases.supported(provider)) return;
     const size = this.defaultSize(provider);
-    const version = resolveT3Version(this.settings.get("t3Version"));
+    const version = this.t3Version();
     if (!this.store.base(provider, size)?.snapshot) return this.bases.rebuild(provider, size, version, retry);
     void version
       .then((resolved) => {
@@ -497,6 +504,36 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** `prepareBase` for every added provider, as on start or once the default size or T3 version changes. */
   prepareBases(retry = false) {
     for (const provider of this.settings.get("providers")) this.prepareBase(provider, retry);
+  }
+
+  /** The T3 version VMs should run, looked up again when `fresh`. Remembered for `t3Update`, which cannot wait. */
+  private async t3Version(fresh = false) {
+    const version = await resolveT3Version(this.settings.get("t3Version"), fresh);
+    if (version !== this.t3Target) {
+      this.t3Target = version;
+      this.emit("changed");
+    }
+    return version;
+  }
+
+  /**
+   * Hourly, and when the T3 version setting changes: looks the version up again and rebuilds every base snapshot that
+   * does not hold it. New VMs start from the previous snapshot meanwhile, and awake VMs move to it in the idle sweep
+   * once nothing runs on them. When npm cannot be reached, the next check tries again.
+   */
+  async checkT3(retry = false) {
+    await this.t3Version(true).catch(() => {});
+    this.prepareBases(retry);
+  }
+
+  /**
+   * The T3 version a VM moves to once nothing runs on it, or as it wakes. Null when it runs that one already, never
+   * started T3 (it installs the current one as it does), or could not move to it.
+   */
+  t3Update(vm: VmRow): { version: string; installing: boolean } | null {
+    const version = this.t3Target;
+    if (!version || !vm.t3Version || vm.t3Version === version || this.notUpdated.get(vm.id) === version) return null;
+    return { version, installing: this.installingT3.has(vm.id) };
   }
 
   /** Concurrent callers share a wake. Only the last one leaving can stop preparation. */
@@ -622,7 +659,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     let box: Box | undefined;
     // Looked up while the VM wakes. Awaited below; until then, a failed lookup must not count as unhandled. A VM that ran
     // T3 before keeps that version when the npm registry cannot be reached, rather than failing to wake.
-    const version = resolveT3Version(this.settings.get("t3Version")).catch((error: unknown) => {
+    const version = this.t3Version().catch((error: unknown) => {
       if (vm.t3Version) return vm.t3Version;
       throw error;
     });
@@ -636,7 +673,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       box = await driver.wake({
         key: vm.id,
-        size: vm.size,
+        size: sizeOf(vm.provider, vm.size),
         labels: this.labels(),
         ports: vmPorts,
         sandboxId: vm.sandboxId,
@@ -749,7 +786,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     const credentials = await this.credentials(vm.provider);
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
-    this.emit("wakeDetail", vm.id, "Preparing the VM");
+    this.emit("wakeDetail", vm.id, vm.t3Version && vm.t3Version !== version ? `Updating T3 to ${version}` : "Preparing the VM");
     signal?.throwIfAborted();
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
@@ -774,7 +811,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (await this.syncSkills(vm.id, box, setup.skillsManifest)) watch.lap("sync skills");
     // The skills installer updates files in place. Let it finish, then stop before restarting anything.
     signal?.throwIfAborted();
-    let restart = vm.t3Credentials !== fingerprint && (await idle(preview, setup.t3.descriptor));
+    // A server still running an older T3 restarts into the one setup installed, as when its sign-ins changed.
+    const running = setup.t3.descriptor ? (setup.t3.version ?? vm.t3Version) : null;
+    const outdated = running !== null && running !== version;
+    let restart = (vm.t3Credentials !== fingerprint || outdated) && (await idle(preview, setup.t3.descriptor));
     // OpenCode reads the env file only as it starts. The next request for it starts it again. One that cannot be stopped
     // would keep the old sign-ins, so T3 keeps them too: the VM still counts as behind, and a later sweep tries again.
     if (restart && vm.opencodePassword) {
@@ -804,6 +844,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       throw new Error(`T3 ${version} speaks orchestration protocol ${server.descriptor.orchestrationProtocolVersion}. VM Bridge supports 2.`);
     }
     if (restart && server.credentials !== fingerprint) this.unrestartable.set(vm.id, fingerprint);
+    if (restart && server.version && server.version !== version) this.notUpdated.set(vm.id, version);
     let backend = new Backend(vm.id, preview, server.token, this.openSocket, server.descriptor.environmentId);
     this.emit("wakeDetail", vm.id, "Waiting for T3 to answer");
     try {
@@ -817,7 +858,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       watch.lap("open T3 socket");
       this.emit("wakeDetail", vm.id, "Reading T3's settings");
-      this.store.updateVm(vm.id, { t3Token: server.token, t3Version: version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
+      // The version the server runs, which stays the older one while a busy VM waits to restart.
+      this.store.updateVm(vm.id, { t3Token: server.token, t3Version: server.version ?? version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
       watch.lap("read T3 config");
     } catch (error) {
@@ -832,11 +874,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return connected;
   }
 
-  /** True when an awake VM's T3 server runs with older sign-ins or variables than VM Bridge now gives out. */
+  /** True when an awake VM's T3 server runs with older sign-ins or variables than VM Bridge now gives out, or an older T3. */
   stale(vmId: string) {
     const vm = this.store.vm(vmId);
-    const latest = vm && this.latest.get(vm.provider);
-    return Boolean(vm && latest && vm.t3Credentials !== latest && this.unrestartable.get(vmId) !== latest);
+    if (!vm) return false;
+    const latest = this.latest.get(vm.provider);
+    return Boolean((latest && vm.t3Credentials !== latest && this.unrestartable.get(vmId) !== latest) || this.t3Update(vm));
   }
 
   /** True when a VM, awake or asleep, has yet to start T3 with the current sign-ins and variables. */
@@ -846,30 +889,54 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Restarts T3 on an awake VM whose sign-ins changed since it started, so its agents get the new ones.
-   * `idle` runs with the backend still connected and says whether nothing runs there; the restart is also
-   * dropped when a request holds the VM. Streams it ends see a VM starting rather than a dropped connection,
-   * and requests arriving meanwhile wait for it and use the new connection.
+   * Restarts T3 on an awake VM whose sign-ins changed since it started, so its agents get the new ones, or that runs an
+   * older T3 than VMs should. `idle` runs with the backend still connected and says whether nothing runs there; the
+   * restart is also dropped when a request holds the VM. Streams it ends see a VM starting rather than a dropped
+   * connection, and requests arriving meanwhile wait for it and use the new connection.
    */
   restart(vmId: string, idle: (backend: Backend) => Promise<boolean>) {
     return this.exclusive(vmId, async () => {
       const vm = this.store.vm(vmId);
       const backend = this.backend(vmId);
       const box = this.boxes.get(vmId);
-      if (!vm || !backend || !box || vm.t3Credentials === credentialsFingerprint(await this.credentials(vm.provider), this.store.encryption)) return;
+      if (!vm || !backend || !box) return;
+      const credentials = await this.credentials(vm.provider);
+      const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
+      const update = this.t3Update(vm)?.version;
+      if (vm.t3Credentials === fingerprint && !update) return;
       if (!(await idle(backend))) return;
+      let version = vm.t3Version ?? (await this.t3Version());
+      if (update) {
+        // Installed while the old T3 still serves, so a failed install leaves the VM working as it was. Work may start
+        // meanwhile, so whether it is idle is asked again after.
+        this.installingT3.add(vmId);
+        this.emit("changed");
+        try {
+          await prepareVm(box, update, credentials, fingerprint);
+          version = update;
+        } catch (error) {
+          this.notUpdated.set(vmId, update);
+          this.failed(`install T3 ${update}`, error, { vmId, provider: vm.provider });
+        } finally {
+          this.installingT3.delete(vmId);
+          this.emit("changed");
+        }
+        if (version === vm.t3Version && vm.t3Credentials === fingerprint) return;
+        if (!(await idle(backend))) return;
+      }
       // Nothing may wait between this check and taking the backend away, or new work could start on a closing socket.
       if (this.leased(vmId)) return;
+      const operation = version === vm.t3Version ? "restart T3 for new sign-ins or variables" : `update T3 to ${version}`;
       const started = performance.now();
       this.backends.delete(vmId);
       this.setState(vmId, "starting");
       await backend.close();
       try {
-        await this.connect(vm, box, vm.t3Version ?? (await resolveT3Version(this.settings.get("t3Version"))), async () => true);
-        this.traffic.record({ kind: "system", operation: "restart T3 for new sign-ins or variables", vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
+        await this.connect(vm, box, version, async () => true);
+        this.traffic.record({ kind: "system", operation, vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
       } catch (error) {
         this.setState(vmId, "error", message(error));
-        this.traffic.record({ kind: "system", operation: "restart T3 for new sign-ins or variables", vmId, status: "error" });
+        this.traffic.record({ kind: "system", operation, vmId, status: "error" });
         this.emit("offline", vmId);
         throw error;
       }
@@ -1301,7 +1368,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // So does one naming a provider still setting up.
     const ruled = rule?.provider && this.settings.get("providers").includes(rule.provider) && !this.settingUp(rule.provider) ? rule.provider : null;
     const provider = ruled ?? this.available();
-    return { provider, size: rule?.size ?? this.defaultSize(provider) };
+    // A rule's size is for its provider, or the default provider when it names none, which can change since.
+    const size = rule?.size && hasSize(provider, rule.size) ? rule.size : this.defaultSize(provider);
+    return { provider, size };
   }
 
   /** A VM to read T3's configuration from when none is cached: any existing VM, or a new one. Concurrent callers share one. */
@@ -1742,23 +1811,27 @@ printf '%s' "$base"`,
     const vm = this.store.vm(vmId);
     const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
     if (!vm?.opencodePassword || !box) return null;
+    const driver = this.driver(vm.provider);
     const kept = this.relayPreviews.get(box);
-    let preview = kept ? await kept.catch(() => null) : null;
+    // A preview made before the provider's key changed may carry a key the provider no longer accepts.
+    let preview = kept?.driver === driver ? await kept.preview.catch(() => null) : null;
     if (!preview || (preview.expiresAt !== undefined && preview.expiresAt - Date.now() < 60_000)) {
       // Another request may have started a new one while this waited.
       let making = this.relayPreviews.get(box);
-      if (!making || making === kept) {
-        const driver = this.driver(vm.provider);
-        making = runProgram(box, devRelayProgram, "Relaying dev servers", 15_000).then(() =>
-          driver.preview ? driver.preview(box, devRelayPort) : box.preview(devRelayPort),
-        );
-        const made = making;
+      if (!making || making === kept || making.driver !== driver) {
+        const made = {
+          driver,
+          preview: runProgram(box, devRelayProgram, "Relaying dev servers", 15_000).then(() =>
+            driver.preview ? driver.preview(box, devRelayPort) : box.preview(devRelayPort),
+          ),
+        };
         this.relayPreviews.set(box, made);
-        made.catch(() => {
+        made.preview.catch(() => {
           if (this.relayPreviews.get(box) === made) this.relayPreviews.delete(box);
         });
+        making = made;
       }
-      preview = await making;
+      preview = await making.preview;
     }
     return { ...preview, headers: { ...preview.headers, [devRelayHeaders.port]: String(port), [devRelayHeaders.password]: vm.opencodePassword } };
   }

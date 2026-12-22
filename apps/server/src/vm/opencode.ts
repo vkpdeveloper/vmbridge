@@ -381,8 +381,7 @@ export class OpenCodeUnreachable extends Error {}
 /** The OpenCode server on one VM, reached through its preview. The VM's password and the preview never leave this class. */
 export class OpenCodeServer {
   private readonly base: URL;
-  private readonly previewHeaders: Record<string, string>;
-  private readonly authorizedHeaders: Record<string, string>;
+  private readonly authorization: string;
   private probe?: { started: number; data: Record<string, unknown> };
 
   constructor(
@@ -393,8 +392,16 @@ export class OpenCodeServer {
     private readonly recheckAt = Infinity,
   ) {
     this.base = new URL(preview.url);
-    this.previewHeaders = Object.fromEntries(new Headers(preview.headers));
-    this.authorizedHeaders = { ...this.previewHeaders, authorization: `Basic ${btoa(`opencode:${password}`)}` };
+    this.authorization = `Basic ${btoa(`opencode:${password}`)}`;
+  }
+
+  /** Read for every request, as a kept preview's credential can change: Agent37's is the key saved now. */
+  private get previewHeaders(): Record<string, string> {
+    return Object.fromEntries(new Headers(this.preview.headers));
+  }
+
+  private get authorizedHeaders(): Record<string, string> {
+    return { ...this.previewHeaders, authorization: this.authorization };
   }
 
   /** A preview with an expiry stops working then, so a new one is fetched a minute before. */

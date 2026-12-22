@@ -1,3 +1,4 @@
+import { legacySizes, type LegacySize } from "./db.ts";
 import type { Sql } from "./sql.ts";
 import { machineNameMaxLength, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
@@ -26,8 +27,8 @@ interface SettingValues {
   repoRules: RepoRule[];
   /** Non-secret provider fields, such as a Boat environment name. Secrets live in the secrets table. */
   providerOptions: Partial<Record<ProviderId, Record<string, string>>>;
-  /** Null: each provider's own default size (see `ProviderDefinition.defaultSize`). */
-  vmSize: VmSize | null;
+  /** The size new VMs on each provider get unless a repository rule picks one. Missing: `ProviderDefinition.defaultSize`. */
+  vmSizes: Partial<Record<ProviderId, VmSize>>;
   idleMinutes: number;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
@@ -102,7 +103,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   defaultProvider: () => null,
   repoRules: () => [],
   providerOptions: () => ({}),
-  vmSize: () => null,
+  vmSizes: () => ({}),
   idleMinutes: () => 5,
   t3Version: () => null,
   github: () => null,
@@ -142,6 +143,34 @@ export class Settings {
     if (!this.db.one("SELECT 1 FROM settings WHERE key = 'onboarded'")) {
       const hasPassword = this.db.one("SELECT 1 FROM settings WHERE key = ?", legacyPasswordHash) !== undefined;
       this.set("onboarded", hasPassword && this.get("providers").length > 0);
+    }
+    this.moveLegacySizes();
+  }
+
+  /**
+   * Sizes were small, medium or large on every provider, and the one size setting held for all of them. Each added
+   * provider keeps it as its own, and each rule's size becomes its provider's (see `legacySizes`).
+   */
+  private moveLegacySizes() {
+    const sizeOn = (provider: ProviderId | null, size: LegacySize) => (provider && legacySizes[provider]?.[size]) || null;
+    const setting = this.db.one<{ value: string }>("SELECT value FROM settings WHERE key = 'vmSize'");
+    if (setting) {
+      const size = JSON.parse(setting.value) as LegacySize | null;
+      if (size) {
+        const sizes: Partial<Record<ProviderId, VmSize>> = {};
+        for (const provider of this.get("providers")) {
+          const moved = sizeOn(provider, size);
+          if (moved) sizes[provider] = moved;
+        }
+        this.set("vmSizes", sizes);
+      }
+      this.db.run("DELETE FROM settings WHERE key = 'vmSize'");
+    }
+    const legacy = (size: VmSize | null): size is LegacySize => size === "small" || size === "medium" || size === "large";
+    const rules = this.get("repoRules");
+    if (rules.some((rule) => legacy(rule.size))) {
+      const fallback = this.get("defaultProvider");
+      this.set("repoRules", rules.map((rule) => (legacy(rule.size) ? { ...rule, size: sizeOn(rule.provider ?? fallback, rule.size) } : rule)));
     }
   }
 

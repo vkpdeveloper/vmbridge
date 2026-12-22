@@ -10,6 +10,7 @@ import type { Fleet } from "../src/fleet.ts";
 import { mcpUpstream } from "../src/gateway/mcp-upstream.ts";
 import { destination } from "../src/gateway/peer-target.ts";
 import { Hub } from "../src/gateway/hub.ts";
+import { providers } from "../src/providers/index.ts";
 import type { Box } from "../src/providers/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
@@ -75,7 +76,7 @@ function setup(origin: string) {
   const store = new Store(db, testEncryption);
   const settings = new Settings(db);
   for (const id of providerIds) {
-    store.insertVm({ id, name: id, provider: id, size: "small", state: "ready", createdAt: 0 });
+    store.insertVm({ id, name: id, provider: id, size: providers[id].defaultSize, state: "ready", createdAt: 0 });
     store.updateVm(id, { sandboxId: id });
     store.saveSnapshot(id, "config", { environment: { environmentId: id } });
   }

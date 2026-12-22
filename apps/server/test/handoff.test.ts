@@ -50,7 +50,7 @@ function setup() {
     ["dest", "there"],
     ["source", "here"],
   ] as const) {
-    store.insertVm({ id, name: id, provider: "aws", size: "medium", state: "ready", createdAt: backends.size });
+    store.insertVm({ id, name: id, provider: "aws", size: "instance", state: "ready", createdAt: backends.size });
     store.saveSnapshot(id, "config", { environment: { environmentId, capabilities: { peerLinks: true, threadWorkspaceMoves: true } } });
     store.saveSnapshot(id, "shell", { threads: id === "source" ? [{ ...original }] : [] });
     const answer = (tag: string, payload: Wire) => {

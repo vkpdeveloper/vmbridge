@@ -85,7 +85,7 @@ const preview = (port: number) => ({ url: `http://127.0.0.1:${port}/?preview_tok
 function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, startMs = 0, domain = "" } = {}) {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
-  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "medium", state: awake ? "ready" : "sleeping", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "4x8", state: awake ? "ready" : "sleeping", createdAt: 0 });
   for (const id of ["p1", "p2"]) store.insertProject({ id, url: `https://github.com/acme/${id}.git`, branch: null, title: id, createdAt: 0 });
   store.addProjectVm("p1", "vm1");
   store.setOpenCodePassword("p1", projectPassword);
@@ -774,7 +774,7 @@ describe("OpenCode gateway", () => {
   test("a wake needs the project's password, a POST, and a worktree on one of the project's VMs", async () => {
     const { gateway, calls, store } = setup({ awake: false });
     store.setCheckout("p1", "vm1", "/workspace/app");
-    store.insertVm({ id: "vm2", provider: "kubi", name: "vm2", size: "medium", state: "sleeping", createdAt: 0 });
+    store.insertVm({ id: "vm2", provider: "kubi", name: "vm2", size: "4x8", state: "sleeping", createdAt: 0 });
     const wake = async (path: string, init: RequestInit = { method: "POST", headers: { authorization: basic(projectPassword) } }) =>
       (await send(gateway, path, init)).status;
     expect(await wake("/opencode/p1/w/vm1/ab12cd34/vmbridge/wake", { method: "POST", headers: { authorization: basic("other-pass") } })).toBe(401);
@@ -1374,6 +1374,31 @@ describe("OpenCode gateway", () => {
       { "x-preview": previewHeader, authorization: basic(vmPassword) },
       { "x-preview": previewHeader },
     ]);
+  });
+
+  test("a kept server sends its preview's credential as it is at each request, as Agent37's follows a new key", async () => {
+    const seen: (string | undefined)[] = [];
+    let key = "old";
+    const upstream = new OpenCodeServer(
+      "vm1",
+      {
+        url: "http://127.0.0.1:1/",
+        headers: {
+          get "x-key"() {
+            return key;
+          },
+        },
+      },
+      vmPassword,
+      async (_url, headers) => {
+        seen.push(headers["x-key"]);
+        throw new Error("No real socket");
+      },
+    );
+    await upstream.socket("/api/socket").catch(() => {});
+    key = "new";
+    await upstream.socket("/api/socket").catch(() => {});
+    expect(seen).toEqual(["old", "new"]);
   });
 
   test("a VM that does not answer gets a fixed error naming nothing of the VM", async () => {

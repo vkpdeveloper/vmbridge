@@ -1,7 +1,40 @@
 import { describe, expect, test } from "bun:test";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
-import { instaboxError } from "../src/providers/index.ts";
+import { providerIds } from "@vmbridge/contracts";
+import { legacySizes } from "../src/db.ts";
+import { hasSize, instaboxError, providers, sizeOf } from "../src/providers/index.ts";
+import { providers as landingProviders } from "../../landing/lib/data.ts";
 import { retryNotFound } from "../src/providers/sdk.ts";
+
+describe("sizes", () => {
+  test("each provider lists its sizes smallest first, once each, with its default and every size an older version stored", () => {
+    for (const id of providerIds) {
+      const { sizes, defaultSize } = providers[id];
+      const ids = sizes.map((size) => size.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids).toContain(defaultSize);
+      const ordered = sizes.toSorted((a, b) => a.vcpus - b.vcpus || a.memoryGb - b.memoryGb);
+      expect(ids).toEqual(ordered.map((size) => size.id));
+      for (const size of Object.values(legacySizes[id] ?? {})) expect(hasSize(id, size)).toBe(true);
+    }
+  });
+
+  test("the landing site lists every size each provider offers, and its default", () => {
+    // The site leaves out Vast.ai's disk.
+    const label = (size: { label: string }) => size.label.replace(/, \d+ GB disk$/, "");
+    for (const site of landingProviders) {
+      const { sizes, defaultSize } = providers[site.id];
+      expect(site.sizes).toEqual(sizes.map(label));
+      expect(site.defaultSize).toBe(label(sizeOf(site.id, defaultSize)));
+    }
+  });
+
+  test("providers that need a disk size get one with every size", () => {
+    for (const id of ["agent37", "daytona", "vast"] as const) {
+      expect(providers[id].sizes.filter((size) => !size.diskGb)).toEqual([]);
+    }
+  });
+});
 
 describe("creating a boxd VM", () => {
   test("a cancelled create never starts another attempt", async () => {

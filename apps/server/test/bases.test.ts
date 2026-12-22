@@ -28,12 +28,16 @@ describe("choosing a base snapshot for a new VM", () => {
     expect(chooseBase(base, stamp, now)).toEqual({ from: "snap1", rebuild: false });
   });
 
-  test("creates the plain way and rebuilds when there is none, it is out of date, or it is a week old", () => {
+  test("creates the plain way and builds one when there is none", () => {
     const plain = { from: null, rebuild: true };
     expect(chooseBase(null, stamp, now)).toEqual(plain);
     expect(chooseBase({ ...base, snapshot: null }, stamp, now)).toEqual(plain);
-    expect(chooseBase(base, setupStamp("1.0.1"), now)).toEqual(plain);
-    expect(chooseBase({ ...base, createdAt: now - baseMaxAgeMs }, stamp, now)).toEqual(plain);
+  });
+
+  test("keeps using an out of date or week old snapshot while a new one builds", () => {
+    const previous = { from: "snap1", rebuild: true };
+    expect(chooseBase(base, setupStamp("1.0.1"), now)).toEqual(previous);
+    expect(chooseBase({ ...base, createdAt: now - baseMaxAgeMs }, stamp, now)).toEqual(previous);
   });
 });
 
@@ -94,7 +98,7 @@ describe("base snapshots", () => {
     expect(events.filter((event) => event.startsWith("snapshot"))).toHaveLength(1);
     const builder = /^snapshot (\S+) as snap1$/.exec(events.find((event) => event.startsWith("snapshot"))!)![1];
     expect(events).toContain(`destroy ${builder}`);
-    expect(store.base("boxd", "medium")).toMatchObject({ snapshot: "snap1", stamp, builder: null });
+    expect(store.base("boxd", "2x8")).toMatchObject({ snapshot: "snap1", stamp, builder: null });
 
     events.length = 0;
     await fleet.create();
@@ -118,19 +122,36 @@ describe("base snapshots", () => {
     expect(events[2]).toBe("snapshot sb2 as snap1");
   });
 
-  test("a new t3 version rebuilds, and the old snapshot is deleted once the new one is saved", async () => {
+  test("a new t3 version rebuilds while new VMs start from the old snapshot, which is deleted once the new one is saved", async () => {
     const { fleet, store, settings, events } = setup();
-    store.saveBase("boxd", "medium", { snapshot: "old", stamp, createdAt: Date.now() });
+    store.saveBase("boxd", "2x8", { snapshot: "old", stamp, createdAt: Date.now() });
     settings.set("t3Version", "1.0.1");
     await fleet.create();
+    expect(events[0]).toBe("create sb1 from old");
+    // The provider stays usable, and says it is updating.
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: expect.any(Number) });
     await fleet.bases.settled();
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
     expect(events.at(-1)).toBe("delete old");
-    expect(store.base("boxd", "medium")).toMatchObject({ snapshot: "snap1", stamp: setupStamp("1.0.1") });
+    expect(store.base("boxd", "2x8")).toMatchObject({ snapshot: "snap1", stamp: setupStamp("1.0.1") });
+  });
+
+  test("the hourly T3 check rebuilds an out of date snapshot without waiting for a new VM", async () => {
+    const { fleet, store, settings, events } = setup();
+    store.saveBase("boxd", "2x8", { snapshot: "old", stamp, createdAt: Date.now() });
+    await fleet.checkT3();
+    await fleet.bases.settled();
+    expect(events).toEqual([]);
+
+    settings.set("t3Version", "1.0.1");
+    await fleet.checkT3();
+    await until(() => fleet.setup("boxd").state === "ready" && store.base("boxd", "2x8")?.snapshot === "snap1");
+    expect(events).toContain("delete old");
   });
 
   test("a replaced snapshot the provider will not delete yet is deleted once the VMs made from it are", async () => {
     const { fleet, store, settings, driver, events } = setup();
-    store.saveBase("boxd", "medium", { snapshot: "old", stamp, createdAt: Date.now() });
+    store.saveBase("boxd", "2x8", { snapshot: "old", stamp, createdAt: Date.now() });
     const vm = await fleet.create();
     // E2B refuses while a VM made from the snapshot exists.
     let inUse = true;
@@ -151,7 +172,7 @@ describe("base snapshots", () => {
 
   test("a snapshot the provider no longer has falls back to a plain create and is replaced", async () => {
     const { fleet, store, driver, events } = setup();
-    store.saveBase("boxd", "medium", { snapshot: "gone", stamp, createdAt: Date.now() });
+    store.saveBase("boxd", "2x8", { snapshot: "gone", stamp, createdAt: Date.now() });
     const create = driver.create;
     const missing = new SandboxError("Snapshot not found.", { code: "not_found" });
     driver.create = async (input, from) => (from === "gone" ? Promise.reject(missing) : create(input, from));
@@ -159,12 +180,12 @@ describe("base snapshots", () => {
     expect(events).toContain(`create ${vm.sandboxId}`);
     await fleet.bases.settled();
     expect(events).toContain("delete gone");
-    expect(store.base("boxd", "medium")?.snapshot).toBe("snap1");
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
   });
 
   test("a full plan or another error creating from a snapshot leaves the snapshot alone", async () => {
     const { fleet, store, driver, events } = setup();
-    store.saveBase("boxd", "medium", { snapshot: "snap0", stamp, createdAt: Date.now() });
+    store.saveBase("boxd", "2x8", { snapshot: "snap0", stamp, createdAt: Date.now() });
     const create = driver.create;
     let refusal: Error = new SandboxError("Quota exceeded.", { code: "quota" });
     driver.create = async (input, from) => (from ? Promise.reject(refusal) : create(input, from));
@@ -175,28 +196,28 @@ describe("base snapshots", () => {
     await fleet.create();
     await fleet.bases.settled();
     expect(events).toEqual(["create sb1"]);
-    expect(store.base("boxd", "medium")?.snapshot).toBe("snap0");
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("snap0");
     expect(store.retiredSnapshots("boxd")).toEqual([]);
   });
 
   test("a build VM left by a restart is deleted before the next VM is created, so it cannot hold the last VM allowed", async () => {
     const { fleet, store, events } = setup();
-    store.saveBase("boxd", "medium", { builder: "stale" });
+    store.saveBase("boxd", "2x8", { builder: "stale" });
     await fleet.create();
     await fleet.bases.settled();
     expect(events[0]).toBe("destroy stale");
     expect(events[1]).toBe("create sb1");
-    expect(store.base("boxd", "medium")?.builder).toBeNull();
+    expect(store.base("boxd", "2x8")?.builder).toBeNull();
   });
 
   test("a build VM left on record is deleted on start, even for a removed provider, and a running build's is not", async () => {
     const { fleet, store, driver, events } = setup();
-    store.saveBase("e2b", "medium", { builder: "orphan" });
+    store.saveBase("e2b", "4x4", { builder: "orphan" });
     let release = () => {};
     const held = new Promise<void>((resolve) => (release = resolve));
     driver.snapshot = async () => (await held, "snap1");
     await fleet.create();
-    await until(() => store.base("boxd", "medium")?.builder != null);
+    await until(() => store.base("boxd", "2x8")?.builder != null);
     await fleet.resume();
     await until(() => events.includes("destroy orphan"));
     expect(store.builders("e2b")).toEqual([]);
@@ -207,11 +228,11 @@ describe("base snapshots", () => {
 
   test("removing a provider keeps a build VM it could not delete on record, so the next start deletes it", async () => {
     const { fleet, store, driver, events } = setup();
-    store.saveBase("boxd", "medium", { snapshot: "snap0", stamp, createdAt: Date.now(), builder: "stuck" });
+    store.saveBase("boxd", "2x8", { snapshot: "snap0", stamp, createdAt: Date.now(), builder: "stuck" });
     const destroy = driver.destroy;
     driver.destroy = async () => Promise.reject(new Error("Provider is down."));
     await fleet.bases.drop("boxd");
-    expect(store.base("boxd", "medium")).toEqual({ snapshot: null, stamp: null, createdAt: null, builder: "stuck" });
+    expect(store.base("boxd", "2x8")).toEqual({ snapshot: null, stamp: null, createdAt: null, builder: "stuck" });
     expect(events).toContain("delete snap0");
 
     driver.destroy = destroy;
@@ -239,7 +260,7 @@ describe("base snapshots", () => {
     // Two VMs, one build VM, and the build VM deleted after the failure.
     expect(events.filter((event) => event.startsWith("create"))).toHaveLength(3);
     expect(events.filter((event) => event.startsWith("destroy"))).toHaveLength(1);
-    expect(store.base("boxd", "medium")?.snapshot ?? null).toBeNull();
+    expect(store.base("boxd", "2x8")?.snapshot ?? null).toBeNull();
   });
 
   test("providers that cannot snapshot create the plain way and build nothing", async () => {
@@ -250,7 +271,7 @@ describe("base snapshots", () => {
     await fleet.create();
     await fleet.bases.settled();
     expect(events).toEqual(["create sb1"]);
-    expect(store.base("boxd", "medium")).toBeNull();
+    expect(store.base("boxd", "2x8")).toBeNull();
   });
 });
 
@@ -260,9 +281,9 @@ describe("setting up a provider", () => {
     fleet.prepareBase("boxd");
     expect(fleet.setup("boxd")).toEqual({ state: "building", startedAt: expect.any(Number) });
     await expect(fleet.create()).rejects.toBeInstanceOf(SettingUp);
-    await expect(fleet.create({ provider: "boxd", size: "large" })).rejects.toBeInstanceOf(SettingUp);
+    await expect(fleet.create({ provider: "boxd", size: "4x16" })).rejects.toBeInstanceOf(SettingUp);
     await fleet.bases.settled();
-    expect(fleet.setup("boxd")).toEqual({ state: "ready" });
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
     events.length = 0;
     await fleet.create();
     expect(events).toEqual(["create sb2 from snap1"]);
@@ -295,7 +316,7 @@ describe("setting up a provider", () => {
   test("while the default provider sets up, new VMs go to another added provider that is ready", async () => {
     const { fleet, store, settings } = setup();
     settings.set("providers", ["boxd", "e2b"]);
-    store.saveBase("e2b", "medium", { snapshot: "e2b-base", stamp, createdAt: Date.now() });
+    store.saveBase("e2b", "4x4", { snapshot: "e2b-base", stamp, createdAt: Date.now() });
     fleet.prepareBase("boxd");
     expect((await fleet.create()).provider).toBe("e2b");
     // A repository rule naming it falls back the same way.
@@ -325,8 +346,8 @@ describe("setting up a provider", () => {
     fleet.prepareBase("boxd", true);
     expect(fleet.setup("boxd").state).toBe("building");
     await fleet.bases.settled();
-    expect(fleet.setup("boxd")).toEqual({ state: "ready" });
-    expect(store.base("boxd", "medium")?.snapshot).toBe("snap1");
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
   });
 
   test("every build logs its start, and its end with the time taken or the reason it failed", async () => {
@@ -350,10 +371,10 @@ describe("setting up a provider", () => {
       error.mockRestore();
     }
     expect(logs).toEqual([
-      "[base boxd:medium] build started",
-      expect.stringMatching(/^\[base boxd:medium\] build failed after \d+ s: boxd refused the API key\. Enter a new one in Accounts\.$/),
-      "[base boxd:medium] build started",
-      expect.stringMatching(/^\[base boxd:medium\] ready in \d+ s$/),
+      "[base boxd:2x8] build started",
+      expect.stringMatching(/^\[base boxd:2x8\] build failed after \d+ s: boxd refused the API key\. Enter a new one in Accounts\.$/),
+      "[base boxd:2x8] build started",
+      expect.stringMatching(/^\[base boxd:2x8\] ready in \d+ s$/),
     ]);
   });
 
@@ -367,7 +388,7 @@ describe("setting up a provider", () => {
     try {
       fleet.prepareBase("boxd");
       // Fake timers stop `Bun.sleep`, so this waits on the event loop instead.
-      for (let i = 0; i < 200 && !store.base("boxd", "medium")?.builder; i++) await new Promise((resolve) => setImmediate(resolve));
+      for (let i = 0; i < 200 && !store.base("boxd", "2x8")?.builder; i++) await new Promise((resolve) => setImmediate(resolve));
       jest.advanceTimersByTime(baseSetupLimitMs);
     } finally {
       jest.useRealTimers();
@@ -375,19 +396,19 @@ describe("setting up a provider", () => {
     const builder = events.find((event) => event.startsWith("create"))!.slice("create ".length);
     expect(fleet.setup("boxd")).toEqual({ state: "failed", reason: "Setup took longer than 15 minutes." });
     await until(() => events.includes(`destroy ${builder}`));
-    expect(store.base("boxd", "medium")?.builder).toBeNull();
+    expect(store.base("boxd", "2x8")?.builder).toBeNull();
 
     driver.snapshot = snapshot;
     fleet.prepareBase("boxd", true);
     expect(fleet.setup("boxd").state).toBe("building");
     await fleet.bases.settled();
-    expect(store.base("boxd", "medium")).toMatchObject({ snapshot: "snap1", builder: null });
+    expect(store.base("boxd", "2x8")).toMatchObject({ snapshot: "snap1", builder: null });
 
     // The stuck call returns at last: its snapshot is too late to use and goes with the replaced ones.
     release();
     await until(() => store.retiredSnapshots("boxd").includes("snap2"));
-    expect(store.base("boxd", "medium")?.snapshot).toBe("snap1");
-    expect(fleet.setup("boxd")).toEqual({ state: "ready" });
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
   });
 
   test("removing a provider does not wait for a build that was given up", async () => {
@@ -396,7 +417,7 @@ describe("setting up a provider", () => {
     jest.useFakeTimers();
     try {
       fleet.prepareBase("boxd");
-      for (let i = 0; i < 200 && !store.base("boxd", "medium")?.builder; i++) await new Promise((resolve) => setImmediate(resolve));
+      for (let i = 0; i < 200 && !store.base("boxd", "2x8")?.builder; i++) await new Promise((resolve) => setImmediate(resolve));
       jest.advanceTimersByTime(baseSetupLimitMs);
     } finally {
       jest.useRealTimers();

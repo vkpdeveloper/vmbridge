@@ -47,7 +47,7 @@ function setup() {
       capabilities: { mcpModeLimitHeader: true, linkFence: true, linkThreadStream: true, peerLinkPairingCodes: true },
     };
     identities.set(vm, environment.environmentId);
-    store.insertVm({ id: vm, name: vm, provider: "aws", size: "medium", state: "ready", createdAt: backends.size });
+    store.insertVm({ id: vm, name: vm, provider: "aws", size: "instance", state: "ready", createdAt: backends.size });
     store.updateVm(vm, { sandboxId: vm });
     store.saveSnapshot(vm, "config", { environment });
     store.addProjectVm("shared", vm);

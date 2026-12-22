@@ -41,7 +41,7 @@ function setup() {
   let wait = Promise.resolve();
   const backends = new Map<string, Backend>();
   for (const id of ["home", "source", target]) {
-    store.insertVm({ id, name: id, provider: id === target ? "daytona" : "aws", size: "medium", state: "ready", createdAt: backends.size });
+    store.insertVm({ id, name: id, provider: id === target ? "daytona" : "aws", size: id === target ? "2x4" : "instance", state: "ready", createdAt: backends.size });
     store.updateVm(id, { sandboxId: id });
     store.saveSnapshot(id, "config", { environment: { environmentId: id, capabilities: { peerLinks: true } } });
     backends.set(id, {

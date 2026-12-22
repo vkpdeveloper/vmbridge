@@ -232,7 +232,7 @@ describe("the resume list", () => {
     const store = new Store(openDatabase(":memory:"), testEncryption);
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     for (const id of ["awake", "asleep"]) {
-      store.insertVm({ id, provider: "boat", name: id, size: "small", state: "ready", createdAt: 0 });
+      store.insertVm({ id, provider: "boat", name: id, size: "2x4", state: "ready", createdAt: 0 });
       store.addProjectVm("p1", id);
       store.setCheckout("p1", id, "/workspace/app");
     }
@@ -259,7 +259,7 @@ describe("the resume list", () => {
     // Not on GitHub, so no pull request is looked up.
     const project = { id: "p1", url: "https://example.com/acme/app.git", branch: null, title: "app", createdAt: 0 };
     store.insertProject(project);
-    store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "small", state: "ready", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "2x4", state: "ready", createdAt: 0 });
     store.addProjectVm("p1", "vm1");
     store.setCheckout("p1", "vm1", "/workspace/app");
     store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", name: "kept0001", branch: "opencode/kept0001", base: "main" }, Date.now() - 60_000);
@@ -289,7 +289,7 @@ describe("closing vmbridge opencode", () => {
     const db = openDatabase(":memory:");
     const store = new Store(db, testEncryption);
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
-    store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "small", state: "ready", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "2x4", state: "ready", createdAt: 0 });
     store.addProjectVm("p1", "vm1");
     store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", name: "ab12cd34", branch: "opencode/ab12cd34", base: "main" });
     const removal = Promise.withResolvers<{ removed: boolean }>();

@@ -34,8 +34,8 @@ const app = (extra: Wire = {}) => ({ id: "p1", title: "app", workspaceRoot: "/wo
  */
 async function setup(answer: (vmId: string, tag: string, payload: Wire) => unknown = () => ({})) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "ready", createdAt: 0 });
-  store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "medium", state: "ready", createdAt: 1 });
+  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "ready", createdAt: 0 });
+  store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "2x8", state: "ready", createdAt: 1 });
   store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
   for (const vmId of ["vm1", "vm2"]) {
     store.addProjectVm("p1", vmId);

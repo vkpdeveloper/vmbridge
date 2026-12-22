@@ -16,7 +16,7 @@ function setup() {
   const settings = new Settings(db);
   settings.set("providers", ["boxd", "railway"]);
   settings.set("defaultProvider", "boxd");
-  settings.set("vmSize", "medium");
+  settings.set("vmSizes", { boxd: "2x8" });
   const fleet = new Fleet(new Store(db, testEncryption), settings, new Secrets(db, testEncryption), { record: () => {} } as unknown as Traffic, {} as never, {} as never, openSocket);
   return { settings, fleet };
 }
@@ -24,25 +24,41 @@ function setup() {
 describe("where a new VM goes", () => {
   test("a repository rule picks the provider and size, matching any spelling of the repository", () => {
     const { settings, fleet } = setup();
-    settings.set("repoRules", [{ repo: "Acme/API", provider: "railway", size: "large" }]);
-    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "railway", size: "large" });
-    expect(fleet.placement("https://github.com/acme/web.git")).toEqual({ provider: "boxd", size: "medium" });
+    settings.set("repoRules", [{ repo: "Acme/API", provider: "railway", size: "8x16" }]);
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "railway", size: "8x16" });
+    expect(fleet.placement("https://github.com/acme/web.git")).toEqual({ provider: "boxd", size: "2x8" });
   });
 
   test("an unset rule field, or a provider removed since, falls back to the defaults", () => {
     const { settings, fleet } = setup();
     settings.set("repoRules", [{ repo: "acme/api", provider: "railway", size: null }]);
     settings.set("providers", ["boxd"]);
-    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "medium" });
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "2x8" });
   });
 
-  test("without a size setting, each provider's default applies, the closest it has to 2 vCPU and 8 GB", () => {
+  test("each provider has its own size for new VMs, and its default when none is set", () => {
     const { settings, fleet } = setup();
-    settings.set("vmSize", null);
     settings.set("providers", ["boxd", "boat"]);
-    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "medium" });
+    settings.set("vmSizes", { boxd: "8x32" });
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "8x32" });
     settings.set("defaultProvider", "boat");
-    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "small" });
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "2x4" });
+    settings.set("vmSizes", { boxd: "8x32", boat: "16x32" });
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "16x32" });
+  });
+
+  test("a rule's size the provider does not offer, as when the default provider changes, gives the provider's own size", () => {
+    const { settings, fleet } = setup();
+    settings.set("providers", ["boxd", "boat"]);
+    settings.set("repoRules", [{ repo: "acme/api", provider: null, size: "4x16" }]);
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "4x16" });
+    settings.set("defaultProvider", "boat");
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "2x4" });
+  });
+
+  test("a size the provider does not offer is refused", async () => {
+    const { fleet } = setup();
+    await expect(fleet.create({ provider: "boxd", size: "3x7" })).rejects.toThrow("boxd has no 3x7 size.");
   });
 
   test("a VM can only be created on an added provider", async () => {

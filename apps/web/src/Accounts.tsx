@@ -23,6 +23,10 @@ type AccountsTab = "provider" | "github" | "agents";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
+/** Listed first and marked as recommended, with a sign-up link through VM Bridge's referral. */
+const recommendedProvider: ProviderId = "instabox";
+const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
+
 
 export function Accounts({ overview }: { overview: Overview }) {
   const tabs: Tab<AccountsTab>[] = [
@@ -43,6 +47,7 @@ export function Accounts({ overview }: { overview: Overview }) {
 export function ProviderStatus({ provider }: { provider: ProviderInfo }) {
   const { setup } = provider;
   if (provider.added && setup.state === "building") return <SettingUp startedAt={setup.startedAt} />;
+  if (provider.added && setup.state === "ready" && setup.updatingSince) return "Updating snapshot";
   if (provider.added && setup.state === "failed") return "Setup failed";
   if (provider.problem) return <span className="text-destructive">Needs attention</span>;
   if (provider.isDefault) return "Default";
@@ -56,6 +61,12 @@ function SettingUp({ startedAt }: { startedAt: number }) {
   return <>Setting up, {elapsed(startedAt, now)}</>;
 }
 
+/** Ticks once a second while shown. */
+function UpdatingSnapshot({ startedAt }: { startedAt: number }) {
+  const now = useTick(1000);
+  return <>Updating snapshot, {elapsed(startedAt, now)}</>;
+}
+
 /** The base snapshot new VMs start from: shown once a provider is added, while it builds and after. */
 function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; busy: boolean; onRetry: () => void }) {
   const { setup } = provider;
@@ -65,6 +76,14 @@ function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; bu
       <p className="flex items-center gap-2 text-sm text-primary">
         {dot("bg-primary")}
         <SettingUp startedAt={setup.startedAt} />
+      </p>
+    );
+  }
+  if (setup.state === "ready" && setup.updatingSince) {
+    return (
+      <p className="flex items-center gap-2 text-sm text-primary" title="New VMs start from the previous snapshot until this one is done.">
+        {dot("bg-primary")}
+        <UpdatingSnapshot startedAt={setup.updatingSince} />
       </p>
     );
   }
@@ -102,7 +121,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   const added = overview.providers.map((provider) => provider.id).join();
   useEffect(() => {
     void load.run(async () => {
-      const providers = await api<ProviderInfo[]>("/providers");
+      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => Number(b.id === recommendedProvider) - Number(a.id === recommendedProvider));
       setList(providers);
       setChosen((current) => current ?? providers[0]?.id ?? null);
     });
@@ -135,7 +154,10 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
             <Field orientation="horizontal" className="items-center">
               <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
               <FieldContent>
-                <FieldTitle>{entry.label}</FieldTitle>
+                <FieldTitle>
+                  {entry.label}
+                  {entry.id === recommendedProvider && <Badge variant="secondary">Recommended</Badge>}
+                </FieldTitle>
                 <FieldDescription>
                   <ProviderStatus provider={entry} />
                 </FieldDescription>
@@ -325,6 +347,14 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
         <div className="flex flex-wrap gap-1.5">
           <Badge variant="secondary">{sleepModes[provider.features.sleep]}</Badge>
         </div>
+        {provider.id === "instabox" && !provider.added && (
+          <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">
+            <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer">
+              Sign up for Instabox
+              <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
+            </a>
+          </Button>
+        )}
         {provider.added && <ProviderSetup provider={provider} busy={save.busy} onRetry={() => void retry()} />}
         {provider.problem && <p className="break-words text-sm text-destructive">{provider.problem}</p>}
         <FieldGroup>

@@ -1,6 +1,6 @@
 import { SandboxError, type Preview, type SandboxBase } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
-import type { ProviderFeatures, ProviderField, ProviderId, SelectOption, SpotCapacity, VmSize } from "@vmbridge/contracts";
+import type { ProviderFeatures, ProviderField, ProviderId, SelectOption, SpotCapacity, VmShape, VmSize } from "@vmbridge/contracts";
 
 /** The provider-neutral sandbox handle: commands, files, background processes, previews. */
 export type Box = SandboxBase<unknown>;
@@ -33,7 +33,7 @@ export interface CreateVm {
   signal?: AbortSignal;
   /** VM Bridge's own VM ID, used as the provider key so a retried create finds the same sandbox. */
   key: string;
-  size: VmSize;
+  size: VmShape;
   labels: Record<string, string>;
   /** Ports VM Bridge needs reachable: T3's and OpenCode's. */
   ports: number[];
@@ -114,13 +114,29 @@ export interface Driver {
   reclaiming?(sandboxIds: string[]): Promise<Set<string>>;
 }
 
+/** A size of `vcpus` and `memoryGb`, with its usual ID and label. */
+export function shape(vcpus: number, memoryGb: number, more: Omit<Partial<VmShape>, "vcpus" | "memoryGb"> = {}): VmShape {
+  return { id: `${vcpus}x${memoryGb}`, label: `${vcpus} vCPU, ${memoryGb} GB`, vcpus, memoryGb, ...more };
+}
+
+/** A size's entry in a provider's own table, such as its machine type, from which the provider also lists its sizes. */
+export function bySize<T extends { size: VmShape }>(entries: T[], size: VmShape): T {
+  const entry = entries.find((candidate) => candidate.size.id === size.id);
+  if (!entry) throw new Error(`There is no ${size.label} machine on this provider.`);
+  return entry;
+}
+
 export interface ProviderDefinition {
   id: ProviderId;
   label: string;
   website: string;
   fields: ProviderField[];
   features: ProviderFeatures;
-  sizes: Record<VmSize, string>;
+  /**
+   * The machines it offers, smallest first. IDs are stored with each VM and base snapshot, so one leaves this list
+   * only with a migration that moves them to another.
+   */
+  sizes: VmShape[];
   /** The size new VMs get unless a setting or repository rule picks one: the closest to 2 vCPU and 8 GB. */
   defaultSize: VmSize;
   /** Its VMs have a desktop VM Bridge can stream to a watch link (see watch/). */

@@ -12,7 +12,7 @@ import {
 } from "@opencoredev/sandbox-sdk/provider";
 import { execLine } from "./boxd-web.ts";
 import { sdkDriver } from "./sdk.ts";
-import { required, type ProviderDefinition } from "./types.ts";
+import { required, shape, type ProviderDefinition } from "./types.ts";
 
 /**
  * Kubi (trykubi.com) over its HTTP API, as a sandbox-sdk provider, so the SDK builds the same `Box` on top. Kubi's own
@@ -564,8 +564,8 @@ export const kubiProvider: ProviderDefinition = {
     keepsMemory: false,
   },
   // Kubi sells one machine.
-  sizes: { small: "4 vCPU, 8 GB", medium: "4 vCPU, 8 GB", large: "4 vCPU, 8 GB" },
-  defaultSize: "medium",
+  sizes: [shape(4, 8)],
+  defaultSize: "4x8",
   screen: true,
 
   open(config) {

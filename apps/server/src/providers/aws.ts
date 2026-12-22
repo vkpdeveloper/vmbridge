@@ -827,9 +827,9 @@ export const awsProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: false,
   },
-  // VM Bridge does not size AWS VMs: each is the instance it claims.
-  sizes: { small: "Your instance", medium: "Your instance", large: "Your instance" },
-  defaultSize: "medium",
+  // VM Bridge does not size AWS VMs: each is the instance it claims. Its vCPUs count as one until it reports its own.
+  sizes: [{ id: "instance", label: "Your instance", vcpus: 1, memoryGb: 0 }],
+  defaultSize: "instance",
 
   open(config) {
     const provider = aws({

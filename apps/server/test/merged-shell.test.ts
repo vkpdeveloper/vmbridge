@@ -17,7 +17,7 @@ const traffic = { record: () => {} } as unknown as Traffic;
 /** vm1 holds project p1 and threads t1 and t2, vm2 a thread t3. Both last reported before VM Bridge started. */
 function setup() {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "medium", state: "ready", createdAt: 0 });
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
   store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
   store.addProjectVm("p1", "vm1");
   store.setCheckout("p1", "vm1", "/workspace/app");
