@@ -248,7 +248,7 @@ bun run compile        # dist/vmbridge
                     <strong>GitHub.</strong> A personal access token so agents can clone, push and open pull requests.
                   </>,
                   <>
-                    <strong>Agent sign-in.</strong> Set up Codex, Claude, OpenCode, Pi or Grok Build. You can also add Antigravity in Accounts after waking a VM.
+                    <strong>Agent sign-in.</strong> Set up Codex, Claude, OpenCode, Pi or Grok Build.
                   </>,
                 ]}
               />
@@ -256,7 +256,8 @@ bun run compile        # dist/vmbridge
                 Under <strong>Settings</strong>, <strong>VMs</strong> you choose the size for new VMs (by default each provider&apos;s own default,
                 listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Left on
                 Latest, VM Bridge checks for a new T3 release every hour and rebuilds its base snapshots, while new VMs keep starting from the previous
-                ones. Running VMs update once their threads stop, and sleeping ones when they wake. Under{" "}
+                ones. Running VMs update once their threads stop, and sleeping ones when they wake. When a new model needs a newer
+                Claude Code or Codex, VMs update that once their threads stop too. Under{" "}
                 <strong>Repositories</strong> you can send a repository to a given provider and VM size.
               </p>
             </Section>
@@ -442,7 +443,6 @@ bun run compile        # dist/vmbridge
                 head={["Sign-in", "Set on the VM as"]}
                 rows={[
                   ["Codex, signed in with ChatGPT", "auth.json in a private CODEX_HOME"],
-                  ["Antigravity, signed in with Google", "A separate T3 Antigravity profile"],
                   ["Claude account", <Code key="c">CLAUDE_CODE_OAUTH_TOKEN</Code>],
                   ["Claude auth token", <Code key="a">ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL</Code>],
                   ["OpenCode API key", <Code key="o">OPENCODE_API_KEY</Code>],
@@ -470,12 +470,6 @@ bun run compile        # dist/vmbridge
                 For a Pi API key, enter the built-in provider ID, such as <Code>openai</Code>. For Grok Build, use a key for the
                 Cursor SDK from an eligible account. T3 still calls this driver <Code>cursor</Code>. An xAI API key will not work here.
                 VM Bridge installs missing Pi and OpenCode CLIs and respects agents you explicitly disabled on a VM.
-              </p>
-              <p>
-                For Antigravity, wake a VM and choose <strong>Sign in with Google</strong> under <strong>Accounts</strong>.
-                T3 installs the runtime on an awake VM. Approve access in your browser and paste the code from the Antigravity page
-                into the dashboard within five minutes. Only connect VMs you trust. Every VM gets the selected Google sign-in,
-                including new VMs and sleeping VMs when they wake. Removing a sign-in here does not revoke access at Google.
               </p>
               <p>
                 Signing in with your Claude account makes the same one-year token as <Code>claude setup-token</Code>. Approve on claude.ai, then

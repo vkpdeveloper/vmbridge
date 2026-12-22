@@ -12,8 +12,6 @@ import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts"
 import type { Traffic } from "../traffic.ts";
 import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import type { Stats } from "../vm/stats.ts";
-import { antigravityInstance } from "../vm/runtime.ts";
-import { configureAntigravity, loginInstance } from "../agent-auth/antigravity.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
@@ -103,6 +101,9 @@ const connectSaveMs = 5 * 60_000;
 /** A stored attachment's ID (T3's `ATTACHMENT_ID_PATTERN`): its thread's segment, a UUID, and maybe an extension. */
 const attachmentSegment = /^([a-z0-9_]+(?:-[a-z0-9_]+)*)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-[a-z0-9]{1,10})?$/i;
 
+/** When a VM's T3 last checked an agent. */
+const checkedAt = (entry: ProviderEntry) => Date.parse(str(entry.checkedAt) ?? "") || 0;
+
 const attachmentThreadSegment = (threadId: string) =>
   threadId
     .trim()
@@ -139,12 +140,9 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly shells = new Map<string, Shell>();
   /** Held commands a VM accepted, by command ID, with the sequence its shell shows them at. */
   private readonly answered = new Map<string, number>();
-  /** One ordered replay per thread and connection. A new connection retries any unsent commands. */
-  private readonly replaying = new WeakMap<Backend, Map<string, Promise<boolean>>>();
-  /** A stop covers only messages already queued on its thread when it was sent. */
-  private readonly stopping = new Map<Promise<void>, Set<string>>();
+  /** VMs being sent their held commands, so each gets them one at a time and in order. */
+  private readonly replaying = new Map<string, Promise<void>>();
   private readonly configs: Map<string, ServerConfig>;
-  private readonly antigravitySetup = new WeakMap<Backend, Promise<boolean>>();
   private readonly schedules: Map<string, ScheduledTasks>;
   private readonly scheduledStarts = new Map<string, { at: number; failures: number; running: boolean }>();
   private readonly setupProgress = new Map<string, Wire>();
@@ -175,6 +173,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly agentUpdates = new Map<string, Wire>();
   /** VMs an agent update woke, so they go back to sleep after it, even when updates overlap. */
   private readonly wokenForUpdate = new Set<string>();
+  /** The release `updateForModels` last installed or tried to, by VM and agent instance, so each is tried once. */
+  private readonly triedReleases = new Map<string, string>();
   /** Threads a VM reported that belong to another VM, logged once each. */
   private readonly refusedClaims = new Set<string>();
   /** The merged shell as last built, with what it was built from (see `shell`). */
@@ -338,24 +338,26 @@ export class Hub extends EventEmitter<HubEvents> {
       }
       this.emit("scheduledTasks");
     });
-    // The config stream reports the new instance and models. Other agents can work during installation.
-    const google = Boolean(this.settings.get("agentProfiles").antigravity);
-    const instances = config.providers?.filter((entry) => entry.driver === "antigravity").map((entry) => entry.instanceId) ?? [];
-    if (google || instances.includes(antigravityInstance)) {
-      const setup = configureAntigravity(backend, google, instances).then(() => {
-        this.antigravitySetup.delete(backend);
-        return true;
-      }, () => {
-        if (backend.open) this.traffic.record({ kind: "system", operation: "configure Antigravity", vmId, status: "error" });
-        // Keep the failure for this connection, including requests arriving after setup finished.
-        return false;
-      });
-      this.antigravitySetup.set(backend, setup);
-    }
     // A VM may have slept through agent releases. T3 checks for them when its agents refresh
-    // and reports the result on the config stream above.
-    void backend.call("server.refreshProviders", { omitProviders: true }, 5 * 60_000).catch(() => {});
+    // and reports the result on the config stream above. New models come first: a plain refresh
+    // fetches T3's model list in the background, so it would still report the old one.
+    void this.refreshModels(backend).then(() => backend.call("server.refreshProviders", { omitProviders: true }, 5 * 60_000).catch(() => {}));
     this.emit("config");
+  }
+
+  /** Has T3 on a VM fetch its model list again, as opening its model picker does. The config stream carries what changed. */
+  private async refreshModels(backend: Backend) {
+    await backend.call("server.refreshProviders", { modelCatalogOnly: true }, 5 * 60_000).catch(() => {});
+  }
+
+  /** Hourly, so a VM that stays awake lists new models too. Sleeping ones look as they wake. */
+  async checkModels() {
+    await Promise.all(
+      this.fleet.connected().map(async (vmId) => {
+        const backend = this.fleet.backend(vmId);
+        if (backend) await this.refreshModels(backend);
+      }),
+    );
   }
 
   private applyShell(vmId: string, item: ShellItem) {
@@ -551,8 +553,6 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   private forget(vmId: string) {
     this.previewProfiles.forget(vmId);
-    const logins = this.settings.get("temporaryLogins");
-    if (logins.some((item) => item.vmId === vmId)) this.settings.set("temporaryLogins", logins.filter((item) => item.vmId !== vmId));
     this.reported.delete(vmId);
     this.shells.delete(vmId);
     this.clientRows.delete(vmId);
@@ -593,7 +593,7 @@ export class Hub extends EventEmitter<HubEvents> {
       // An away VM comes back by itself. A failed wake shows in the thread, and the next message tries again.
       if (!this.fleet.machineAway(vm.id)) void this.fleet.ensure(vm.id).catch(() => {});
     }
-    void this.replayHeld(vm.id, threadId);
+    void this.replayHeld(vm.id);
     return this.sequence;
   }
 
@@ -614,82 +614,29 @@ export class Hub extends EventEmitter<HubEvents> {
     return (state === "sleeping" || state === "starting") && this.fleet.refusal() === null;
   }
 
-  /** On wake start all threads. A later command only waits for its own thread. */
-  private async replayHeld(vmId: string, threadId?: string): Promise<boolean> {
-    const backend = this.fleet.backend(vmId);
-    if (!backend) return true;
-    if (threadId === undefined) {
-      const threads = new Set(this.store.heldCommands(vmId).map(({ payload }) => String(payload.threadId)));
-      return (await Promise.all(Array.from(threads, (id) => this.replayHeld(vmId, id)))).every(Boolean);
-    }
-    const threads = this.replaying.get(backend) ?? new Map<string, Promise<boolean>>();
-    const running = threads.get(threadId);
+  /**
+   * Sends held commands to a connected VM, one at a time and in the order they were given. A command the VM rejects
+   * is dropped, so the thread shows the VM's own state again. One the VM accepted stays laid over its shell until
+   * the shell shows it, so the thread does not flicker back in between. One that did not get an answer (the socket
+   * dropped, a timeout) stays, with those after it, for the next try. Resolves once none is left to send.
+   */
+  private replayHeld(vmId: string) {
+    const running = this.replaying.get(vmId);
     if (running) return running;
-    this.replaying.set(backend, threads);
-    const replay = this.sendHeld(vmId, threadId, backend).finally(() => threads.delete(threadId));
-    threads.set(threadId, replay);
+    const replay = this.sendHeld(vmId).finally(() => this.replaying.delete(vmId));
+    this.replaying.set(vmId, replay);
     return replay;
   }
 
-  private agentReady(vmId: string, backend: Backend, payload: Wire, preceding?: ReturnType<Store["heldCommands"]>) {
-    const setup = this.antigravitySetup.get(backend);
-    if (!setup) return true;
-    const selection = payload.modelSelection as Wire | undefined;
-    let id = selection?.instanceId ?? payload.providerInstanceId;
-    if (id == null && payload.type === "message.dispatch") {
-      // A later picker change is already visible to clients, but cannot affect an earlier send.
-      const thread = preceding
-        ? threadsOf(this.withHeld(vmId, preceding)).find((row) => row.id === payload.threadId)
-        : this.threadIndex.get(vmId)?.get(String(payload.threadId));
-      id = thread?.providerInstanceId;
-    }
-    return id === antigravityInstance ? setup : true;
-  }
-
-  beginForceStop(vmId: string, threadId: string) {
-    const ids = new Set(this.store.heldCommands(vmId)
-      .filter(({ id, payload }) => payload.threadId === threadId && payload.type === "message.dispatch" && !this.answered.has(id))
-      .map(({ id }) => id));
-    if (!ids.size) return;
-    const stop = Promise.withResolvers<void>();
-    this.stopping.set(stop.promise, ids);
-    return (outcome: "stopped" | "not stopped" | "unknown") => {
-      if (!this.stopping.delete(stop.promise)) return;
-      stop.resolve();
-      if (outcome === "not stopped") return;
-      // A lost reply can mean T3 already stopped the thread. Never replay those messages on reconnect.
-      this.store.db.transaction(() => {
-        for (const id of ids) this.store.dropHeldCommand(id);
-      });
-      for (const id of ids) this.answered.delete(id);
-      if (outcome === "unknown") {
-        this.traffic.record({ kind: "system", operation: "force stop", vmId, status: "error", reason: "no confirmation from T3, cancelled queued messages for this thread" });
-      }
-      this.emit("wake", vmId);
-      // Failed setup may have ended the replay just before the stop removed its blocker.
-      const backend = this.fleet.backend(vmId);
-      const running = backend && this.replaying.get(backend)?.get(threadId);
-      if (!running) void this.replayHeld(vmId, threadId);
-      else void running.then((sent) => {
-        if (!sent && this.fleet.backend(vmId) === backend) void this.replayHeld(vmId, threadId);
-      });
-    };
-  }
-
-  /** Accepted commands stay overlaid until T3 echoes them. Unanswered commands stay queued for retry. */
-  private async sendHeld(vmId: string, threadId: string, backend: Backend) {
+  private async sendHeld(vmId: string) {
     while (true) {
-      const commands = this.store.heldCommands(vmId).filter((row) => row.payload.threadId === threadId);
-      const index = commands.findIndex((row) => !this.answered.has(row.id));
-      const held = commands[index];
-      if (!held) return true;
-      const ready = await this.agentReady(vmId, backend, held.payload, commands.slice(0, index));
-      if (this.fleet.backend(vmId) !== backend) return false;
+      const backend = this.fleet.backend(vmId);
+      const held = this.store.heldCommands(vmId).find((row) => !this.answered.has(row.id));
+      if (!backend || !held) return;
+      const threadId = str(held.payload.threadId);
       const isMessage = held.payload.type === "message.dispatch";
-      if (isMessage && !this.store.hasHeldCommand(held.id)) continue;
-      if (!ready) return false;
       // As a message sent now would fail after a setting refused for its thread (see `afterHeld`).
-      if (isMessage && this.refusedSettings.delete(threadId)) {
+      if (isMessage && threadId && this.refusedSettings.delete(threadId)) {
         this.store.dropHeldCommand(held.id);
         this.traffic.record({ kind: "system", operation: "replay message.dispatch", vmId, status: "error", reason: "the VM refused a change to the thread's settings sent before it, so it was dropped" });
         continue;
@@ -697,15 +644,9 @@ export class Hub extends EventEmitter<HubEvents> {
       let reason = "";
       // A held message's files go to the VM first, as they would have when it was sent.
       const payload = isMessage ? await this.attachments.handOver(held.payload, vmId, backend).catch((error: unknown) => ((reason = message(error)), null)) : held.payload;
-      if (isMessage) {
-        // A stop may have arrived or completed while the upload was running.
-        for (const [stop, ids] of this.stopping) if (ids.has(held.id)) await stop;
-        if (this.fleet.backend(vmId) !== backend) return false;
-        if (!this.store.hasHeldCommand(held.id)) continue;
-      }
       if (!payload) {
         this.traffic.record({ kind: "system", operation: "replay message.dispatch", vmId, status: "error", reason: `its files could not be sent, tried again later: ${reason}` });
-        return false;
+        return;
       }
       const outcome = await backend.call<{ sequence?: number }>("orchestration.dispatchCommand", payload).then(
         (result) => result?.sequence ?? 0,
@@ -714,15 +655,13 @@ export class Hub extends EventEmitter<HubEvents> {
           return error instanceof T3Rejected ? ("rejected" as const) : ("unanswered" as const);
         },
       );
-      // A stop can also succeed while T3 is answering the dispatch.
-      if (isMessage && !this.store.hasHeldCommand(held.id)) continue;
       const replayed = `replay ${String(held.payload.type)}`;
       if (typeof outcome === "number") this.traffic.record({ kind: "system", operation: replayed, vmId, status: "ok" });
       else {
         const what = outcome === "rejected" ? "the VM refused it, so it was dropped" : "no answer from the VM, tried again later";
         this.traffic.record({ kind: "system", operation: replayed, vmId, status: "error", reason: `${what}: ${reason}` });
       }
-      if (outcome === "unanswered") return false;
+      if (outcome === "unanswered") return;
       this.noteSetting(held.payload, outcome === "rejected");
       if (outcome === "rejected") this.store.dropHeldCommand(held.id);
       else this.answered.set(held.id, outcome);
@@ -735,17 +674,15 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /**
-   * Waits for earlier commands on this thread. Fails when a setting held for the thread a message goes to was
+   * Waits until a connected VM has been sent the commands VM Bridge holds for it, so a command sent after them reaches
+   * it after them, as it would reach T3 after them. Fails when a setting held for the thread a message goes to was
    * refused, in this replay or an earlier one: T3 clients send those settings just before a message and stop when one
    * fails, so the message would otherwise run with the setting the user moved away from. Only that message fails.
    */
   async afterHeld(vmId: string, payload: Wire, signal?: AbortSignal) {
-    const threadId = str(payload.threadId);
-    const backend = this.fleet.backend(vmId);
-    const replayed = !threadId || await this.replayHeld(vmId, threadId);
-    if (backend && !(await this.agentReady(vmId, backend, payload))) throw new Error("Antigravity setup failed. Reconnect the VM and try again.");
+    await this.replayHeld(vmId);
     signal?.throwIfAborted();
-    if (!replayed) throw new Error("An earlier command is still queued. Reconnect the VM and try again.");
+    const threadId = str(payload.threadId);
     if (payload.type !== "message.dispatch" || !threadId || !this.refusedSettings.delete(threadId)) return;
     throw new Error("This thread's VM refused the change to its settings, so the message was not sent. Check them and send it again.");
   }
@@ -776,19 +713,13 @@ export class Hub extends EventEmitter<HubEvents> {
     return dropped;
   }
 
-  private withHeld(vmId: string, commands: ReturnType<Store["heldCommands"]>) {
+  /** Lays a VM's held commands over what it last reported, into the shell clients see. */
+  private overlay(vmId: string) {
     const reported = this.reported.get(vmId);
     if (!reported) return undefined;
     // A copy: applying a command replaces the thread lists and rows, and leaves the reported ones as they are.
     const shell = { ...reported };
-    for (const held of commands) applyHeldCommand(shell, held.payload, new Date(held.createdAt).toISOString());
-    return shell;
-  }
-
-  /** Lays a VM's held commands over what it last reported, into the shell clients see. */
-  private overlay(vmId: string) {
-    const shell = this.withHeld(vmId, this.store.heldCommands(vmId));
-    if (!shell) return;
+    for (const held of this.store.heldCommands(vmId)) applyHeldCommand(shell, held.payload, new Date(held.createdAt).toISOString());
     this.shells.set(vmId, shell);
     // Index only the reporting VM, after held changes. A delete can also remove its side chats.
     const rows = new Map<string, Row>();
@@ -1133,19 +1064,21 @@ export class Hub extends EventEmitter<HubEvents> {
     }
   }
 
-  /** Agents across the fleet, preferring what a connected VM (or the given one) reports. */
+  /**
+   * Agents across the fleet, preferring what a connected VM (or the given one) reports, then the latest report: a VM
+   * asleep for days does not know the models released since.
+   */
   agents(preferredVm?: string): AgentReport[] {
     const byId = new Map<string, { vmId: string | null; entry: ProviderEntry }>();
-    const google = this.settings.get("agentProfiles").antigravity;
     const rank = (vmId: string) => (vmId === preferredVm ? 2 : this.fleet.backend(vmId) ? 1 : 0);
     const entries = [...this.configs].sort(([a], [b]) => rank(a) - rank(b));
     for (const [vmId, config] of entries) {
       for (const entry of config.providers ?? []) {
-        if (entry.driver === "antigravity" && (loginInstance(entry.instanceId) || (entry.instanceId === antigravityInstance && !google))) continue;
+        const other = byId.get(entry.instanceId);
+        if (other?.vmId && rank(other.vmId) === rank(vmId) && checkedAt(other.entry) > checkedAt(entry)) continue;
         byId.set(entry.instanceId, { vmId, entry });
       }
     }
-    if (byId.has(antigravityInstance) && !byId.get("antigravity")?.entry.enabled) byId.delete("antigravity");
     for (const driver of defaultAgents) if (!byId.has(driver)) byId.set(driver, { vmId: null, entry: pendingAgent(driver) });
     const preferences = this.settings.get("agentPreferences");
     const added = this.settings.get("providers");
@@ -1177,14 +1110,31 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /**
-   * Runs T3's own agent update on every VM that reported the agent out of date. A sleeping VM is
+   * Updates the agents on an idle awake VM that are too old for a model T3 now offers, such as a new Claude model that
+   * needs a newer Claude Code. T3 lists the model once it is done. Other agent releases wait for someone to ask.
+   */
+  private updateForModels(vmId: string) {
+    const preferences = this.settings.get("agentPreferences");
+    for (const { instanceId, driver, enabled, updateRequiredModels, versionAdvisory } of this.configs.get(vmId)?.providers ?? []) {
+      if (!enabled || preferences[instanceId]?.enabled === false || !Array.isArray(updateRequiredModels) || !updateRequiredModels.length) continue;
+      if (!this.outdated(instanceId).some((outdated) => outdated.vmId === vmId) || this.agentUpdates.get(instanceId)?.status === "running") continue;
+      const key = `${vmId} ${instanceId}`;
+      const release = str((versionAdvisory as Wire).latestVersion);
+      if (!release || this.triedReleases.get(key) === release) continue;
+      this.triedReleases.set(key, release);
+      void this.updateAgent({ provider: driver, instanceId }, vmId).catch(() => {});
+    }
+  }
+
+  /**
+   * Runs T3's own agent update on every VM that reported the agent out of date, or only on `onlyVm`. A sleeping VM is
    * woken for it and put back to sleep once its update is done.
    */
-  async updateAgent(input: Wire) {
+  async updateAgent(input: Wire, onlyVm?: string) {
     const instanceId = str(input.instanceId) ?? str(input.provider);
     if (!instanceId) throw new Error("Name the agent to update.");
     if (this.agentUpdates.get(instanceId)?.status === "running") throw new Error("An update is already running for this agent.");
-    const targets = this.outdated(instanceId).map(({ vmId }) => vmId);
+    const targets = this.outdated(instanceId).flatMap(({ vmId }) => (!onlyVm || vmId === onlyVm ? [vmId] : []));
     const startedAt = new Date().toISOString();
     const state = (status: string, message: string) => {
       this.agentUpdates.set(instanceId, { status, startedAt, finishedAt: status === "running" ? null : new Date().toISOString(), message, output: null });
@@ -1225,7 +1175,7 @@ export class Hub extends EventEmitter<HubEvents> {
       state("failed", failures.join("; "));
       throw new Error(failures.join("; "));
     }
-    state(targets.length ? "succeeded" : "unchanged", targets.length ? "Updated on every VM" : "Every VM is up to date");
+    state(targets.length ? "succeeded" : "unchanged", targets.length ? (onlyVm ? "Updated on 1 VM" : "Updated on every VM") : "Every VM is up to date");
     return this.agents();
   }
 
@@ -2035,7 +1985,9 @@ export class Hub extends EventEmitter<HubEvents> {
         continue;
       }
       this.setBusy(vmId, false);
-      if (now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) continue;
+      this.updateForModels(vmId);
+      // An update holds the VM awake until it is done.
+      if (this.fleet.leased(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) continue;
       this.traffic.record({ kind: "system", operation: `Idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId });
       await this.sleepVm(vmId, shell);
     }

@@ -46,8 +46,6 @@ interface SettingValues {
   agentFeedback: AgentFeedbackMode;
   /** The sign-in profile each agent uses on every VM (see agent-auth/profiles.ts). */
   agentProfiles: Partial<Record<AgentKind, string>>;
-  /** IDs only. A temporary Google token can outlive its T3 instance and the process that created it. */
-  temporaryLogins: { vmId: string; id: string }[];
   /** Agents whose global instructions file on this machine every VM gets. */
   instructionSync: Partial<Record<AgentKind, boolean>>;
   /** Every skill in this machine's skill folders is installed, and removed when its folder goes. */
@@ -113,7 +111,6 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   t3Settings: () => ({}),
   agentFeedback: () => "off",
   agentProfiles: () => ({}),
-  temporaryLogins: () => [],
   instructionSync: () => ({}),
   syncLocalSkills: () => false,
   fallbackConfig: () => null,

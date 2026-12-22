@@ -8,12 +8,6 @@ import { opencodeConfigPath, screenToolsFiles, screenToolsSetup, type ScreenTool
 export const root = "/workspace/.vmbridge";
 export const t3Port = 3773;
 export const t3DataDir = `${root}/t3`;
-/** T3 keys each private Antigravity CLI profile by the SHA-256 of the instance ID. */
-export const antigravityInstance = "vmbridge-antigravity";
-const antigravityDir = (id: string) => `${t3DataDir}/userdata/providers/antigravity/${createHash("sha256").update(id).digest("hex")}`;
-export const antigravityTokenPath = (id: string) => `${antigravityDir(id)}/antigravity-acp/antigravity-oauth-token`;
-/** T3 copies the credential into a separate home for quota probes. */
-export const antigravityUsageTokenPath = (id: string) => `${antigravityDir(id)}/usage-home/.gemini/antigravity-cli/antigravity-oauth-token`;
 /** VM Bridge clones each project's repository here. */
 export const checkoutRoot = "/workspace";
 
@@ -538,10 +532,6 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
   if (github) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
   // Older versions kept the GitHub token in `github` too.
   const removed = [`${root}/github`, ...(github ? [] : [gitCredentialsPath]), ...(codexAuthJson ? [] : [codexAuthPath])];
-  const google = antigravityTokenPath(antigravityInstance);
-  if (credentials.antigravityToken) files[google] = credentials.antigravityToken;
-  else removed.push(google);
-  removed.push(antigravityUsageTokenPath(antigravityInstance));
   const pi = credentials.pi;
   if (pi && pi !== "vm") files[`${piDir}/auth.json`] = JSON.stringify({ [pi.provider]: { type: "api_key", key: pi.key } });
   else removed.push(`${piDir}/auth.json`);

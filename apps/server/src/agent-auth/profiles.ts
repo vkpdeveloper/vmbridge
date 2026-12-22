@@ -43,7 +43,6 @@ export interface AgentSecrets {
   opencodeOnVm?: boolean;
   pi?: { provider: string; key: string } | "vm";
   grokApiKey?: string;
-  antigravityToken?: string;
 }
 
 export type TokenInput =
@@ -231,14 +230,6 @@ export class AgentAuth {
     });
   }
 
-  saveAntigravity(name: string, token: string) {
-    const label = name || "Google account";
-    return this.save({
-      id: this.newId("antigravity", label), agent: "antigravity", method: "google",
-      name: label, detail: null, createdAt: Date.now(), error: null, token,
-    });
-  }
-
   use(id: string) {
     const profile = this.read(id);
     this.settings.set("agentProfiles", { ...this.settings.get("agentProfiles"), [profile.agent]: profile.id });
@@ -269,7 +260,6 @@ export class AgentAuth {
       secrets.anthropicAuthToken = claude.token;
       secrets.anthropicBaseUrl = claude.baseUrl;
     }
-    if (inUse.antigravity) secrets.antigravityToken = this.find(inUse.antigravity)?.token;
     const opencode = inUse.opencode ? this.find(inUse.opencode) : undefined;
     if (opencode?.method === "vm") secrets.opencodeOnVm = true;
     else if (opencode) secrets.opencodeApiKey = opencode.token;

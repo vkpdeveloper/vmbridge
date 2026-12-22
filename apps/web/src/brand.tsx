@@ -2,7 +2,6 @@ import type { AgentKind, ProjectIcon as ProjectIconInfo, ProjectIconColor, Provi
 import { cn } from "@/lib/utils";
 import pi from "./assets/agents/pi.svg";
 import grok from "./assets/agents/grok.svg";
-import antigravity from "./assets/agents/antigravity.svg";
 import claude from "./assets/agents/claude.svg";
 import codex from "./assets/agents/codex.svg";
 import opencode from "./assets/agents/opencode.svg";
@@ -63,7 +62,6 @@ export function ProviderLogo({ id, className }: { id: ProviderId | string; class
 const agentLogos: Record<AgentKind, { src: string; tile: string; inset: string }> = {
   pi: { src: pi, tile: "bg-black", inset: "p-[15%]" },
   grok: { src: grok, tile: "bg-black", inset: "p-[15%]" },
-  antigravity: { src: antigravity, tile: "bg-black", inset: "p-[14%]" },
   codex: { src: codex, tile: "bg-black", inset: "p-[18%]" },
   claude: { src: claude, tile: "bg-[#262624]", inset: "p-[20%]" },
   opencode: { src: opencode, tile: "bg-black", inset: "" },

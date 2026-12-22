@@ -93,20 +93,6 @@ describe("agent sign-in profiles", () => {
     expect(auth.list()).toEqual([]);
   });
 
-  test("Antigravity encrypts Google profiles, switches accounts and drops the last sign-in", async () => {
-    const { auth, db } = setup();
-    const first = auth.saveAntigravity("Personal", "one-secret");
-    const second = auth.saveAntigravity("Work", "two-secret");
-    expect(stored(db, first.id).profile).not.toContain("one-secret");
-    expect(JSON.stringify(auth.list())).not.toContain("-secret");
-    expect(await auth.vmSecrets()).toEqual({ antigravityToken: "one-secret" });
-    auth.use(second.id);
-    expect(await auth.vmSecrets()).toEqual({ antigravityToken: "two-secret" });
-    auth.remove(second.id);
-    auth.remove(first.id);
-    expect(await auth.vmSecrets()).toEqual({});
-  });
-
   test("keeps tokens encrypted and never lists them", async () => {
     const { db, auth } = setup();
     fakeFetch(() => Response.json({ data: [] }));

@@ -16,7 +16,6 @@ import {
   type BoatOutcome,
 } from "@vmbridge/contracts";
 import { analyticsReport } from "./analytics.ts";
-import { AntigravityLogins } from "./agent-auth/antigravity.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
 import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
@@ -143,20 +142,9 @@ function timeRange(request: Request) {
 export class Admin {
   /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
   private installing = false;
-  private readonly google: AntigravityLogins;
   private installError: string | null = null;
 
-  constructor(private readonly deps: AdminDeps) {
-    this.google = new AntigravityLogins(deps.settings);
-    deps.fleet.on("awake", (vmId) => {
-      const providers = deps.hub.nativeConfig(vmId)?.providers ?? [];
-      this.google.retryCleanup(vmId, deps.fleet, providers.filter((p) => p.driver === "antigravity").map((p) => p.instanceId));
-    });
-  }
-
-  closeLogins(timeoutMs: number) {
-    return this.google.closeAll(timeoutMs);
-  }
+  constructor(private readonly deps: AdminDeps) {}
 
   async fetch(request: Request, origin: RequestOrigin): Promise<Response> {
     const path = new URL(request.url).pathname.slice("/admin/api".length);
@@ -535,16 +523,6 @@ export class Admin {
     if (section === "agents" && id && !action && method === "DELETE") {
       agents.remove(id);
       return json({ ok: true });
-    }
-    if (path === "/antigravity-login" && method === "POST") return json(await this.google.start(fleet));
-    if (section === "antigravity-login" && id && method === "DELETE") {
-      await this.google.cancel(id);
-      return json({ ok: true });
-    }
-    if (section === "antigravity-login" && id && method === "POST") {
-      const input = await body(request);
-      const name = input.name === undefined ? "" : text(input.name, "The name");
-      return json(agents.saveAntigravity(name, await this.google.finish(fleet, id, text(input.code, "The code"))));
     }
     if (path === "/claude-login" && method === "POST") return json(agents.startClaudeLogin());
     if (section === "claude-login" && id && method === "POST") {

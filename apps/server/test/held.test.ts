@@ -10,7 +10,6 @@ import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected, type Backend } from "../src/vm/backend.ts";
-import { antigravityInstance } from "../src/vm/runtime.ts";
 import { testEncryption } from "./key.ts";
 
 /** No resource readings: placement goes by thread counts and size labels alone. */
@@ -66,25 +65,18 @@ function setup() {
  * Connects vm1 with a T3 server whose dispatch answers wait for the test, and whose shell stream the test drives.
  * Its first shell is `thread` at sequence 10.
  */
-async function connect({ fleet, backends, thread, hub }: ReturnType<typeof setup>, install?: Promise<boolean>) {
-  if (install) hub.settings.set("agentProfiles", { antigravity: "work" });
+async function connect({ fleet, backends, thread }: ReturnType<typeof setup>) {
   const dispatched: { payload: Wire; answer: (sequence: number) => void; reject: (error: Error) => void }[] = [];
   /** Commands forwarded to the VM as they are, such as messages, answered at once. */
   const forwarded: Wire[] = [];
   let shellStream: (frame: unknown) => void = () => {};
   const backend = {
     call: (tag: string, payload: Wire) => {
-      if (tag === "server.getConfig") return Promise.resolve({
-        environment: { orchestrationProtocolVersion: 2 },
-        providers: install ? [{ instanceId: antigravityInstance, driver: "antigravity" }] : [],
-      });
+      if (tag === "server.getConfig") return Promise.resolve({ environment: { orchestrationProtocolVersion: 2 } });
       if (tag !== "orchestration.dispatchCommand") return Promise.resolve(null);
       return new Promise((resolve, reject) => dispatched.push({ payload, answer: (sequence) => resolve({ sequence }), reject }));
     },
     request: (tag: string, payload: Wire, handler: (frame: unknown) => void) => {
-      if (tag === "provider.install.subscribe" && install) void install.then((ok) => handler(ok
-        ? { _tag: "Chunk", values: [{ installedVersion: "1.5.30" }] }
-        : { _tag: "Exit" }));
       if (tag === "orchestration.subscribeShell") shellStream = handler;
       if (tag === "orchestration.dispatchCommand") {
         forwarded.push(payload);
@@ -106,122 +98,6 @@ async function connect({ fleet, backends, thread, hub }: ReturnType<typeof setup
 const settledOverride = (hub: Hub) => hub.shell().threads?.find((row) => row.id === "t1")?.settledOverride;
 
 describe("thread commands while the VM is away", () => {
-  test("a later model change cannot bypass setup for an earlier message", async () => {
-    const context = setup();
-    context.thread.providerInstanceId = antigravityInstance;
-    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "First" });
-    await context.dispatch({ type: "thread.model-selection.set", threadId: "t1", modelSelection: { instanceId: "codex" } });
-    const install = Promise.withResolvers<boolean>();
-    const { dispatched } = await connect(context, install.promise);
-    await Bun.sleep(0);
-    expect(dispatched).toHaveLength(0);
-    install.resolve(true);
-    await Bun.sleep(0);
-    expect(dispatched.map(({ payload }) => payload.type)).toEqual(["message.dispatch"]);
-    dispatched[0]!.answer(11);
-    await Bun.sleep(0);
-    expect(dispatched[1]?.payload.type).toBe("thread.model-selection.set");
-    dispatched[1]!.answer(12);
-  });
-
-  test("failed setup holds the message until reconnect and refuses new sends on that thread", async () => {
-    const context = setup();
-    context.thread.providerInstanceId = antigravityInstance;
-    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Keep me" });
-    const { dispatched, forwarded } = await connect(context, Promise.resolve(false));
-    await Bun.sleep(0);
-    expect(dispatched).toHaveLength(0);
-    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Later" });
-    expect(context.sent.at(-1)?.exit?._tag).toBe("Failure");
-    expect(forwarded).toHaveLength(0);
-    expect(context.store.heldCommands("vm1")).toHaveLength(1);
-    await context.hub.afterHeld("vm1", { type: "project.update", projectId: "p1" });
-    await expect(context.hub.afterHeld("vm1", { providerInstanceId: antigravityInstance })).rejects.toThrow("Antigravity");
-    expect(context.store.heldCommands("vm1")).toHaveLength(1);
-    await expect(context.hub.afterHeld("vm1", { threadId: "new", modelSelection: { instanceId: antigravityInstance } })).rejects.toThrow("Antigravity");
-    const retry = await connect(context, Promise.resolve(true));
-    await Bun.sleep(0);
-    expect(retry.dispatched.map(({ payload }) => payload.text)).toEqual(["Keep me"]);
-    retry.dispatched[0]!.answer(11);
-  });
-
-  test("a force stop restarts a thread whose failed setup blocked a later model change", async () => {
-    const context = setup();
-    context.thread.providerInstanceId = antigravityInstance;
-    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Blocked" });
-    await context.dispatch({ type: "thread.model-selection.set", threadId: "t1", modelSelection: { instanceId: "codex" } });
-    const { dispatched } = await connect(context, Promise.resolve(false));
-    await Bun.sleep(0);
-    expect(dispatched).toHaveLength(0);
-    context.hub.beginForceStop("vm1", "t1")!("stopped");
-    await Bun.sleep(0);
-    expect(dispatched.map(({ payload }) => payload.type)).toEqual(["thread.model-selection.set"]);
-    dispatched[0]!.answer(11);
-  });
-
-  test("reconnecting during setup lets only the new connection replay the message", async () => {
-    const context = setup();
-    context.thread.providerInstanceId = antigravityInstance;
-    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Once" });
-    const install = Promise.withResolvers<boolean>();
-    const old = await connect(context, install.promise);
-    const current = await connect(context, Promise.resolve(true));
-    install.resolve(true);
-    await Bun.sleep(0);
-    expect(old.dispatched).toHaveLength(0);
-    expect(current.dispatched.map(({ payload }) => payload.text)).toEqual(["Once"]);
-    current.dispatched[0]!.answer(11);
-  });
-
-  test("a stop during setup skips the cancelled upload but keeps settings and later messages", async () => {
-    const context = setup();
-    context.thread.providerInstanceId = antigravityInstance;
-    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Cancel me" });
-    await context.dispatch({ type: "thread.pin", threadId: "t1" });
-    const install = Promise.withResolvers<boolean>();
-    const { dispatched } = await connect(context, install.promise);
-    const uploads: unknown[] = [];
-    context.hub.attachments.handOver = async (payload) => {
-      uploads.push((payload as Wire).text);
-      return payload;
-    };
-    const finish = context.hub.beginForceStop("vm1", "t1")!;
-    context.store.holdCommand("later", "vm1", { type: "message.dispatch", threadId: "t1", text: "Later" }, Date.now());
-    finish("stopped");
-    install.resolve(true);
-    await Bun.sleep(0);
-    expect(dispatched[0]?.payload.type).toBe("thread.pin");
-    dispatched[0]!.answer(11);
-    await Bun.sleep(0);
-    expect(uploads).toEqual(["Later"]);
-    expect(dispatched[1]?.payload.text).toBe("Later");
-    dispatched[1]!.answer(12);
-  });
-
-  test("a held Antigravity turn blocks only its own thread during setup", async () => {
-    const context = setup();
-    context.thread.providerInstanceId = antigravityInstance;
-    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Wait" });
-    context.store.holdCommand("other", "vm1", { type: "message.dispatch", threadId: "t2", providerInstanceId: "codex" }, Date.now());
-    const install = Promise.withResolvers<boolean>();
-    const { dispatched } = await connect(context, install.promise);
-    let sent = false;
-    const later = context.hub.afterHeld("vm1", { threadId: "t1", type: "message.dispatch" }).then(() => { sent = true; });
-    await Bun.sleep(0);
-    expect(dispatched.map(({ payload }) => payload.threadId)).toEqual(["t2"]);
-    dispatched[0]!.answer(11);
-    await context.hub.afterHeld("vm1", { type: "project.update", projectId: "p1" });
-    await context.hub.afterHeld("vm1", { threadId: "t2", type: "message.dispatch" });
-    await context.hub.afterHeld("vm1", { threadId: "new", modelSelection: { instanceId: "codex" } });
-    expect(sent).toBe(false);
-    install.resolve(true);
-    await Bun.sleep(0);
-    expect(dispatched[1]?.payload.threadId).toBe("t1");
-    expect(sent).toBe(false);
-    dispatched[1]!.answer(12);
-    await later;
-  }, 1500);
-
   test("settle succeeds without waking the VM, persists, and replays when the VM connects", async () => {
     const { store, fleet, hub, backends, traffic, sent, dispatch } = setup();
 
@@ -685,11 +561,11 @@ describe("agent updates", () => {
 
   test("a waking VM re-checks agent releases and the dialog offers what it finds", async () => {
     const { fleet, hub } = setup();
-    const calls: string[] = [];
+    const refreshes: Wire[] = [];
     let pushConfig: (frame: unknown) => void = () => {};
     const backend = {
-      call: async (tag: string) => {
-        calls.push(tag);
+      call: async (tag: string, payload: Wire) => {
+        if (tag === "server.refreshProviders") refreshes.push(payload);
         return { environment: { orchestrationProtocolVersion: 2 }, providers: [] };
       },
       request: (tag: string, _payload: unknown, handler: (frame: unknown) => void) => {
@@ -698,11 +574,117 @@ describe("agent updates", () => {
       },
     } as unknown as Backend;
     await fleet.onConnect("vm1", backend);
-    expect(calls).toContain("server.refreshProviders");
+    // The model list first, so the refresh after it reports the new one.
+    await Bun.sleep(0);
+    expect(refreshes).toEqual([{ modelCatalogOnly: true }, { omitProviders: true }]);
 
     const advisory = { status: "behind_latest", currentVersion: "0.171.0", latestVersion: "0.172.0", updateCommand: "npm i -g @openai/codex@latest", canUpdate: true };
     const codex = { instanceId: "codex", driver: "codex", enabled: true, installed: true, version: "0.171.0", versionAdvisory: advisory };
     pushConfig({ _tag: "Chunk", values: [{ type: "providerStatuses", payload: { providers: [codex] } }] });
     expect(hub.agents().find((agent) => agent.instanceId === "codex")?.versionAdvisory).toMatchObject({ latestVersion: "0.172.0" });
+  });
+
+  const listing = (checkedAt: string, ...models: string[]) =>
+    ({
+      providers: [{ instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true, checkedAt, models: models.map((slug) => ({ slug })) }],
+    }) as unknown as ServerConfig;
+  const claudeModels = (hub: Hub) => (hub.agents().find((agent) => agent.instanceId === "claudeAgent")?.models as { slug: string }[]).map(({ slug }) => slug);
+
+  test("lists the models of the latest report while no VM is awake, whichever VM it is from", () => {
+    for (const newest of ["vm1", "vm2"]) {
+      const { store, fleet, traffic } = setup();
+      store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "2x8", state: "sleeping", createdAt: 1 });
+      for (const vmId of ["vm1", "vm2"]) {
+        store.saveSnapshot(vmId, "config", vmId === newest ? listing("2026-12-22T13:13:28.027Z", "opus-new", "opus-old") : listing("2026-12-17T01:26:09.565Z", "opus-old"));
+      }
+      const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
+      expect(claudeModels(hub)).toEqual(["opus-new", "opus-old"]);
+    }
+  });
+
+  test("an awake VM's models win over a later report from a sleeping one", () => {
+    const { store, fleet, traffic, backends } = setup();
+    store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "2x8", state: "ready", createdAt: 1 });
+    store.saveSnapshot("vm1", "config", listing("2026-12-22T13:13:28.027Z", "asleep"));
+    store.saveSnapshot("vm2", "config", listing("2026-12-22T10:00:00.000Z", "awake"));
+    backends.set("vm2", {} as Backend);
+    expect(claudeModels(new Hub(store, new Settings(store.db), fleet, traffic, unmeasured))).toEqual(["awake"]);
+  });
+
+  describe("a new model that needs a newer agent", () => {
+    /** vm1 awake, its Claude Code too old for a model, with T3 answering an update with `result`. */
+    function awake({ result, needs = ["opus-new"] }: { result: ProviderEntry; needs?: string[] }) {
+      const context = setup();
+      const { store, fleet, backends, traffic } = context;
+      const state = { shell: { threads: [], archivedThreads: [], projects: [] } as Shell, leases: 0, updates: [] as Wire[] };
+      const claude = {
+        ...listing("2026-12-22T10:00:00.000Z", "opus-old").providers![0]!,
+        updateRequiredModels: needs.map((slug) => ({ slug, name: slug, minVersion: "2.1.321" })),
+        versionAdvisory: { status: "behind_latest", currentVersion: "2.1.300", latestVersion: "2.1.355", updateCommand: "npm i -g", canUpdate: true },
+      };
+      store.saveSnapshot("vm1", "config", { providers: [claude] });
+      store.updateVm("vm1", { state: "ready", lastActivityAt: Date.now() });
+      const backend = {
+        call: async (tag: string, payload: Wire) => {
+          if (tag !== "server.updateProvider") return {};
+          state.updates.push(payload);
+          return { providers: [result] };
+        },
+        json: async () => state.shell,
+      } as unknown as Backend;
+      backends.set("vm1", backend);
+      Object.assign(fleet, {
+        connected: () => [...backends.keys()],
+        leased: () => state.leases > 0,
+        lease: () => (state.leases++, () => state.leases--),
+        ensure: async () => backend,
+        stale: () => false,
+        openCodeBusy: async () => false,
+        keepAlive: async () => {},
+      });
+      const settings = new Settings(store.db);
+      return { state, settings, hub: new Hub(store, settings, fleet, traffic, unmeasured) };
+    }
+    const current = { ...listing("2026-12-22T11:00:00.000Z", "opus-new", "opus-old").providers![0]!, versionAdvisory: { status: "current" } };
+    const failed = {
+      ...listing("2026-12-22T11:00:00.000Z", "opus-old").providers![0]!,
+      updateRequiredModels: [{ slug: "opus-new", name: "opus-new", minVersion: "2.1.321" }],
+      versionAdvisory: { status: "behind_latest", latestVersion: "2.1.355", updateCommand: "npm i -g", canUpdate: true },
+      updateState: { status: "failed", message: "npm failed" },
+    };
+
+    test("updates the agent once no thread runs, and the model shows", async () => {
+      const { hub, state } = awake({ result: current });
+      state.shell = { threads: [{ id: "t1", status: "running" }], archivedThreads: [], projects: [] };
+      await hub.sweep();
+      expect(state.updates).toEqual([]);
+
+      state.shell = { threads: [], archivedThreads: [], projects: [] };
+      await hub.sweep();
+      expect(state.updates).toEqual([{ provider: "claudeAgent", instanceId: "claudeAgent" }]);
+      await Bun.sleep(0);
+      expect(state.leases).toBe(0);
+      expect(claudeModels(hub)).toEqual(["opus-new", "opus-old"]);
+    });
+
+    test("tries a release that failed to install once", async () => {
+      const { hub, state } = awake({ result: failed });
+      for (let sweeps = 0; sweeps < 3; sweeps++) {
+        await hub.sweep();
+        await Bun.sleep(0);
+      }
+      expect(state.updates).toHaveLength(1);
+    });
+
+    test("leaves an agent alone that is only behind, or switched off", async () => {
+      const behind = awake({ result: current, needs: [] });
+      await behind.hub.sweep();
+      expect(behind.state.updates).toEqual([]);
+
+      const off = awake({ result: current });
+      off.settings.set("agentPreferences", { claudeAgent: { enabled: false } });
+      await off.hub.sweep();
+      expect(off.state.updates).toEqual([]);
+    });
   });
 });

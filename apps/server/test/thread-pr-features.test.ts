@@ -123,63 +123,6 @@ const errorOf = (sent: Wire[], id: number) => ((exitOf(sent, id).cause as Wire[]
 const dispatch = (id: number, command: Wire) => request(id, "orchestration.dispatchCommand", { commandId: `c${id}`, ...command });
 
 describe("thread and pull request features across a mixed fleet", () => {
-  test("force stop reaches the VM even if an earlier message cannot be sent", async () => {
-    const vm = fakeVm((tag) => {
-      if (tag === "orchestration.dispatchCommand") throw new Error("No answer");
-      return {};
-    });
-    const { store, rpc } = setup({ awake: { vm1: vm.backend }, configs: { vm1: newer } });
-    store.holdCommand("queued", "vm1", { type: "message.dispatch", threadId: "t1" }, 0);
-    const { sent, rpcClient } = client();
-    await rpc.handle(rpcClient, request(1, "orchestration.forceStopThread", { threadId: "t1" }));
-    await Bun.sleep(0);
-    expect(vm.requests.map((entry) => entry.tag)).toEqual(["orchestration.forceStopThread"]);
-    expect(exitOf(sent, 1)._tag).toBe("Success");
-    expect(store.heldCommands("vm1")).toHaveLength(0);
-  });
-
-  test.each(["before", "after", "unsent", "rejected", "lost reply", "client disconnected"])("force stop during attachment handoff (%s)", async (when) => {
-    const vm = fakeVm();
-    const { store, rpc, hub } = setup({ awake: { vm1: vm.backend }, configs: { vm1: newer } });
-    const upload = Promise.withResolvers<void>();
-    const started = Promise.withResolvers<void>();
-    const handOver = hub.attachments.handOver.bind(hub.attachments);
-    hub.attachments.handOver = async (payload, ...args) => {
-      if ((payload as Wire).type === "message.dispatch") {
-        started.resolve();
-        await upload.promise;
-      }
-      return handOver(payload, ...args);
-    };
-    store.holdCommand("queued", "vm1", { type: "message.dispatch", threadId: "t1" }, 0);
-    store.holdCommand("other", "vm1", { type: "message.dispatch", threadId: "t2" }, 1);
-    const replay = hub.afterHeld("vm1", { threadId: "t1" });
-    await started.promise;
-    const { sent, rpcClient } = client();
-    let respond!: () => void;
-    Object.assign(vm.backend, { open: true });
-    vm.backend.request = (tag, _, send) => {
-      expect(tag).toBe("orchestration.forceStopThread");
-      if (when === "unsent") throw new Error("Nothing was sent.");
-      respond = () => send({ _tag: "Exit", exit: { _tag: when === "rejected" || when === "lost reply" ? "Failure" : "Success" } });
-      return () => {};
-    };
-    await rpc.handle(rpcClient, request(1, "orchestration.forceStopThread", { threadId: "t1" }));
-    await Bun.sleep(0);
-    if (when === "before") respond();
-    upload.resolve();
-    await Bun.sleep(0);
-    if (when !== "unsent") expect(vm.requests).toHaveLength(0);
-    if (when === "lost reply") Object.assign(vm.backend, { open: false });
-    if (when === "client disconnected") rpcClient.cancels.get("1")!();
-    else if (when !== "before" && when !== "unsent") respond();
-    await replay;
-    const retry = when === "unsent" || when === "rejected";
-    if (when !== "client disconnected") expect(exitOf(sent, 1)._tag).toBe(retry || when === "lost reply" ? "Failure" : "Success");
-    expect(vm.requests.map(({ tag }) => tag)).toEqual(retry ? ["orchestration.dispatchCommand"] : []);
-    expect(store.heldCommands("vm1").map(({ id }) => id)).toEqual(["other"]);
-  });
-
   test("actions show while any VM's T3 serves them, reads only while every VM's does", () => {
     const capabilities = (configs: Record<string, ServerConfig>) => {
       const { hub } = setup({ configs });

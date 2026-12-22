@@ -531,7 +531,7 @@ export interface Setup {
   agents: boolean;
 }
 
-export const agentKinds = [...instructionAgents, "antigravity", "pi", "grok"] as const;
+export const agentKinds = [...instructionAgents, "pi", "grok"] as const;
 export type AgentKind = (typeof agentKinds)[number];
 
 /**
@@ -539,7 +539,7 @@ export type AgentKind = (typeof agentKinds)[number];
  * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL.
  * `vm`: use each VM's own provider configuration, without copying its credentials.
  */
-export type AgentAuthMethod = "google" | "chatgpt" | "setup-token" | "auth-token" | "api-key" | "vm";
+export type AgentAuthMethod = "chatgpt" | "setup-token" | "auth-token" | "api-key" | "vm";
 
 /** An agent sign-in saved in VM Bridge. Each agent uses one profile at a time on every VM. */
 export interface AgentProfile {

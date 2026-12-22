@@ -678,10 +678,6 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     );
   }
 
-  hasHeldCommand(id: string) {
-    return !!this.db.one("SELECT 1 FROM held_commands WHERE id = ?", id);
-  }
-
   dropHeldCommand(id: string) {
     this.db.run("DELETE FROM held_commands WHERE id = ?", id);
   }

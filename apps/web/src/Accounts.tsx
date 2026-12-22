@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -585,10 +585,9 @@ export const githubTokenHint = "Choose All repositories. Contents and pull reque
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
-export const agentNames: Record<AgentKind, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode", antigravity: "Antigravity", pi: "Pi", grok: "Grok Build" };
+export const agentNames: Record<AgentKind, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode", pi: "Pi", grok: "Grok Build" };
 const methodNames: Record<AgentAuthMethod, string> = {
   vm: "Use each VM’s configuration",
-  google: "Google account",
   chatgpt: "ChatGPT sign-in",
   "setup-token": "Claude account",
   "auth-token": "Auth token",
@@ -666,7 +665,7 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
       {open && (
         <div className="animate-in duration-300 fade-in slide-in-from-top-1 motion-reduce:animate-none">
           {agent === "codex" && <CodexForm onDone={done} onCancel={cancel} />}
-          {(agent === "claude" || agent === "antigravity") && <BrowserSignInForm agent={agent} onDone={done} onCancel={cancel} />}
+          {agent === "claude" && <ClaudeForm onDone={done} onCancel={cancel} />}
           {(agent === "opencode" || agent === "pi" || agent === "grok") && (
             <AgentKeyForm agent={agent} hasVm={profiles.some((profile) => profile.method === "vm")} onDone={done} onCancel={cancel} />
           )}
@@ -780,17 +779,12 @@ function CodexForm({ onDone, onCancel }: FormProps) {
   );
 }
 
-function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "claude" | "antigravity" }) {
-  const google = agent === "antigravity";
-  const service = google ? "Google" : "Claude";
-  const endpoint = `/${agent}-login`;
+function ClaudeForm({ onDone, onCancel }: FormProps) {
   const [method, setMethod] = useState<"sign-in" | "auth-token">("sign-in");
   const [name, setName] = useState("");
   const [token, setToken] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [login, setLogin] = useState<ClaudeLogin | null>(null);
-  const abandon = useRef<(() => void) | null>(null);
-  useEffect(() => () => abandon.current?.(), []);
   const [code, setCode] = useState("");
   const action = useAction();
   const methods = [
@@ -812,10 +806,9 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
           void action
             .run(async () => {
               try {
-                abandon.current = null;
-                await api(`${endpoint}/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
+                await api(`/claude-login/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
               } catch (error) {
-                // A code can only be used once.
+                // The server ends a sign-in once Claude sees its code, so the next try starts fresh.
                 setLogin(null);
                 setCode("");
                 throw error;
@@ -825,26 +818,21 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
         }}
       >
         <Field data-invalid={Boolean(action.error)}>
-          <FieldLabel htmlFor={`${agent}-code`}>Code from {google ? "Antigravity" : "Claude"}</FieldLabel>
-          <Input id={`${agent}-code`} className="h-9" type="password" autoComplete="off" value={code} onChange={(event) => setCode(event.target.value)} />
-          <FieldDescription>{google ? "Approve with Google, then paste the code from the Antigravity page." : "Approve on claude.ai, then paste the code it shows."}</FieldDescription>
+          <FieldLabel htmlFor="claude-code">Code from Claude</FieldLabel>
+          <Input id="claude-code" className="h-9" type="password" autoComplete="off" value={code} onChange={(event) => setCode(event.target.value)} />
+          <FieldDescription>Approve on claude.ai, then paste the code it shows.</FieldDescription>
         </Field>
         <div className="flex flex-wrap gap-2">
           <Button asChild variant="outline" size="lg" className="h-9 px-4">
             <a href={login.url} target="_blank" rel="noreferrer">
-              Open {google ? "Google sign-in" : "claude.ai"}
+              Open claude.ai
               <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
             </a>
           </Button>
           <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !code.trim()}>
             Check and save
           </Button>
-          <Button type="button" variant="ghost" size="lg" className="h-9" disabled={action.busy} onClick={() => {
-            abandon.current?.();
-            abandon.current = null;
-            setLogin(null);
-            setCode("");
-          }}>
+          <Button type="button" variant="ghost" size="lg" className="h-9" onClick={() => setLogin(null)}>
             Cancel
           </Button>
         </div>
@@ -860,29 +848,12 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
         if (method === "sign-in") {
           // Opened here, inside the click, so browsers don't block the tab.
           const tab = window.open("", "_blank");
-          if (tab) {
-            tab.opener = null;
-            if (google) tab.document.body.textContent = "Preparing Antigravity on the VM. The first install can take a few minutes…";
-          }
-          // Keep the request alive after unmount so we can cancel the login once we know its ID.
-          let abandoned = false;
-          abandon.current = () => {
-            abandoned = true;
-            tab?.close();
-          };
           void action.run(async () => {
             try {
-              const next = await api<ClaudeLogin>(endpoint, { body: {} });
-              const cancel = () => {
-                if (google) void api(`${endpoint}/${next.id}`, { method: "DELETE" }).catch(() => {});
-              };
-              if (abandoned) return cancel();
-              abandon.current = cancel;
-              if (tab && !tab.closed) tab.location.href = next.url;
+              const next = await api<ClaudeLogin>("/claude-login", { body: {} });
+              if (tab) tab.location.href = next.url;
               setLogin(next);
             } catch (error) {
-              abandon.current?.();
-              abandon.current = null;
               tab?.close();
               throw error;
             }
@@ -893,9 +864,7 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
         void action.run(() => api("/agents", { body })).then(saved);
       }}
     >
-      {google ? (
-        <FieldDescription>Sign in through an awake VM. T3 installs Antigravity there first, which can take a few minutes. Only use trusted VMs. The selected account goes to every VM.</FieldDescription>
-      ) : <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
+      <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
         {methods.map((entry) => (
           <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
             <Field orientation="horizontal">
@@ -907,9 +876,9 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
             </Field>
           </FieldLabel>
         ))}
-      </RadioGroup>}
+      </RadioGroup>
       <FieldGroup>
-        <NameField id={`${agent}-name`} value={name} onChange={setName} />
+        <NameField id="claude-name" value={name} onChange={setName} />
         {method === "auth-token" && (
           <>
             <Field data-invalid={Boolean(action.error)}>
@@ -927,7 +896,7 @@ function BrowserSignInForm({ agent, onDone, onCancel }: FormProps & { agent: "cl
       <FormButtons
         busy={action.busy}
         disabled={method === "auth-token" && !token.trim()}
-        label={method === "sign-in" ? `Sign in with ${service}` : "Check and save"}
+        label={method === "sign-in" ? "Sign in with Claude" : "Check and save"}
         onCancel={onCancel}
       />
     </form>

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { antigravityInstance, antigravityTokenPath, writeCredentials, prepareVm, setupStamp, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { prepareVm, setupStamp, t3Port, writeCredentials, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
@@ -233,26 +233,6 @@ describe("VM setup", () => {
     expect(settings().providerInstances).toEqual({ cursor: { driver: "cursor", enabled: false }, custom: { driver: "pi", enabled: true } });
     expect(envText()).not.toContain("export CURSOR_API_KEY=");
     expect(readFileSync(join(localPi, "auth.json"), "utf8")).toBe("local");
-  });
-
-  test("Antigravity puts only the managed token on disk and removes it on sign-out", async () => {
-    const path = local(antigravityTokenPath(antigravityInstance));
-    const usage = (file: string) => file.replace("/antigravity-acp/", "/usage-home/.gemini/antigravity-cli/");
-    const localToken = local(antigravityTokenPath("antigravity"));
-    await prepareVm(box, "1.0.0", { antigravityToken: "google-private" }, "first");
-    expect(readFileSync(path, "utf8")).toBe("google-private");
-    expect(readFileSync(vmFile("env"), "utf8")).not.toContain("google-private");
-    await writeCredentials(box, { antigravityToken: "replacement" }, "second");
-    expect(readFileSync(path, "utf8")).toBe("replacement");
-    for (const file of [usage(path), localToken, usage(localToken)]) {
-      mkdirSync(join(file, ".."), { recursive: true });
-      writeFileSync(file, "probe");
-    }
-    await writeCredentials(box, {}, "third");
-    expect(existsSync(path)).toBe(false);
-    expect(existsSync(usage(path))).toBe(false);
-    expect(readFileSync(localToken, "utf8")).toBe("probe");
-    expect(readFileSync(usage(localToken), "utf8")).toBe("probe");
   });
 
   test("on a Kubi VM, installs the agents' screen tools and registers them with Claude Code, Codex and OpenCode", async () => {

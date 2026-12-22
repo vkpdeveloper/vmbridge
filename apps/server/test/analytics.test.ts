@@ -138,15 +138,6 @@ describe("report", () => {
     ]);
   });
 
-  test("names the managed Antigravity instance and preserves unknown agent IDs", () => {
-    const { store, addVm, report } = setup();
-    addVm("a");
-    for (const agent of ["vmbridge-antigravity", "custom-agent"]) {
-      store.recordTurn({ threadId: agent, runId: agent, at: monday, vmId: "a", provider: "boat", repo: null, agent, model: null });
-    }
-    expect(report(monday, monday + day).agents.map((row) => row.agent).sort()).toEqual(["Antigravity", "custom-agent"]);
-  });
-
   test("sizes count VMs and their awake time", () => {
     const { addVm, wake, sleep, report } = setup();
     addVm("a");

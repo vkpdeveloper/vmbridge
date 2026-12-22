@@ -257,8 +257,6 @@ export async function start(options: StartOptions = {}) {
           return new Response(null, { status: 302, headers: { location: `${path.replace(/\/+$/, "")}${search}` } });
         }
         if (path.startsWith("/admin/api/")) {
-          // The first Google login waits for T3 to download and verify Antigravity.
-          if (path.startsWith("/admin/api/antigravity-login")) server.timeout(request, 255);
           return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel, publicUrl)).then(withSecurityHeaders);
         }
         if (isT3Path(path)) {
@@ -362,9 +360,7 @@ export async function start(options: StartOptions = {}) {
       await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.
-      const deadline = Date.now() + 15_000;
-      await admin.closeLogins(2_000);
-      if (!restarting) await hub.sleepIdle(Math.max(0, deadline - Date.now()));
+      if (!restarting) await hub.sleepIdle(15_000);
       hub.close();
       fleet.close();
       usage.close();
