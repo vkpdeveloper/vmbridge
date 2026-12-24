@@ -1,4 +1,4 @@
-import type { Wire } from "./types.ts";
+import type { ServerConfig, Wire } from "./types.ts";
 
 /**
  * T3 settings that VM Bridge saves from T3's settings screen and sets on every VM, so they apply whichever VM runs a
@@ -72,6 +72,20 @@ export function hasSettings(settings: unknown, patch: Wire): boolean {
   return Object.entries(patch).every(([key, value]) =>
     isStruct(value) ? hasSettings(settings[key], value) : JSON.stringify(settings[key]) === JSON.stringify(value),
   );
+}
+
+/**
+ * Whether the MCP gateway is on in the T3 that reported `config`, given the T3 settings saved for the fleet. T3 v0.1.14
+ * to v0.1.17, and nightlies until 23 December 2026, have the `mcpGatewayEnabled` setting and always report it. Later
+ * ones removed it: their gateway is on unless a managed policy turns it off. T3 before v0.1.14 has no gateway, and
+ * reports neither that setting nor `mcpServers`.
+ */
+export function mcpGatewayOn(config: ServerConfig | undefined, saved: Wire): boolean {
+  const settings = config?.settings;
+  if (!settings) return false;
+  if ("mcpGatewayEnabled" in settings) return settings.mcpGatewayEnabled === true && saved.mcpGatewayEnabled !== false;
+  const policy = config.managedPolicy as { limits?: { mcpGateway?: boolean } } | undefined;
+  return "mcpServers" in settings && policy?.limits?.mcpGateway !== false;
 }
 
 const kind = (value: unknown) => (value === null ? "null" : Array.isArray(value) ? "array" : typeof value);

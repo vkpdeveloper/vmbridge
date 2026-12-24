@@ -1102,10 +1102,13 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   private async sendFleetSettings(vmId: string, backend: Backend) {
-    const saved = this.settings.get("t3Settings");
+    const saved = { ...this.settings.get("t3Settings") };
+    const reported = this.configs.get(vmId)?.settings;
+    // T3 after v0.1.17 has no such setting and ignores it, so it would count as missing and be sent again every time.
+    if (reported && !("mcpGatewayEnabled" in reported)) delete saved.mcpGatewayEnabled;
     if (Object.keys(saved).length === 0) return;
     // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
-    if (!this.unsureSettings.has(vmId) && hasSettings(this.configs.get(vmId)?.settings, saved)) return;
+    if (!this.unsureSettings.has(vmId) && hasSettings(reported, saved)) return;
     try {
       const settings = await backend.call<Wire>("server.updateSettings", { patch: saved }, 15_000);
       this.unsureSettings.delete(vmId);

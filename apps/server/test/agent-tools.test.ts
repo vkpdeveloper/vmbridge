@@ -369,6 +369,10 @@ const gatewaySettings = (...names: string[]) => ({
   mcpServers: Object.fromEntries(names.map((name) => [name, { enabled: true, transport: { type: "http", url: `https://${name}.example`, headers: [] } }])),
 });
 
+/** What T3 reports since it removed the `mcpGatewayEnabled` setting. */
+const newerSettings = (...names: string[]) => ({ mcpServers: gatewaySettings(...names).mcpServers });
+const switchedOff = (...names: string[]) => ({ ...gatewaySettings(...names), mcpGatewayEnabled: false });
+
 describe("T3 MCP gateway", () => {
   test("settings, status, icons and sign-out agree on the owner, including a sleeping namesake", async () => {
     const docs = { name: "docs", summary: "https://docs.example", signIn: "signed-in" };
@@ -410,6 +414,32 @@ describe("T3 MCP gateway", () => {
     expect(vm1.requests.at(-1)).toEqual({ tag: "mcpGateway.signOut", payload: { server: "shared", removingFrom: null } });
     expect(vm2.requests.map((req) => req.tag)).toEqual(["mcpGateway.servers", "mcpGateway.serverIcons"]);
     expect(woken).toEqual(["vm1"]);
+    close();
+  });
+
+  test("discovery judges each server by its own VM's T3 release, whatever switch was saved for the older ones", async () => {
+    const { call, close, hub } = setup({}, { vm1: newerSettings("newer"), vm2: gatewaySettings("on"), vm3: switchedOff("off") });
+    const discover = async () => {
+      const { enabled, servers } = value(await call("mcpGateway.servers", {})) as { enabled: boolean; servers: Wire[] };
+      return { enabled, off: servers.filter((server) => server.unavailable === "labs-off").map((server) => server.name) };
+    };
+    hub.settings.set("t3Settings", { mcpGatewayEnabled: false });
+    expect(await discover()).toEqual({ enabled: true, off: ["off", "on"] });
+    hub.settings.set("t3Settings", {});
+    expect(await discover()).toEqual({ enabled: true, off: ["off"] });
+    // The older VMs get a saved switch as they wake.
+    hub.settings.set("t3Settings", { mcpGatewayEnabled: true });
+    expect(await discover()).toEqual({ enabled: true, off: [] });
+
+    hub.settings.set("t3Settings", { mcpGatewayEnabled: false });
+    hub.nativeConfig("vm1")!.managedPolicy = { limits: { mcpGateway: false } };
+    expect(await discover()).toEqual({ enabled: false, off: ["newer", "off", "on"] });
+    close();
+  });
+
+  test("a VM without a config, or whose T3 predates the gateway, does not turn it on", async () => {
+    const { call, close } = setup({}, { vm1: { branchNamePrefix: "t3/" }, vm2: switchedOff("off") });
+    expect(value(await call("mcpGateway.servers", {})).enabled).toBe(false);
     close();
   });
 
@@ -605,6 +635,46 @@ describe("T3 MCP gateway", () => {
       expect(new TextDecoder().decode(first.value)).toBe("data: first\n\n");
       controller.abort();
       await closed.promise;
+    } finally {
+      vm.stop(true);
+      close();
+    }
+  });
+
+  test("the relay serves a T3 without the gateway switch unless a policy turns the gateway off, and an older T3 only while it is switched on", async () => {
+    const vm = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+    const backend = (id: string) => new Backend(id, { url: vm.url.origin }, "private", async () => { throw new Error(); });
+    const { fetch, close, hub } = setup(
+      { vm1: backend("vm1"), vm2: backend("vm2"), vm3: backend("vm3") },
+      { vm1: newerSettings("newer"), vm2: gatewaySettings("on"), vm3: switchedOff("off") },
+    );
+    const headers = { authorization: "Bearer " + "x".repeat(43) };
+    const relayed = async () => {
+      const names = [];
+      for (const name of ["newer", "on", "off"]) if ((await fetch(`/mcp/up/${name}`, { headers })).ok) names.push(name);
+      return names;
+    };
+    try {
+      expect(await relayed()).toEqual(["newer", "on"]);
+      hub.settings.set("t3Settings", { mcpGatewayEnabled: false });
+      expect(await relayed()).toEqual(["newer"]);
+      // Saved, but the older T3 has not confirmed it.
+      hub.settings.set("t3Settings", { mcpGatewayEnabled: true });
+      expect(await relayed()).toEqual(["newer", "on"]);
+
+      // A policy that arrives while the request is still being read stops it too.
+      const config = hub.nativeConfig("vm1")!;
+      const body = new ReadableStream({
+        pull(controller) {
+          config.managedPolicy = { limits: { mcpGateway: false } };
+          controller.enqueue(new TextEncoder().encode("{}"));
+          controller.close();
+        },
+      }, { highWaterMark: 0 });
+      const pending = fetch("/mcp/up/newer", { method: "POST", headers, body });
+      expect(config.managedPolicy).toBeUndefined();
+      expect((await pending).status).toBe(401);
+      expect(await relayed()).toEqual(["on"]);
     } finally {
       vm.stop(true);
       close();

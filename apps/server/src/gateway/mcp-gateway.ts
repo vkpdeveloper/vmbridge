@@ -1,6 +1,7 @@
 import { hashToken } from "../auth/tokens.ts";
 import type { Backend, Exit } from "../vm/backend.ts";
 import type { ToolCall } from "./agent-tools.ts";
+import { mcpGatewayOn } from "./fleet-settings.ts";
 import type { Hub } from "./hub.ts";
 import { discoverMcp, mcpRoutes, settingsTarget, type McpConfig } from "./mcp-routing.ts";
 import { str, type Wire } from "./types.ts";
@@ -8,7 +9,6 @@ import { str, type Wire } from "./types.ts";
 export { mcpServers } from "./mcp-routing.ts";
 
 interface Discovery {
-  enabled?: boolean;
   servers?: (Wire & { name: string })[];
   icons?: Record<string, string>;
 }
@@ -67,12 +67,16 @@ export class McpGateway {
       const answers = await discoverMcp<Discovery>(this.hub, call);
       if (!answers) return;
       const routes = mcpRoutes(this.hub);
-      const setting = this.hub.settings.get("t3Settings").mcpGatewayEnabled;
-      const enabled =
-        typeof setting === "boolean"
-          ? setting
-          : Array.from(answers.values()).some((result) => result.enabled) ||
-            this.hub.store.vms().some((vm) => vm.state !== "gone" && this.hub.nativeConfig(vm.id)?.settings?.mcpGatewayEnabled === true);
+      const saved = this.hub.settings.get("t3Settings");
+      const isOn = (vmId: string) => {
+        const config = this.hub.nativeConfig(vmId);
+        // A T3 that has the setting gets a saved `true` as it wakes, so its servers don't show as off until then.
+        const pending = saved.mcpGatewayEnabled === true && config?.settings?.mcpGatewayEnabled === false;
+        return pending || mcpGatewayOn(config, saved);
+      };
+      // VMs can differ while T3 updates reach them. The gateway shows as on while any VM has it, and each server below
+      // says whether its own VM does.
+      const enabled = this.hub.store.vms().some((vm) => vm.state !== "gone" && isOn(vm.id));
       const servers = [];
       const icons = new Map<string, string>();
       for (const [name, route] of routes) {
@@ -88,7 +92,7 @@ export class McpGateway {
             cached.status = result.servers?.find((row) => row.name === route.name);
             cached.icon = str(cached.status?.icon) ?? cached.icon;
           }
-          servers.push({ ...(cached.status ?? offline(config, enabled)), name });
+          servers.push({ ...(cached.status ?? offline(config, isOn(vmId))), name });
         }
         this.last.set(config, cached);
       }

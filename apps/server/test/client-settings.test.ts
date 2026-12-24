@@ -33,7 +33,8 @@ const defaults = [
 
 /**
  * A VM's T3 server, recording the settings patches it is sent and applying them shallowly. Like T3, it refuses a patch
- * whose `branchNamePrefix` is not a string. While `held` is set, a patch waits for it before it applies.
+ * whose `branchNamePrefix` is not a string, and ignores settings its release does not have. While `held` is set, a patch
+ * waits for it before it applies.
  */
 function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchNamePrefix: "t3/" }) {
   const updates: Wire[] = [];
@@ -47,7 +48,7 @@ function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchName
         updates.push(patch);
         await vm.held;
         if ("branchNamePrefix" in patch && typeof patch.branchNamePrefix !== "string") throw new Error("Invalid settings patch");
-        config.settings = { ...config.settings, ...patch };
+        config.settings = { ...config.settings, ...Object.fromEntries(Object.entries(patch).filter(([key]) => key in config.settings)) };
         return config.settings;
       }
       return null;
@@ -172,6 +173,22 @@ describe("T3 settings", () => {
     hub.fleet.emit("awake", "vm2");
     await settle();
     expect(vm2.updates).toHaveLength(1);
+    hub.close();
+  });
+
+  test("the MCP gateway switch goes only to a T3 that has it, so the others are not sent the settings at every wake", async () => {
+    const older = settingsVm({ branchNamePrefix: "t3/", mcpGatewayEnabled: true });
+    const newer = settingsVm({ branchNamePrefix: "t3/" });
+    const { hub, value } = setup({ vm1: older.backend, vm2: newer.backend });
+    await hub.fleet.onConnect("vm1", older.backend);
+    await hub.fleet.onConnect("vm2", newer.backend);
+    const patch = { branchNamePrefix: "me/", mcpGatewayEnabled: false };
+    await value("server.updateSettings", { patch });
+    await settle();
+    for (const vmId of ["vm1", "vm2"]) hub.fleet.emit("awake", vmId);
+    await settle();
+    expect(older.updates).toEqual([patch]);
+    expect(newer.updates).toEqual([{ branchNamePrefix: "me/" }]);
     hub.close();
   });
 
