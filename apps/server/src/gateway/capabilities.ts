@@ -30,7 +30,7 @@ const unsupported: Record<Relayed, string> = {
   freshContext: "This thread's VM runs a T3 release that cannot start a fresh context.",
 };
 
-const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads"] as const;
+const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads", "deleteOldToolCalls"] as const;
 type Capability = Relayed | (typeof fleetWide)[number];
 
 const serves = (config: ServerConfig | undefined, capability: Capability) => (config?.environment?.capabilities as Wire | undefined)?.[capability] === true;

@@ -292,3 +292,118 @@ describe("T3 settings", () => {
     hub.close();
   });
 });
+
+describe("T3's Delete old tool calls", () => {
+  const nightlyT3 = { environment: { orchestrationProtocolVersion: 2, capabilities: { deleteOldToolCalls: true } }, settings: { branchNamePrefix: "t3/", deleteOldToolCalls: false } };
+  /** A VM on a T3 release with the setting. `settingsVm()` stands for 0.1.17, whose settings and capabilities lack it. */
+  const nightlyVm = (deleteOldToolCalls = false) => {
+    const vm = settingsVm();
+    Object.assign(vm.config, structuredClone(nightlyT3));
+    vm.config.settings.deleteOldToolCalls = deleteOldToolCalls;
+    return vm;
+  };
+  const shown = (hub: Hub) => (hub.descriptor().capabilities as Wire).deleteOldToolCalls === true;
+
+  test("a fleet on a release without it shows no switch, refuses to turn it on, and is sent nothing", async () => {
+    const vm1 = settingsVm();
+    const { hub, call, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(shown(hub)).toBe(false);
+    const refused = await call("server.updateSettings", { patch: { deleteOldToolCalls: true } });
+    expect(failure(refused).managedSetting).toBe("deleteOldToolCalls");
+    expect((await value("server.getConfig")).settings).not.toHaveProperty("deleteOldToolCalls");
+    expect(vm1.updates).toEqual([]);
+    hub.close();
+  });
+
+  test("it is off until turned on, then on for every VM, and off again when turned off", async () => {
+    const vm1 = nightlyVm();
+    // On in this VM's own file, though nobody turned it on in VM Bridge.
+    const vm2 = nightlyVm(true);
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend, vm2: vm2.backend };
+    const { hub, call, value } = setup(backends);
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await hub.fleet.onConnect("vm2", vm2.backend);
+    expect(shown(hub)).toBe(true);
+    expect(vm1.updates).toEqual([]);
+    expect(vm2.updates).toEqual([{ deleteOldToolCalls: false }]);
+    // Clients are shown the user's choice, not what a VM's own file says before VM Bridge sets it.
+    vm1.config.settings.deleteOldToolCalls = true;
+    expect((await value("server.getConfig")).settings).toMatchObject({ deleteOldToolCalls: false });
+
+    expect(failure(await call("server.updateSettings", { patch: { deleteOldToolCalls: "yes" } })).managedSetting).toBe("deleteOldToolCalls");
+    expect(await value("server.updateSettings", { patch: { deleteOldToolCalls: true } })).toMatchObject({ deleteOldToolCalls: true });
+    await settle();
+    expect([vm1, vm2].map((vm) => vm.config.settings.deleteOldToolCalls)).toEqual([true, true]);
+    expect(await value("server.updateSettings", { patch: { deleteOldToolCalls: false } })).toMatchObject({ deleteOldToolCalls: false });
+    await settle();
+    expect([vm1, vm2].map((vm) => vm.config.settings.deleteOldToolCalls)).toEqual([false, false]);
+    hub.close();
+  });
+
+  test("while one VM's T3 lacks it, the switch is hidden and nothing is deleted on the others", async () => {
+    const vm1 = nightlyVm();
+    const vm2 = settingsVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { hub, call, value } = setup(backends);
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: true, branchNamePrefix: "me/" } });
+    await settle();
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(true);
+
+    await hub.fleet.onConnect("vm2", vm2.backend);
+    backends.vm2 = vm2.backend;
+    await settle();
+    expect(shown(hub)).toBe(false);
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(false);
+    expect(vm2.updates).toEqual([{ branchNamePrefix: "me/" }]);
+    expect((await value("server.getConfig")).settings).not.toHaveProperty("deleteOldToolCalls");
+    expect((await call("server.updateSettings", { patch: { deleteOldToolCalls: true } }))._tag).toBe("Failure");
+
+    // vm2 updates T3: every VM has the setting again, so the user's choice applies again.
+    const updated = nightlyVm();
+    backends.vm2 = updated.backend;
+    await hub.fleet.onConnect("vm2", updated.backend);
+    await settle();
+    expect(shown(hub)).toBe(true);
+    expect([vm1, updated].map((vm) => vm.config.settings.deleteOldToolCalls)).toEqual([true, true]);
+    hub.close();
+  });
+
+  test("removing the last VM without it turns it on again where it was on", async () => {
+    const vm1 = nightlyVm();
+    const vm2 = settingsVm();
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: true } });
+    await hub.fleet.onConnect("vm2", vm2.backend);
+    await settle();
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(false);
+    hub.store.updateVm("vm2", { state: "gone" });
+    hub.fleet.emit("offline", "vm2");
+    await settle();
+    expect(shown(hub)).toBe(true);
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(true);
+    hub.close();
+  });
+
+  test("a VM that goes back to a release without it is not sent it, however often it connects", async () => {
+    const before = nightlyVm();
+    const backends: Record<string, Backend | undefined> = { vm1: before.backend };
+    const { hub, value } = setup(backends);
+    await hub.fleet.onConnect("vm1", before.backend);
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: true, branchNamePrefix: "me/" } });
+    await settle();
+
+    const after = settingsVm();
+    backends.vm1 = after.backend;
+    for (let connects = 0; connects < 3; connects++) {
+      await hub.fleet.onConnect("vm1", after.backend);
+      hub.fleet.emit("awake", "vm1");
+      await settle();
+    }
+    expect(shown(hub)).toBe(false);
+    expect(after.updates).toEqual([{ branchNamePrefix: "me/" }]);
+    hub.close();
+  });
+});

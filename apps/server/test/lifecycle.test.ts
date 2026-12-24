@@ -4580,6 +4580,21 @@ describe("idle sleep", () => {
     expect(store.projection<Projection>("same", vm.id)).toEqual(old);
   });
 
+  test("replaces the copy of a thread whose old tool calls T3 deleted, which moves its item count but not its time", async () => {
+    const { fleet, hub, store, t3 } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const row = (itemCount: number) => ({ id: "t1", status: "idle", updatedAt: "2026-01-02", itemCount });
+    const projection = (...items: string[]) => ({ thread: { id: "t1" }, updatedAt: "2026-01-02", visibleTurnItems: items.map((sourceItemId) => ({ sourceItemId })) });
+    store.setThreadVm("t1", vm.id);
+    store.saveProjection("t1", vm.id, "2026-01-02", threadStamp(row(2)), projection("command", "answer"));
+    t3.state.shell = { threads: [row(1)] };
+    t3.state.thread = async () => Response.json({ snapshotSequence: 9, projection: projection("answer") });
+
+    await hub.sweep(later());
+    expect(store.projection<Projection>("t1", vm.id)).toEqual(projection("answer"));
+  });
+
   test("a save that fails or never answers keeps the thread's last copy and does not keep the VM awake", async () => {
     const { fleet, hub, store, t3, events } = idleFleet();
     hub.sleepSaveMs = 100;

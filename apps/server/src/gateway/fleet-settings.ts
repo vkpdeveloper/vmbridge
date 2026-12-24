@@ -52,13 +52,16 @@ export const fleetSettingKeys = new Set([
   "pullRequestMergeMethod",
   // VM Bridge's own icon in T3's environment list.
   "environmentIcon",
+  // Labs. On for every VM or for none: see `Hub.deletesOldToolCalls`.
+  "deleteOldToolCalls",
 ]);
 
 /**
- * Saved settings that not every T3 release a VM may run has: T3 can be set to an older version, and T3 after v0.1.17
- * has no `mcpGatewayEnabled`. All are on or off.
+ * Saved settings that not every T3 release a VM may run has: T3 can be set to an older version, T3 after v0.1.17 has no
+ * `mcpGatewayEnabled`, and `deleteOldToolCalls` is newer than v0.1.17. Listed by name because T3 leaves out some
+ * settings it does have while they are unset, such as `idleCompaction`. All are on or off.
  */
-const unevenSettings = new Set(["mcpGatewayEnabled", "backgroundCompactionEnabled"]);
+const unevenSettings = new Set(["mcpGatewayEnabled", "backgroundCompactionEnabled", "deleteOldToolCalls"]);
 
 /**
  * The saved settings to send a VM whose T3 reports `reported`. T3 always reports the uneven ones it has. One without

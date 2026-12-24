@@ -270,6 +270,16 @@ export class Hub extends EventEmitter<HubEvents> {
       this.emit("offline", vmId);
       this.emit("config");
     });
+    // A VM that joins, leaves or changes its T3 can turn this on or off for the others.
+    let deletes = this.deletesOldToolCalls();
+    this.on("config", () => {
+      if (deletes === this.deletesOldToolCalls()) return;
+      deletes = !deletes;
+      for (const vmId of fleet.connected()) {
+        const backend = fleet.backend(vmId);
+        if (backend) void this.applyFleetSettings(vmId, backend);
+      }
+    });
   }
 
   projects(): readonly ProjectRow[] {
@@ -1005,6 +1015,8 @@ export class Hub extends EventEmitter<HubEvents> {
     if (base.settings) {
       base.settings = mergeSettings(base.settings, this.settings.get("t3Settings"));
       base.settings.addProjectBaseDirectory = "/projects";
+      if (this.canDeleteOldToolCalls()) base.settings.deleteOldToolCalls = this.deletesOldToolCalls();
+      else delete base.settings.deleteOldToolCalls;
       base.settings.providerInstances = Object.fromEntries(
         agents.map((agent) => [agent.instanceId, { driver: agent.driver, displayName: agent.displayName, enabled: agent.enabled }]),
       );
@@ -1078,6 +1090,7 @@ export class Hub extends EventEmitter<HubEvents> {
       patch = { ...rest, disabledAgentMcpServers: [...names] };
     }
     const refused = refusedSettings(patch, (entry[1].settings ?? {}) as Wire);
+    if (patch.deleteOldToolCalls === true && !this.canDeleteOldToolCalls()) refused.push("deleteOldToolCalls");
     if (refused.length > 0) throw new Error(refused.join(", "));
     this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
     for (const vmId of this.fleet.connected()) {
@@ -1086,6 +1099,19 @@ export class Hub extends EventEmitter<HubEvents> {
     }
     this.emit("config");
     return this.config().settings as Wire;
+  }
+
+  private canDeleteOldToolCalls() {
+    return relayedCapabilities(this.activeConfigs()).deleteOldToolCalls === true;
+  }
+
+  /**
+   * Whether T3 permanently deletes old tool calls on the VMs: once the user turned it on, and only while every VM's T3
+   * can. T3 shows one switch for the whole fleet and hides it otherwise, so it never says more than what happens, and
+   * nothing is deleted while there is no switch to stop it.
+   */
+  private deletesOldToolCalls() {
+    return this.settings.get("t3Settings").deleteOldToolCalls === true && this.canDeleteOldToolCalls();
   }
 
   /**
@@ -1103,7 +1129,9 @@ export class Hub extends EventEmitter<HubEvents> {
 
   private async sendFleetSettings(vmId: string, backend: Backend) {
     const reported = this.configs.get(vmId)?.settings;
-    const saved = settingsFor(this.settings.get("t3Settings"), reported);
+    // Always sent, so a VM where something else turned it on turns it off.
+    const wanted = { ...this.settings.get("t3Settings"), deleteOldToolCalls: this.deletesOldToolCalls() };
+    const saved = settingsFor(wanted, reported);
     if (Object.keys(saved).length === 0) return;
     // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
     if (!this.unsureSettings.has(vmId) && hasSettings(reported, saved)) return;
