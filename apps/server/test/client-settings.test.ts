@@ -206,6 +206,40 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("background compaction is set on every VM whose T3 has it, and on an older one once it updates", async () => {
+    const vm1 = settingsVm({ backgroundCompactionEnabled: false, branchNamePrefix: "t3/" });
+    const older = settingsVm({ branchNamePrefix: "t3/" });
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { hub, value } = setup(backends);
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const patch = { backgroundCompactionEnabled: true, branchNamePrefix: "me/" };
+    expect(await value("server.updateSettings", { patch })).toMatchObject(patch);
+    await settle();
+    expect(vm1.updates).toEqual([patch]);
+
+    // T3 before 0.1.16 would drop the setting, and VM Bridge would send it again each time the VM wakes.
+    await hub.fleet.onConnect("vm2", older.backend);
+    backends.vm2 = older.backend;
+    hub.fleet.emit("awake", "vm2");
+    await settle();
+    expect(older.updates).toEqual([{ branchNamePrefix: "me/" }]);
+
+    older.config.settings = { ...older.config.settings, backgroundCompactionEnabled: false };
+    await hub.fleet.onConnect("vm2", older.backend);
+    expect(older.config.settings).toMatchObject(patch);
+    hub.close();
+  });
+
+  test("background compaction is on or off, also when the VM asked about it has an older T3", async () => {
+    const older = settingsVm();
+    const { hub, call } = setup({ vm1: older.backend });
+    await hub.fleet.onConnect("vm1", older.backend);
+    const garbled = await call("server.updateSettings", { patch: { backgroundCompactionEnabled: "on" } });
+    expect(failure(garbled).managedSetting).toBe("backgroundCompactionEnabled");
+    expect((await call("server.updateSettings", { patch: { backgroundCompactionEnabled: true } }))._tag).toBe("Success");
+    hub.close();
+  });
+
   test("a saved null does not let a later value of another kind through", async () => {
     const vm1 = settingsVm();
     const { hub, call, value } = setup({ vm1: vm1.backend });

@@ -19,7 +19,7 @@ import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
-import { hasSettings, mergeSettings, refusedSettings } from "./fleet-settings.ts";
+import { hasSettings, mergeSettings, refusedSettings, settingsFor } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
@@ -1102,10 +1102,8 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   private async sendFleetSettings(vmId: string, backend: Backend) {
-    const saved = { ...this.settings.get("t3Settings") };
     const reported = this.configs.get(vmId)?.settings;
-    // T3 after v0.1.17 has no such setting and ignores it, so it would count as missing and be sent again every time.
-    if (reported && !("mcpGatewayEnabled" in reported)) delete saved.mcpGatewayEnabled;
+    const saved = settingsFor(this.settings.get("t3Settings"), reported);
     if (Object.keys(saved).length === 0) return;
     // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
     if (!this.unsureSettings.has(vmId) && hasSettings(reported, saved)) return;

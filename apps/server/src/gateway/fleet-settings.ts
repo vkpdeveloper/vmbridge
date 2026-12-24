@@ -28,6 +28,7 @@ export const fleetSettingKeys = new Set([
   "threadTitleInstructions",
   "sidebarAutoSettleKeepPullRequests",
   "idleCompaction",
+  "backgroundCompactionEnabled",
   "hiddenThreadTags",
   "hideTaggedThreads",
   "workflowsEnabled",
@@ -52,6 +53,20 @@ export const fleetSettingKeys = new Set([
   // VM Bridge's own icon in T3's environment list.
   "environmentIcon",
 ]);
+
+/**
+ * Saved settings that not every T3 release a VM may run has: T3 can be set to an older version, and T3 after v0.1.17
+ * has no `mcpGatewayEnabled`.
+ */
+const unevenSettings = new Set(["mcpGatewayEnabled", "backgroundCompactionEnabled"]);
+
+/**
+ * The saved settings to send a VM whose T3 reports `reported`. T3 always reports the uneven ones it has. One without
+ * them would drop them, never match what is saved, and be sent them again each time it wakes.
+ */
+export function settingsFor(saved: Wire, reported: Wire = {}): Wire {
+  return Object.fromEntries(Object.entries(saved).filter(([key]) => !unevenSettings.has(key) || key in reported));
+}
 
 const isStruct = (value: unknown): value is Wire => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -99,6 +114,8 @@ export function refusedSettings(patch: Wire, current: Wire): string[] {
   return Object.entries(patch).flatMap(([key, value]) => {
     if (value === undefined) return [];
     if (key === "mcpGatewayEnabled") return typeof value === "boolean" ? [] : [key];
+    // The VM `current` is from can have an older T3 without it, which would let any value through.
+    if (key === "backgroundCompactionEnabled") return typeof value === "boolean" ? [] : [key];
     if (key === "disabledAgentMcpServers" || key === "dismissedMcpSignIns") {
       return Array.isArray(value) && value.every((name) => typeof name === "string") ? [] : [key];
     }

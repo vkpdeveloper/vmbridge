@@ -103,7 +103,10 @@ export const inBackground = (thread: Wire) => threadActivity(thread).state === "
 /** Threads apart from agents' subagents, which go with the thread that started them. */
 export const mainThreads = (rows: Row[] | undefined) => (rows ?? []).filter((row) => (row.lineage as Wire | undefined)?.relationshipToParent !== "subagent");
 
-/** Working threads keep a VM awake. Open UIs do not. */
+/**
+ * Working threads keep a VM awake. Open UIs do not. Nor does a background compaction that outlasts its turn, as T3 does
+ * not report it: a sleep can end one, and T3 then compacts the thread as it does with the setting off.
+ */
 export const hasLiveWork = (shell: Shell) => threadsOf(shell).some((thread) => {
   const state = (thread.handoff as Wire | undefined)?.state;
   return isWorking(thread) || state === "pending" || state === "departing";
