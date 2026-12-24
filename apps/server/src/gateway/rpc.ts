@@ -139,7 +139,7 @@ interface IssueList {
  * Requests T3 clients may forward to a VM. Anything else is refused rather than guessed at.
  */
 const forwardable =
-  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|issues\.|server\.(getProvider|refreshProvider)|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
+  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|issues\.|server\.(getProvider|refreshProvider)|threads\.moveWorkspace$|secrets\.storePasted$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
 /**
  * Reads for one pull request's page. Opening it is as deliberate as opening a thread, so these wake the project's
  * VM, which reads the host for them, instead of failing while it sleeps.
@@ -197,6 +197,7 @@ const intentionalWrites = new Set([
   "issues.setState",
   "issues.react",
   "vcs.init",
+  "secrets.storePasted",
 ]);
 /** The most of a finished command's output T3 sends, from the end, as `CommandOutputHub` does. */
 const commandOutputChars = 256 * 1024;
@@ -436,6 +437,16 @@ export class Rpc {
         this.reply(call, null);
       },
       "assets.createUrl": (call) => this.assetUrl(call),
+      // A key pasted into the composer. The thread's VM keeps it in a file, whose path the client puts in the message.
+      "secrets.storePasted": (call) => {
+        const { threadId, value } = call.payload;
+        if (typeof value !== "string") throw new Error("VM Bridge cannot read keys from a secret provider. Paste the key instead.");
+        // A draft's first message chooses its VM, and the file has to be on that one.
+        if (!hub.store.threadVm(String(threadId))) throw new Error("This thread is not on a VM yet. Send its first message, then add the key.");
+        // Only what T3 reads: another key could choose the VM, and a `commandId` would save a hash of the request.
+        call.payload = { threadId, value };
+        return this.forward(call);
+      },
       ...new PeerLinks(hub, peers).handlers(),
       ...handoffs.handlers(),
       "threads.moveWorkspace": (call) => {

@@ -172,6 +172,86 @@ describe("secret request answers", () => {
   });
 });
 
+describe("keys pasted into the composer", () => {
+  const paste = (id: number, payload: Wire) => ({ _tag: "Request" as const, id, tag: "secrets.storePasted", payload });
+  // Where T3 keeps the key on its VM. The agent reads it there, so it must reach the client as it is.
+  const saved = { _tag: "Success", value: { file: `/workspace/.vmbridge/t3/userdata/secrets/files/${"a".repeat(32)}` } };
+
+  test("go to the thread's own VM, whose file the client gets", async () => {
+    const vm1 = fakeVm(saved);
+    const vm2 = fakeVm(saved);
+    const { hub, rpc, leases } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    // T3 reads only the thread and the key, so nothing else may choose the VM.
+    await rpc.handle(rpcClient, paste(1, { threadId: "t1", value: dummy, projectId: "p2" }));
+    await settle();
+    expect(exitOf(sent, 1)).toEqual(saved);
+    expect(vm1.requests).toEqual([{ tag: "secrets.storePasted", payload: { threadId: "t1", value: dummy } }]);
+    expect(vm2.requests).toEqual([]);
+    expect(leases).toEqual([]);
+    hub.close();
+  });
+
+  test("wake a sleeping VM, held awake until it answers, and answer only with what it says", async () => {
+    const vm3 = fakeVm(saved);
+    const { hub, rpc, woken, leases } = setup({}, { vm3: vm3.backend });
+    const waking = Promise.withResolvers<void>();
+    const ensure = hub.fleet.ensure.bind(hub.fleet);
+    Object.assign(hub.fleet, { ensure: (id: string) => waking.promise.then(() => ensure(id)) });
+    const { sent, rpcClient } = client();
+    const pending = rpc.handle(rpcClient, paste(1, { threadId: "t3", value: dummy }));
+    await settle();
+    expect(sent).toEqual([]);
+    expect(leases).toEqual(["vm3"]);
+    waking.resolve();
+    await pending;
+    await settle();
+    expect(woken).toEqual(["vm3"]);
+    expect(vm3.requests).toEqual([{ tag: "secrets.storePasted", payload: { threadId: "t3", value: dummy } }]);
+    expect(exitOf(sent, 1)).toEqual(saved);
+    expect(leases).toEqual([]);
+    hub.close();
+  });
+
+  test("are refused at once for a draft thread, and from a secret provider, contacting no VM", async () => {
+    const vm1 = fakeVm(saved);
+    const { hub, rpc, woken } = setup({ vm1: vm1.backend });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, paste(1, { threadId: "draft", value: dummy }));
+    await rpc.handle(rpcClient, paste(2, { threadId: "t1", reference: { provider: "onepassword", id: "op://vault/item/key" } }));
+    expect(exitOf(sent, 1)).toEqual({ _tag: "Failure", cause: [{ _tag: "Die", defect: "This thread is not on a VM yet. Send its first message, then add the key." }] });
+    expect(exitOf(sent, 2)).toEqual({ _tag: "Failure", cause: [{ _tag: "Die", defect: "VM Bridge cannot read keys from a secret provider. Paste the key instead." }] });
+    expect(vm1.requests).toEqual([]);
+    expect(woken).toEqual([]);
+    hub.close();
+  });
+
+  test("leave no value in traffic, the database, the console or any reply, whether they work or fail", async () => {
+    const vm1 = fakeVm(saved);
+    const failing = fakeVm(refused("SecretRequestError", "store_failed"));
+    const { db, hub, traffic, rpc } = setup({ vm1: vm1.backend, vm2: failing.backend });
+    const { sent, rpcClient } = client();
+    // VM Bridge keeps a hash of a request with a `commandId`, which this one must not have.
+    await rpc.handle(rpcClient, paste(1, { threadId: "t1", value: dummy, commandId: "c1" }));
+    for (const [index, threadId] of ["t2", "t3", "t4", "draft"].entries()) await rpc.handle(rpcClient, paste(index + 2, { threadId, value: dummy }));
+    await settle();
+    expect(exitOf(sent, 1)).toEqual(saved);
+    expect(exitOf(sent, 2)).toEqual(refused("SecretRequestError", "store_failed"));
+    expect(traffic.recent.map((event) => [event.operation, event.vmId, event.status])).toEqual([
+      ["secrets.storePasted", "vm1", "ok"],
+      ["secrets.storePasted", "vm2", "error"],
+      ["secrets.storePasted", undefined, "error"],
+      ["secrets.storePasted", undefined, "error"],
+      ["secrets.storePasted", undefined, "error"],
+    ]);
+    expect(db.all("SELECT * FROM commands")).toEqual([]);
+    const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'");
+    const rows = tables.flatMap(({ name }) => db.all<Wire>(`SELECT * FROM "${name}"`));
+    for (const place of [traffic.recent, rows, printed, sent]) expect(JSON.stringify(place)).not.toContain(dummy);
+    hub.close();
+  });
+});
+
 describe("feedback card answers", () => {
   const card = (threadId: string, answer: "send" | "decline") => ({ threadId, turnItemId: "turn-item:feedback-request:r1", answer, includeConversation: true });
 

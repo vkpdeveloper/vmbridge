@@ -1020,10 +1020,11 @@ export class Hub extends EventEmitter<HubEvents> {
     delete base.secretProviderSettings;
     delete base.secretReferences;
     delete base.secretRequestReferences;
+    delete base.pastedSecretReferences;
     if (base.featureFlags) base.featureFlags = { ...(base.featureFlags as Wire), secretProviders: false };
     // A saved transcript has no provider catalog for resolving skill labels.
     delete base.threadFindServerSkills;
-    for (const key of ["threadFind", "threadFindProgressive", "threadResumeCompletionMarker"]) {
+    for (const key of ["threadFind", "threadFindProgressive", "threadResumeCompletionMarker", "pastedSecretFiles"]) {
       if (configs.length && configs.every((config) => config[key] === true)) base[key] = true;
       else delete base[key];
     }

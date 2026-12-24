@@ -200,6 +200,7 @@ describe("requests on a socket", () => {
       ["pullRequests.reportState", { reference: pr("a"), state: "merged" }, ["full", "fullA"]],
       ["projects.mutate", { type: "project.delete", commandId: "d1", projectId: "gone" }, ["full"]],
       ["secrets.answerRequest", { threadId: "ta", answer: { projectId: "an agent's own field" } }, ["full", "fullA"]],
+      ["secrets.storePasted", { threadId: "ta", value: "a key" }, ["full", "fullA"]],
       ["attachments.createUploadUrl", { type: "file", name: "x", mimeType: "text/plain", sizeBytes: 1 }, ["full", "fullA"]],
       ["preview.list", { threadId: "ta" }, all],
       ["preview.open", { threadId: "ta" }, ["full", "fullA"]],
@@ -212,6 +213,7 @@ describe("requests on a socket", () => {
       ["pullRequests.detail", pr("b"), ["full", "view"]],
       ["orchestration.dispatchCommand", { type: "message.dispatch", commandId: "m2", threadId: "tb", text: "hi" }, ["full"]],
       ["orchestration.launchThread", { commandId: "l2", projectId: "b" }, ["full"]],
+      ["secrets.storePasted", { threadId: "tb", value: "a key" }, ["full"]],
       ["assets.createUrl", { resource: { _tag: "workspace-file", threadId: "tb", path: "shot.png" } }, ["full", "view"]],
       ["preview.list", { threadId: "tb" }, ["full", "view"]],
       // A shell on the whole VM, and its servers.
