@@ -25,6 +25,7 @@ export function supported(environment: Wire | undefined) {
   return caps?.mcpModeLimitHeader === true && caps.linkFence === true && caps.peerLinkPairingCodes === true && caps.linkThreadStream === true;
 }
 
+const metadataTimeoutMs = 5_000;
 const context = (id: string, target: Identity) => JSON.stringify(["inbound", id, target.vmId, target.environmentId]);
 
 /** Verify the live preview before sending a credential, even when the VM's cached config matches. */
@@ -45,7 +46,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
     signal.throwIfAborted();
     if (hub.fleet.backend(vmId) !== backend || hub.nativeConfig(vmId)?.environment?.environmentId !== environmentId) throw new Error();
   };
-  const send = (path: string, body?: string | URLSearchParams | ArrayBuffer, extra?: Headers) => {
+  const send = (path: string, body?: string | URLSearchParams | ArrayBuffer, extra?: Headers, deadline = signal) => {
     check();
     const requestHeaders = new Headers(channel ? undefined : headers);
     extra?.forEach((value, key) => requestHeaders.set(key, value));
@@ -61,7 +62,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
       body,
       headers: requestHeaders,
       redirect: "error",
-      signal,
+      signal: deadline,
     });
   };
   const response = await send("/.well-known/t3/environment");
@@ -97,7 +98,9 @@ export async function redeemTarget(hub: Hub, id: string, target: Credential, acc
   let resource = fallbackResource;
   if (!tunneled) {
     check?.();
-    const meta = await send("/.well-known/oauth-protected-resource/mcp").catch(() => null);
+    // A stalled lookup, headers or body, falls back while redemption still has time to finish.
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(metadataTimeoutMs)]);
+    const meta = await send("/.well-known/oauth-protected-resource/mcp", undefined, undefined, deadline).catch(() => null);
     if (meta?.ok) {
       const advertised = str(((await meta.json().catch(() => null)) as Wire | null)?.resource);
       const parsed = advertised && !advertised.includes("#") && !advertised.includes("?") ? URL.parse(advertised) : null;

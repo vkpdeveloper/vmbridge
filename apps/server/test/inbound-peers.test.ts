@@ -26,7 +26,7 @@ const mode = "approval-required/plan";
 const sender = "mac/parent/Task";
 const pin = { projectId: "shared", vmId: "two", senderEnvironmentId: "mac", senderThreadId: "parent" };
 
-function setup(options: { advertisedResource?: string; expectFallbackResource?: boolean } = {}) {
+function setup(options: { advertisedResource?: string; expectFallbackResource?: boolean; stallMetadata?: "headers" | "body" } = {}) {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
   const settings = new Settings(db);
@@ -61,6 +61,10 @@ function setup(options: { advertisedResource?: string; expectFallbackResource?: 
         const body = await request.text();
         calls.push({ vm, path, auth, body, limit: request.headers.get("t3-mode-limit"), sender: request.headers.get("t3-sender-thread") });
         if (path === "/.well-known/t3/environment") return Response.json({ ...environment, environmentId: identities.get(vm) });
+        if (path === "/.well-known/oauth-protected-resource/mcp" && options.stallMetadata) {
+          if (options.stallMetadata === "headers") return new Promise<Response>(() => {});
+          return new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode("{")) }));
+        }
         if (path === "/.well-known/oauth-protected-resource/mcp" && options.advertisedResource) {
           return Response.json({ resource: options.advertisedResource });
         }
@@ -610,3 +614,13 @@ test("ignores malformed advertised OAuth resources with trailing query or fragme
     expect((projects.projects as Wire[]).map((row) => row.id)).toContain("shared");
   }
 });
+
+test("a stalled OAuth resource lookup falls back and still links", async () => {
+  await Promise.all(
+    (["headers", "body"] as const).map(async (stallMetadata) => {
+      const { call } = await setup({ stallMetadata }).link();
+      const projects = await value(await call("t3_project_list", {}));
+      expect((projects.projects as Wire[]).map((row) => row.id)).toContain("shared");
+    }),
+  );
+}, 20_000);
