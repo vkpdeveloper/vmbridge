@@ -19,6 +19,7 @@ import { draftKeyFolder } from "./draft-keys.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
 import type { Terminals } from "./terminals.ts";
+import { refusedGroupChange } from "./thread-groups.ts";
 import { bridgeScopes, type Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
@@ -1779,6 +1780,10 @@ export class Rpc {
       const bootstrap = payload.bootstrap as { createThread?: Wire } | undefined;
       const projectId = str(bootstrap?.createThread?.projectId);
       if (projectId) this.clones.requireReady(projectId);
+    }
+    if (tag === "orchestration.dispatchCommand" && payload.type === "thread.group.set") {
+      const refused = refusedGroupChange(this.hub, payload);
+      if (refused) throw new Error(refused);
     }
     if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload) || this.holdsMessage(payload))) {
       this.reply(call, { sequence: this.hub.holdCommand(payload) });

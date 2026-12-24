@@ -31,6 +31,7 @@ export const fleetSettingKeys = new Set([
   "backgroundCompactionEnabled",
   "hiddenThreadTags",
   "hideTaggedThreads",
+  "threadGroupsEnabled",
   "workflowsEnabled",
   "workflowSkippedRunsKept",
   "enableAgentBrowserAccess",
@@ -61,7 +62,7 @@ export const fleetSettingKeys = new Set([
  * `mcpGatewayEnabled`, and `deleteOldToolCalls` is newer than v0.1.17. Listed by name because T3 leaves out some
  * settings it does have while they are unset, such as `idleCompaction`. All are on or off.
  */
-const unevenSettings = new Set(["mcpGatewayEnabled", "backgroundCompactionEnabled", "deleteOldToolCalls"]);
+const unevenSettings = new Set(["mcpGatewayEnabled", "backgroundCompactionEnabled", "deleteOldToolCalls", "threadGroupsEnabled"]);
 
 /**
  * The saved settings to send a VM whose T3 reports `reported`. T3 always reports the uneven ones it has. One without

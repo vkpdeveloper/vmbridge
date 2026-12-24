@@ -698,6 +698,12 @@ export class Hub extends EventEmitter<HubEvents> {
       const backend = this.fleet.backend(vmId);
       const held = this.store.heldCommands(vmId).find((row) => !this.answered.has(row.id));
       if (!backend || !held) return;
+      // T3 refuses a group while it has groups turned off, and the setting may still be on its way to the VM.
+      const settings = held.payload.type === "thread.group.set" && this.settingsSends.get(vmId);
+      if (settings) {
+        await settings;
+        continue;
+      }
       const threadId = str(held.payload.threadId);
       const isMessage = held.payload.type === "message.dispatch";
       // As a message sent now would fail after a setting refused for its thread (see `afterHeld`).
