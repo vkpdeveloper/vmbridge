@@ -254,15 +254,32 @@ describe("keys pasted into the composer", () => {
     hub.close();
   });
 
-  test("in a draft are not sent with another thread's message, or once VM Bridge no longer has them", async () => {
+  test("in a draft sent to several models go with each one's thread, which has an ID of its own", async () => {
     const vm1 = fakeVm(saved);
     const { hub, rpc } = setup({ vm1: vm1.backend });
     const { sent, rpcClient } = client();
     await rpc.handle(rpcClient, paste(1, { threadId: "draft", value: dummy }));
     const file = fileOf(sent, 1);
-    await rpc.handle(rpcClient, launch(2, "other", [file]));
-    await rpc.handle(rpcClient, launch(3, "draft", [file.replace(/[0-9a-f]{32}$/, "0".repeat(32))]));
-    for (const id of [2, 3]) expect(JSON.stringify(exitOf(sent, id))).toContain("VM Bridge no longer has a key pasted into this message. Remove it and paste it again.");
+    await rpc.handle(rpcClient, launch(2, "model-a", [file]));
+    await rpc.handle(rpcClient, launch(3, "model-b", [file]));
+    await settle();
+    expect([2, 3].map((id) => exitOf(sent, id)._tag)).toEqual(["Success", "Success"]);
+    const launched = vm1.requests.filter(({ tag }) => tag === "orchestration.launchThread");
+    expect(launched.map(({ payload }) => (payload.initialMessage as Wire).text)).toEqual(Array(2).fill(expect.stringContaining(saved.value.file)));
+    // T3 deletes a key's file by its age, not with a thread, so both can read the one.
+    expect(vm1.requests.filter(({ tag }) => tag === "secrets.storePasted")).toHaveLength(1);
+    hub.close();
+  });
+
+  test("in a draft that VM Bridge no longer has stop the message, and one T3 would refuse is not kept", async () => {
+    const vm1 = fakeVm(saved);
+    const { hub, rpc } = setup({ vm1: vm1.backend });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, launch(1, "draft", [`/vmbridge-draft/secrets/files/${"0".repeat(32)}`]));
+    expect(JSON.stringify(exitOf(sent, 1))).toContain("VM Bridge no longer has a key pasted into this message. Remove it and paste it again.");
+    await rpc.handle(rpcClient, paste(2, { threadId: "draft", value: "k".repeat(4097) }));
+    await rpc.handle(rpcClient, paste(3, { threadId: "draft", value: "  " }));
+    for (const id of [2, 3]) expect(JSON.stringify(exitOf(sent, id))).toContain("A key must have 1 to 4,096 characters.");
     expect(vm1.requests).toEqual([]);
     hub.close();
   });

@@ -247,7 +247,7 @@ export class Attachments {
     if (threadId && images.size) {
       for (const [id, vmAttachmentId] of await this.chat.handOver(threadId, images, vmId, backend, signal)) replaced.set(id, vmAttachmentId);
     }
-    for (const path of keys) replaced.set(path, await this.draftKeys.handOver(path, threadId, vmId, backend, signal));
+    for (const path of keys) replaced.set(path, await this.draftKeys.handOver(path, vmId, backend, signal));
     if (!replaced.size) return payload;
     const replace = (value: unknown): unknown => {
       if (typeof value === "string") return replaced.get(value) ?? value.replace(draftKeyPath, (path) => replaced.get(path) ?? path);

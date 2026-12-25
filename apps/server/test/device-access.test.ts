@@ -246,6 +246,14 @@ describe("requests on a socket", () => {
     for (const [tag, payload, allowed] of cases) expect({ tag, payload, allowed: await allowedFor(tag, payload) }).toEqual({ tag, payload, allowed });
   }, 40_000);
 
+  test("a key pasted into a new thread is kept at once for a device that may start one", async () => {
+    // Without waiting to hear whose thread it is, as for one already on a VM.
+    const kept = await t.ask("fullA", "secrets.storePasted", { threadId: "new", value: "a key" }, 1_000);
+    expect(JSON.stringify(kept)).toContain("/secrets/files/");
+    expect((await t.ask("viewA", "secrets.storePasted", { threadId: "new", value: "a key" }, 1_000)).refused).toBeTruthy();
+    expect(t.asked).toEqual([]);
+  });
+
   test("nothing a limited device was refused reached a VM", async () => {
     for (const device of ["view", "viewA", "ci"] as const) {
       await t.ask(device, "projects.writeFile", { cwd: aRoot, relativePath: "x", contents: "" });
