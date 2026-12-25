@@ -78,7 +78,8 @@ export function hasSettings(settings: unknown, patch: Wire): boolean {
  * Whether the MCP gateway is on in the T3 that reported `config`, given the T3 settings saved for the fleet. T3 v0.1.14
  * to v0.1.17, and nightlies until 23 December 2026, have the `mcpGatewayEnabled` setting and always report it. Later
  * ones removed it: their gateway is on unless a managed policy turns it off. T3 before v0.1.14 has no gateway, and
- * reports neither that setting nor `mcpServers`.
+ * reports neither that setting nor `mcpServers`. Some v0.1.14 nightlies report only `mcpServers` and count as on, which
+ * is harmless: their T3 answers a relayed request with 404.
  */
 export function mcpGatewayOn(config: ServerConfig | undefined, saved: Wire): boolean {
   const settings = config?.settings;
