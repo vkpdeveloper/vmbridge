@@ -696,14 +696,11 @@ export class Hub extends EventEmitter<HubEvents> {
   private async sendHeld(vmId: string) {
     while (true) {
       const backend = this.fleet.backend(vmId);
-      const held = this.store.heldCommands(vmId).find((row) => !this.answered.has(row.id));
-      if (!backend || !held) return;
-      // T3 refuses a group while it has groups turned off, and the setting may still be on its way to the VM.
-      const settings = held.payload.type === "thread.group.set" && this.settingsSends.get(vmId);
-      if (settings) {
-        await settings;
-        continue;
-      }
+      if (!backend) return;
+      // T3 refuses a group while it has groups turned off, so one waits for the setting, without holding up the rest.
+      const groupsOn = this.configs.get(vmId)?.settings?.threadGroupsEnabled === true;
+      const held = this.store.heldCommands(vmId).find((row) => !this.answered.has(row.id) && (groupsOn || row.payload.type !== "thread.group.set"));
+      if (!held) return;
       const threadId = str(held.payload.threadId);
       const isMessage = held.payload.type === "message.dispatch";
       // As a message sent now would fail after a setting refused for its thread (see `afterHeld`).
@@ -1163,8 +1160,11 @@ export class Hub extends EventEmitter<HubEvents> {
   private applyFleetSettings(vmId: string, backend: Backend) {
     const next = (this.settingsSends.get(vmId) ?? Promise.resolve()).then(() => this.sendFleetSettings(vmId, backend));
     this.settingsSends.set(vmId, next);
-    void next.then(() => {
+    void next.then(async () => {
       if (this.settingsSends.get(vmId) === next) this.settingsSends.delete(vmId);
+      // A group can have waited for a setting. A replay already running may have passed it over.
+      await this.replaying.get(vmId);
+      await this.replayHeld(vmId);
     });
     return next;
   }

@@ -13,6 +13,8 @@ export function refusedGroupChange(hub: Hub, command: Wire): string | undefined 
   if (!vmId) return undefined;
   const unsupported = refusal("orchestration.dispatchCommand", command, hub.nativeConfig(vmId));
   if (unsupported) return unsupported;
+  const enabled = hub.settings.get("t3Settings").threadGroupsEnabled ?? hub.nativeConfig(vmId)?.settings?.threadGroupsEnabled;
+  if (enabled !== true) return "Thread groups is off on this machine. Turn it on in its Settings → Labs.";
   const thread = hub.vmThreads(vmId).find((row) => row.id === command.threadId);
   if (!thread || command.expectedGroup === undefined) return undefined;
   const expected = command.expectedGroup as Wire | null;

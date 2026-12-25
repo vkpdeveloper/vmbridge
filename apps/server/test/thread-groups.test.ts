@@ -49,6 +49,7 @@ function groupVm(threadId: string, release: "current" | "older" = "current") {
     }
     if (tag !== "orchestration.dispatchCommand") return null;
     vm.received.push(payload);
+    if (payload.type !== "thread.group.set") return { sequence };
     const group = vm.thread.group as Wire | null | undefined;
     const expected = payload.expectedGroup as Wire | null | undefined;
     const moved = expected !== undefined && (expected?.id !== group?.id || expected?.name !== group?.name);
@@ -120,7 +121,8 @@ function setup(vms: Record<string, ReturnType<typeof groupVm>>) {
   const setGroup = (threadId: string, group: Wire | null, expectedGroup: Wire | null) =>
     call("orchestration.dispatchCommand", { type: "thread.group.set", commandId: crypto.randomUUID(), threadId, group, expectedGroup });
   const shown = () => Object.fromEntries((hub.shell().threads ?? []).map((thread) => [thread.id, thread.group ?? null]));
-  return { store, hub, rpc, woken, wake, sleep, call, enable, setGroup, shown };
+  const rename = (threadId: string, title: string) => call("orchestration.dispatchCommand", { type: "thread.metadata.update", commandId: crypto.randomUUID(), threadId, title });
+  return { store, hub, rpc, woken, wake, sleep, call, enable, setGroup, rename, shown };
 }
 
 const refusal = (exit: Wire) => ((exit.cause as Wire[])[0]!.error as Wire).message;
@@ -248,7 +250,7 @@ describe("a group with threads on two VMs", () => {
 
   test("a group made right after turning the setting on waits for the VM to have it", async () => {
     const vm1 = groupVm("a");
-    const { hub, wake, enable, setGroup } = setup({ vm1 });
+    const { hub, wake, enable, setGroup, rename } = setup({ vm1 });
     await wake("vm1");
     let saved = () => {};
     vm1.saving = new Promise((resolve) => (saved = resolve));
@@ -256,9 +258,51 @@ describe("a group with threads on two VMs", () => {
     await setGroup("a", blue, null);
     await Bun.sleep(0);
     expect(vm1.groups()).toEqual([]);
+    // Only the group waits: what follows it, such as a message, does not.
+    expect((await rename("a", "Renamed"))._tag).toBe("Success");
+    await Bun.sleep(5);
+    expect(vm1.received.map((item) => item.type)).toContain("thread.metadata.update");
+    expect(vm1.groups()).toEqual([]);
     saved();
     await Bun.sleep(5);
     expect(vm1.thread.group).toEqual(blue);
+    hub.close();
+  });
+
+  test("a group stays when the VM could not save the setting, and reaches it after the next save that works", async () => {
+    const vm1 = groupVm("a");
+    const { store, hub, wake, call, enable, setGroup, shown } = setup({ vm1 });
+    await wake("vm1");
+    vm1.saving = Promise.reject(new Error("timed out"));
+    vm1.saving.catch(() => {});
+    await enable();
+    expect((await setGroup("a", blue, null))._tag).toBe("Success");
+    await Bun.sleep(5);
+    expect(vm1.groups()).toEqual([]);
+    expect(shown()).toEqual({ a: blue });
+
+    vm1.saving = undefined;
+    await call("server.updateSettings", { patch: { threadGroupsEnabled: true } });
+    await Bun.sleep(5);
+    expect(vm1.thread.group).toEqual(blue);
+    expect(store.heldCommands("vm1")).toEqual([]);
+    hub.close();
+  });
+
+  test("a group is refused in T3's words while the setting is off, also for a VM that still has it on", async () => {
+    const vm1 = groupVm("a");
+    const { store, hub, wake, sleep, call, enable, setGroup, shown } = setup({ vm1 });
+    await wake("vm1");
+    const off = "Thread groups is off on this machine. Turn it on in its Settings → Labs.";
+    expect(refusal(await setGroup("a", blue, null))).toBe(off);
+    await enable();
+    await Bun.sleep(0);
+    sleep("vm1");
+    await call("server.updateSettings", { patch: { threadGroupsEnabled: false } });
+    expect(vm1.settings.threadGroupsEnabled).toBe(true);
+    expect(refusal(await setGroup("a", blue, null))).toBe(off);
+    expect(shown()).toEqual({ a: null });
+    expect(store.heldCommands("vm1")).toEqual([]);
     hub.close();
   });
 });
