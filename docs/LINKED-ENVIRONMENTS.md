@@ -2,6 +2,20 @@
 
 An agent in a VM Bridge thread can work on another T3 Code machine. The link belongs to the T3 server running that thread. Other agents on that same VM can also use it, within the access level you grant. Giving a device permission to approve links is separate from granting an agent access to another machine.
 
+## Let agents reach your other VMs
+
+By default an agent's T3 tools see only the VM it runs on. To let agents list, search and read the threads on your other VMs, and start work there, pick a level under **Settings > VMs > Agent access to other VMs**. It is off until you do. Turning it off, or picking another level, ends the old access at once, also for calls under way.
+
+The levels are T3's own. **Read only** never starts, messages or wakes anything. Below **Full access**, agents can start threads on the other VMs and message only the threads they started. **Full access** lets them message and change any thread there. An agent never gets more than its own thread allows.
+
+An agent on one VM can then act on all of them, so a harmful instruction hidden in one repository could reach the others. These VMs are always left out, both ways:
+
+- VMs you marked as not trusted.
+- VMs of a repository kept separate, apart from that repository's other VMs.
+- VMs made for one thread or for `vmbridge exec --rm`, and VMs with limited internet access.
+
+Each VM's T3 gets one link, to VM Bridge itself, over a private route that works only for that VM. A moved or rebuilt VM gets a new one. Lists, search and threads on sleeping VMs come from what VM Bridge saved and wake nothing. A message or a new thread can wake or create a VM, within your budget. Creating, changing and deleting projects, moving threads and automations on the other VMs stay with you. VM Bridge on Cloudflare cannot link VMs, so it has no such setting.
+
 ## Device permissions
 
 Every paired device can manage linked environments by default, including existing devices when you upgrade. This lets the device approve and remove links and explicitly confirm creating a VM, which may incur charges. Pairing alone never links a machine or creates a VM.

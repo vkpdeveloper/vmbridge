@@ -103,7 +103,7 @@ function setup(access: FleetAccess = "full-access") {
         await hold;
         const threadId = params.arguments.threadId ?? "new-" + vm;
         const value = params.name === "t3_thread_search"
-          ? { matches: [{ threadId: "t-" + vm, projectId: "repo-" + vm, title: "x", source: "user", snippet: "live " + vm, messageCreatedAt: at }, { threadId: "t-a", source: "title" }] }
+          ? { matches: [{ threadId: "t-" + vm, projectId: "repo-" + vm, title: "x", source: "user", snippet: "live " + vm, messageCreatedAt: at }, { threadId: "t-c", source: "title" }] }
           : { threadId, runId: "run", link: `<t3-thread://v2/env-${vm}/${threadId}>` };
         return Response.json({ jsonrpc: "2.0", id: 1, result: { structuredContent: value, content: [] } });
       },
@@ -205,6 +205,17 @@ test("on, an agent sees the threads and projects of the other VMs, awake or not,
   // Only the search went to a VM's T3, held to the calling agent's own mode.
   expect(t.calls.map(({ vm, tool, limit }) => [vm, tool, limit])).toEqual([["b", "t3_thread_search", "auto/default"]]);
   expect(t.links.reach("a")).toBe(t.settings.get("bridgeId"));
+});
+
+test("a read of a VM that falls asleep as it is asked fails rather than wakes it", async () => {
+  const t = setup();
+  await t.start();
+  const live = t.fleet.backend("b");
+  t.sleep("b");
+  let looks = 0;
+  t.fleet.backend = (id) => (id === "b" && !looks++ ? live : undefined);
+  expect((await t.call("a", "t3_thread_read", { threadId: "t-b" })).refused).toBeTrue();
+  expect([looks > 1, t.wakes]).toEqual([true, []]);
 });
 
 test("a launch goes to the repository's VM once, and a message wakes a sleeping one", async () => {

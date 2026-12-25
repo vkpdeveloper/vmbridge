@@ -90,8 +90,8 @@ interface Call {
  * there enforces the level and the calling agent's modes, as for any linked environment.
  */
 export class FleetLinks {
-  /** Calls under way for each link, by its ID, and T3's MCP sessions on the VMs called for it. */
-  private readonly live = new Map<string, { controller: AbortController; sessions: Map<string, string>; launched: Set<string> }>();
+  /** For each link, by its ID: T3's MCP sessions on the VMs called for it, and the threads it launched. */
+  private readonly live = new Map<string, { sessions: Map<string, string>; launched: Set<string> }>();
   private readonly signIns = new Map<string, SignIn>();
   private readonly minting = new Map<string, Promise<string>>();
   private readonly syncing = new Map<string, Promise<void>>();
@@ -107,9 +107,6 @@ export class FleetLinks {
     hub.on("awake", (vmId) => void this.sync(vmId));
     hub.on("offline", (vmId) => this.left(vmId));
     hub.fleet.on("distrusted", (vmId) => this.left(vmId));
-    hub.once("close", () => {
-      for (const { controller } of this.live.values()) controller.abort();
-    });
   }
 
   // Links
@@ -183,8 +180,8 @@ export class FleetLinks {
 
   private end(link: FleetLink) {
     this.signIns.delete(link.source);
-    this.live.get(link.id)?.controller.abort();
     this.live.delete(link.id);
+    // Ends the calls under way too: they run for as long as the VM's route is open.
     this.routes.remove(link.source, this.hub.settings.get("bridgeId"));
     for (const target of link.targets) void endTarget(this.hub, link.id, target).catch(() => {});
     const vm = this.hub.store.vm(link.source);
@@ -314,8 +311,7 @@ export class FleetLinks {
     const name = str(params.name);
     const args = (params.arguments ?? {}) as Wire;
     if (method !== "tools/call" || !name || typeof args !== "object" || Array.isArray(args)) return denied("invalid_request");
-    const { controller } = this.session(link);
-    const call = { link, headers, signal: AbortSignal.any([signal, controller.signal]), ...this.view(source) };
+    const call = { link, headers, signal, ...this.view(source) };
     try {
       const result = await this.run(call, name, args);
       // Turned off, or no longer trusted, while the call ran.
@@ -331,7 +327,7 @@ export class FleetLinks {
 
   private session(link: FleetLink) {
     let session = this.live.get(link.id);
-    if (!session) this.live.set(link.id, (session = { controller: new AbortController(), sessions: new Map(), launched: new Set() }));
+    if (!session) this.live.set(link.id, (session = { sessions: new Map(), launched: new Set() }));
     return session;
   }
 

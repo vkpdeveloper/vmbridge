@@ -6109,6 +6109,21 @@ describe("what agents can look up about their VM", () => {
     expect(JSON.parse(files[path]!)).toMatchObject({ provider: "SSH", usersOwnMachine: true, sleepsAfterIdleMinutes: 30 });
   });
 
+  test("names the environment of the other VMs only while the user lets agents reach them", async () => {
+    const { fleet, store, files } = setup();
+    let reach: string | undefined;
+    const facts = new VmFacts(store, { status: () => ({ monthlyUsd: null, spent: { amount: 0 } }) as BudgetStatus }, fleet, () => reach);
+    await fleet.ensure((await fleet.create()).id);
+    await until(() => files[path] !== undefined);
+    expect(files[path]).not.toContain("otherVms");
+    reach = "bridge-id";
+    await facts.refresh();
+    expect(JSON.parse(files[path]!)).toMatchObject({ otherVms: "bridge-id" });
+    reach = undefined;
+    await facts.refresh();
+    expect(files[path]).not.toContain("otherVms");
+  });
+
   test("is tried again after a write that failed", async () => {
     const { fleet, store, settings, box, files } = setup();
     const facts = new VmFacts(store, { status: () => ({ monthlyUsd: null, spent: { amount: 0 } }) as BudgetStatus }, fleet);
