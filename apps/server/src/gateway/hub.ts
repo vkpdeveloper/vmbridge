@@ -336,6 +336,7 @@ export class Hub extends EventEmitter<HubEvents> {
         const owner = this.store.threadVm(threadId);
         return !!owner && this.configs.get(owner)?.environment?.environmentId === environmentId && this.store.vmState(owner) !== "gone";
       },
+      vmOf: (environmentId) => [...this.configs].find(([id, config]) => config.environment?.environmentId === environmentId && this.store.vmState(id) !== "gone")?.[0],
       elsewhere: (threadId) => (this.store.threadVm(threadId) ?? vmId) !== vmId,
     };
   }
@@ -1457,21 +1458,18 @@ export class Hub extends EventEmitter<HubEvents> {
     return [...automations, ...this.workflows.hooks()];
   }
 
-  /** When the next enabled automation or workflow on a VM runs, from what T3 there last reported. Null when none is scheduled. */
+  /** When the next enabled automation on a VM runs, from what T3 there last reported. Null when none is scheduled. */
   nextRun(vmId: string): number | null {
     const times = (this.schedules.get(vmId)?.tasks ?? []).flatMap((task) => {
       const at = task.enabled && !task.blockedByPolicy && typeof task.nextRunAt === "string" ? Date.parse(task.nextRunAt) : NaN;
       return Number.isNaN(at) ? [] : [at];
     });
-    const workflow = this.workflows.nextRun(vmId);
-    if (workflow !== null) times.push(workflow);
     return times.length ? Math.min(...times) : null;
   }
 
-  /** An automation on this awake VM runs soon, or was due moments ago and T3 is about to start it. */
+  /** An automation or workflow on this awake VM runs soon, or was due moments ago and T3 is about to start it. */
   private runDue(vmId: string, now: number) {
-    const next = this.nextRun(vmId);
-    return next !== null && now >= next - scheduleLeadMs && now < next + scheduleLeadMs;
+    return [this.nextRun(vmId), this.workflows.nextRun(vmId)].some((next) => next !== null && now >= next - scheduleLeadMs && now < next + scheduleLeadMs);
   }
 
   /** The VM owning a scheduled task request. A new task goes with its thread or project. */
@@ -2191,11 +2189,13 @@ export class Hub extends EventEmitter<HubEvents> {
       const attempt = this.scheduledStarts.get(vm.id);
       if (attempt && attempt.at !== openCode) this.scheduledStarts.delete(vm.id);
       const needsOpenCode = openCode !== null && now >= openCode - scheduleLeadMs && (attempt?.at !== openCode || (!attempt.running && attempt.failures < 3));
-      const wake = vm.state === "sleeping" && (needsOpenCode || due(this.nextRun(vm.id)));
+      const free = isFree(vm.provider);
+      const workflow = vm.state === "sleeping" && this.workflows.due(vm.id, now, () => free || !this.budget || this.budget.allowsEarlyWake());
+      const wake = vm.state === "sleeping" && (needsOpenCode || workflow || due(this.nextRun(vm.id)));
       if (vm.own?.thread && !this.fleet.reserved(vm.id)) this.wakeFinished(vm);
       const retry = vm.state === "error" && !this.fleet.waitingForMachine(vm.id);
       const start = needsOpenCode && (vm.state === "ready" || vm.state === "busy" || retry);
-      if ((wake || start) && (isFree(vm.provider) || !this.budget?.refusal())) {
+      if ((wake || start) && (free || !this.budget?.refusal())) {
         if (vm.state === "sleeping") this.traffic.record({ kind: "system", operation: "Waking VM for an automation", vmId: vm.id });
         // machine starts T3 too, but a slow or failed T3 connection must not block OpenCode.
         if (needsOpenCode) {
@@ -2218,6 +2218,7 @@ export class Hub extends EventEmitter<HubEvents> {
             });
           continue;
         }
+        if (workflow) this.workflows.waking(vm.id, now);
         void this.fleet.ensure(vm.id).catch(() => {});
       }
       // Failed while it may still run, with no connection to T3: it sleeps once idle as long, unless an agent it was kept

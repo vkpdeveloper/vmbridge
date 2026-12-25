@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { DeviceAccess } from "@vmbridge/contracts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
@@ -22,8 +22,12 @@ import { testEncryption } from "./key.ts";
 
 const minute = 60_000;
 const hour = 60 * minute;
+const day = 24 * hour;
+/** Moves the clock on, for VM Bridge too. */
+const pass = (ms: number) => setSystemTime(new Date(Date.now() + ms));
 const cleanups: (() => unknown)[] = [];
 afterEach(() => {
+  setSystemTime();
   for (const clean of cleanups.splice(0).reverse()) clean();
 });
 
@@ -47,6 +51,8 @@ function fakeT3(vmId: string, { served = true } = {}) {
     shell: { projects: [] as Wire[], threads: [] as Wire[], archivedThreads: [] },
     asked: [] as { tag: string; payload: Wire }[],
     failing: false,
+    /** Its database cannot be read. */
+    unreadable: false,
   };
   let follow: ((frame: Frame) => void) | undefined;
   let count: ((frame: Frame) => void) | undefined;
@@ -90,7 +96,7 @@ function fakeT3(vmId: string, { served = true } = {}) {
       return () => {};
     },
   } as unknown as Backend;
-  const box = { provider: "boxd", run: async () => ({ ok: true, exitCode: 0, stdout: JSON.stringify(state.needs), stderr: "" }) } as unknown as Box;
+  const box = { provider: "boxd", run: async () => ({ ok: !state.unreadable, exitCode: Number(state.unreadable), stdout: JSON.stringify(state.needs), stderr: "no such column" }) } as unknown as Box;
   return {
     ...state,
     state,
@@ -107,11 +113,11 @@ function fakeT3(vmId: string, { served = true } = {}) {
 }
 
 /** vm1 is the home VM and holds project p1, vm2 holds p2. `start` opens VM Bridge again on the same database. */
-function setup(t3s: Record<string, ReturnType<typeof fakeT3>>) {
+function setup(t3s: Record<string, ReturnType<typeof fakeT3>>, vmName = (n: number) => `box-${n}`) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
   Object.keys(t3s).forEach((vmId, index) => {
     const n = index + 1;
-    store.insertVm({ id: vmId, provider: "boxd", name: `box-${n}`, size: "2x8", state: "sleeping", createdAt: n });
+    store.insertVm({ id: vmId, provider: "boxd", name: vmName(n), size: "2x8", state: "sleeping", createdAt: n });
     store.insertProject({ id: `p${n}`, url: `https://github.com/acme/app${n}.git`, branch: null, title: `app${n}`, createdAt: 0 });
     store.addProjectVm(`p${n}`, vmId);
     store.setCheckout(`p${n}`, vmId, `/workspace/app${n}`);
@@ -120,7 +126,8 @@ function setup(t3s: Record<string, ReturnType<typeof fakeT3>>) {
   settings.set("t3Settings", { workflowsEnabled: true });
   const woken: string[] = [];
   const slept: string[] = [];
-  const control = { refusal: null as string | null };
+  const restarted: string[] = [];
+  const control = { refusal: null as string | null, early: true, stale: false, sleepMs: 0 };
 
   const start = () => {
     const awake = new Map<string, Backend>();
@@ -144,7 +151,10 @@ function setup(t3s: Record<string, ReturnType<typeof fakeT3>>) {
         woken.push(id);
         return connect(id);
       },
-      lease: () => () => {},
+      lease: (id: string, { touch = true } = {}) => {
+        if (touch) fleet.touch(id);
+        return () => {};
+      },
       leased: () => false,
       place: async (projectId: string) => store.project(projectId)!.vms[0]!.vmId,
       any: async () => "vm1",
@@ -153,7 +163,10 @@ function setup(t3s: Record<string, ReturnType<typeof fakeT3>>) {
       moving: () => null,
       reserved: () => null,
       ending: async () => false,
-      stale: () => false,
+      stale: () => control.stale,
+      restart: async (id: string, idle: (backend: Backend) => Promise<boolean>) => {
+        if (await idle(awake.get(id)!)) restarted.push(id);
+      },
       t3Update: () => null,
       waitingForMachine: () => false,
       writingCredentials: () => false,
@@ -167,14 +180,22 @@ function setup(t3s: Record<string, ReturnType<typeof fakeT3>>) {
         if (settled && !(await settled(awake.get(id)!))) return false;
         awake.delete(id);
         slept.push(id);
-        store.updateVm(id, { state: "sleeping", lastSleptAt: Date.now() });
+        store.updateVm(id, { state: "sleeping" });
         fleet.emit("offline", id);
+        await Bun.sleep(control.sleepMs);
+        store.updateVm(id, { lastSleptAt: Date.now() });
         return true;
       },
     }) as unknown as Fleet;
+    /** The provider paused the VM, so nothing could be asked first. */
+    const drop = (id: string) => {
+      awake.delete(id);
+      store.updateVm(id, { state: "sleeping", lastSleptAt: Date.now() });
+      fleet.emit("offline", id);
+    };
     const recorded: Parameters<Traffic["record"]>[0][] = [];
     const traffic = { record: (event: (typeof recorded)[number]) => void recorded.push(event), problems: () => ({ vms: new Map() }) } as unknown as Traffic;
-    const hub = new Hub(store, settings, fleet, traffic, { get: () => null, lastDisk: () => null }, { refusal: () => control.refusal, notice: () => null, allowsEarlyWake: () => true });
+    const hub = new Hub(store, settings, fleet, traffic, { get: () => null, lastDisk: () => null }, { refusal: () => control.refusal, notice: () => null, allowsEarlyWake: () => control.early });
     const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false);
     cleanups.push(() => hub.close());
     let id = 0;
@@ -190,9 +211,9 @@ function setup(t3s: Record<string, ReturnType<typeof fakeT3>>) {
         error: () => ((exit()?.cause as Wire[] | undefined)?.[0]?.error ?? (exit()?.cause as Wire[] | undefined)?.[0]) as Wire | undefined,
       };
     };
-    return { hub, fleet, ask, recorded, connect };
+    return { hub, fleet, ask, recorded, connect, drop };
   };
-  return { store, settings, woken, slept, control, start };
+  return { store, settings, woken, slept, restarted, control, start };
 }
 
 const settle = () => Bun.sleep(1);
@@ -330,6 +351,40 @@ describe("workflow runs on every VM", () => {
     expect(shown).toEqual({ workflowRun: { environmentId: bridgeId, runId: "vm1.abc", workflow: "triage", step: "fix" }, text: `[run](/workflows?env=${bridgeId}&run=vm1.abc)` });
     expect(hub.into({ text: (shown as { text: string }).text }, "vm1")).toEqual({ text: link });
   });
+
+  test("a thread that a run on another VM started links to the run on that VM", async () => {
+    const t3s = { vm1: fakeT3("vm1"), vm2: fakeT3("vm2") };
+    const { start, settings } = setup(t3s);
+    const { hub, connect } = start();
+    await Promise.all([connect("vm1"), connect("vm2")]);
+    const client = settings.get("bridgeId");
+    const origin = (environmentId: string) => ({ workflowRun: { environmentId, runId: "abc" }, text: `/workflows?env=${environmentId}&run=abc` });
+    expect(hub.out(origin("env-vm1"), "vm2")).toEqual({ workflowRun: { environmentId: client, runId: "vm1.abc" }, text: `/workflows?env=${client}&run=vm1.abc` });
+    // A machine that is none of the VMs keeps its own.
+    expect(hub.out(origin("env-laptop"), "vm2")).toEqual(origin("env-laptop"));
+  });
+
+  test("an open page that reads a run again and again does not keep its VM awake", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.state.list.runs = [run("a")];
+    vm1.state.details = { a: { run: run("a"), steps: [], references: [] } };
+    const { start, slept } = setup({ vm1 });
+    const { connect, hub, ask, fleet } = start();
+    await connect("vm1");
+    fleet.touch("vm1");
+    for (let i = 0; i < 6; i++) {
+      pass(minute);
+      expect((await ask("workflows.get", { runId: "vm1.a" })).value).toMatchObject({ run: { runId: "vm1.a" } });
+    }
+    await hub.sweep();
+    expect(slept).toEqual(["vm1"]);
+    // Acting on a run is use.
+    await connect("vm1");
+    pass(hour);
+    await ask("workflows.resume", { runId: "vm1.a" });
+    await hub.sweep();
+    expect(slept).toEqual(["vm1"]);
+  });
 });
 
 describe("workflow files", () => {
@@ -382,6 +437,51 @@ describe("workflow files", () => {
     }
     await ask("workflows.saveDefinition", { name: "box-2/release.ts", source: "new" });
     expect([t3s.vm1.files.get("release.ts"), t3s.vm2.files.get("release.ts")]).toEqual(["one", "new"]);
+  });
+
+  test("VMs of the same name go by their IDs, so a file's name means the same file after a restart and once a VM is gone", async () => {
+    const t3s = { vm1: fakeT3("vm1"), vm2: fakeT3("vm2") };
+    for (const [id, t3] of Object.entries(t3s)) t3.files.set("release.ts", id);
+    const bridge = setup(t3s, () => "box");
+    const first = bridge.start();
+    await first.connect("vm2");
+    await first.connect("vm1");
+    await settle();
+    const list = async ({ ask }: typeof first) => (await ask("workflows.getDefinition")).value.files as { name: string; source: string }[];
+    const before = await list(first);
+    expect(before.map(({ name, source }) => [name, source])).toEqual([["vm1/release.ts", "vm1"], ["vm2/release.ts", "vm2"]]);
+    for (const id of ["vm1", "vm2"]) await first.fleet.sleep(id);
+
+    const again = bridge.start();
+    expect(await list(again)).toEqual(before);
+    for (const { name } of before) await again.ask("workflows.saveDefinition", { name, source: `saved as ${name}` });
+    expect([t3s.vm1.files.get("release.ts"), t3s.vm2.files.get("release.ts")]).toEqual(["saved as vm1/release.ts", "saved as vm2/release.ts"]);
+    await again.ask("workflows.deleteDefinition", { name: "box/release.ts" });
+    expect([t3s.vm1.files.size, t3s.vm2.files.size]).toEqual([1, 1]);
+
+    bridge.store.db.run("DELETE FROM vms WHERE id = 'vm1'");
+    again.fleet.emit("offline", "vm1");
+    expect((await again.ask("workflows.deleteDefinition", { name: "vm1/release.ts" })).value).toMatchObject({ changed: false });
+    expect(t3s.vm2.files.size).toBe(1);
+    // Open in an editor since before, under the name it had then.
+    await again.ask("workflows.deleteDefinition", { name: "vm2/release.ts" });
+    expect(t3s.vm2.files.size).toBe(0);
+  });
+
+  test("a new file never replaces one on a VM whose files were not read yet", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.files.set("triage.ts", "written before VM Bridge read workflows");
+    const { start } = setup({ vm1 });
+    const { ask } = start();
+    const refused = { changed: false, problems: [{ message: "A file with this name already exists." }] };
+    expect((await ask("workflows.saveDefinition", { name: "triage.ts", source: "p1" })).value).toEqual(refused);
+    expect(vm1.files.get("triage.ts")).toBe("written before VM Bridge read workflows");
+    // Known from here on, so its editor shows it, and saving there is a change to it.
+    expect(names((await ask("workflows.getDefinition")).value)).toEqual(["triage.ts"]);
+    expect((await ask("workflows.saveDefinition", { name: "triage.ts", source: "p1" })).value).toMatchObject({ changed: true });
+    vm1.state.failing = true;
+    expect((await ask("workflows.saveDefinition", { name: "other.ts", source: "p1" })).value).toMatchObject({ changed: false });
+    expect([...vm1.files.keys()]).toEqual(["triage.ts"]);
   });
 
   test("a change to the files on a VM has clients read them again, with a revision a restart does not repeat", async () => {
@@ -463,7 +563,7 @@ describe("a VM with workflows", () => {
   test("stays awake while a run works, not while one only waits for a person or can no longer go on", async () => {
     const vm1 = fakeT3("vm1");
     vm1.state.list = { workflows: scheduled, runs: [run("stuck", { status: "running", endedAt: null, retired: true }), run("asks", { status: "waiting", endedAt: null })], questions: [] };
-    vm1.state.needs = { ...idle, running: ["stuck", "works"] };
+    vm1.state.needs = { ...idle, running: ["stuck", "works"].map((id) => ({ run: id, changedAt: Date.now() })) };
     vm1.state.list.runs.push(run("works", { status: "running", endedAt: null, title: "Release 1.2" }));
     const { start, slept, store } = setup({ vm1 });
     const { connect, hub } = start();
@@ -472,36 +572,214 @@ describe("a VM with workflows", () => {
     expect(slept).toEqual([]);
     // Named to whoever asks for a sleep, a restart or a delete.
     expect(await runningOn({ store, hub, openCodeSessions: { get: () => [] }, commands: { on: () => [] } } as never, store.vm("vm1")!)).toEqual(["Release 1.2"]);
-    vm1.state.needs = { ...idle, running: ["stuck"] };
+    vm1.state.needs = { ...idle, running: [{ run: "stuck", changedAt: Date.now() }] };
     await hub.sweep(Date.now() + 2 * hour);
     expect(slept).toEqual(["vm1"]);
   });
 
-  test("wakes when a paused run resumes by itself, and every hour for what its T3 only finds by asking", async () => {
+  test("wakes when a paused run resumes by itself", async () => {
     const vm1 = fakeT3("vm1");
-    const resumesAt = Date.now() + 20 * minute;
-    vm1.state.list = { workflows: scheduled, runs: [run("paused", { status: "paused", endedAt: null, resumesAt: new Date(resumesAt).toISOString() })], questions: [] };
-    vm1.state.needs = { ...idle, polls: [{ trigger: 'tick/["issues","p1",[],""]' }] };
-    const { start } = setup({ vm1 });
+    const resumesAt = new Date(Date.now() + 40 * minute).toISOString();
+    vm1.state.list = { workflows: [], runs: [run("paused", { status: "paused", endedAt: null, resumesAt })], questions: [] };
+    const { start, woken } = setup({ vm1 });
     const { connect, hub } = start();
     await connect("vm1");
     await hub.sleepNow("vm1");
-    expect(hub.nextRun("vm1")).toBe(resumesAt);
-    vm1.state.list.runs = [];
+    pass(37 * minute);
+    await hub.sweep();
+    expect(woken).toEqual([]);
+    pass(2 * minute);
+    await hub.sweep();
+    expect(woken).toEqual(["vm1"]);
+  });
+
+  test("wakes every hour for new issues and pull requests, daily for a run that waited a week for one, and for neither past the budget", async () => {
+    const look = async (polls: WorkflowNeeds["polls"], early = true) => {
+      setSystemTime();
+      const vm1 = fakeT3("vm1");
+      vm1.state.list = { workflows: [{ name: "tick", version: 1, triggers: ["new issues in p1"] }], runs: [run("pr", { status: "waiting", endedAt: null })], questions: [] };
+      vm1.state.needs = { ...idle, polls };
+      const { start, woken, control } = setup({ vm1 });
+      control.early = early;
+      const { connect, hub } = start();
+      await connect("vm1");
+      await hub.sleepNow("vm1");
+      const wokenBy = [];
+      for (const ms of [50 * minute, 10 * minute, 22 * hour, hour]) {
+        pass(ms);
+        await hub.sweep();
+        wokenBy.push(woken.length > 0);
+      }
+      return wokenBy;
+    };
+    const waits = (since: number) => [{ run: "pr", since: Date.now() - since }];
+    expect(await look([{ trigger: 'tick/["issues","p1",[],""]' }])).toEqual([false, true, true, true]);
+    expect(await look(waits(6 * day))).toEqual([false, true, true, true]);
+    expect(await look(waits(8 * day))).toEqual([false, false, false, true]);
+    expect(await look([{ trigger: 'tick/["issues","p1",[],""]' }], false)).toEqual([false, false, false, false]);
+  });
+
+  test("keeps its schedule when the read before a sleep fails, and looks within the hour when the time is far off", async () => {
+    for (const [ahead, wakesAfter] of [[30 * minute, 29 * minute], [5 * hour, 59 * minute]] as const) {
+      setSystemTime();
+      const vm1 = fakeT3("vm1");
+      vm1.state.list.workflows = scheduled;
+      vm1.state.needs = { ...idle, times: [{ trigger: "tick/every:10800000", at: Date.now() + ahead }] };
+      const { start, woken } = setup({ vm1 });
+      const { connect, hub } = start();
+      await connect("vm1");
+      await settle();
+      vm1.state.unreadable = true;
+      await hub.sleepNow("vm1");
+      pass(wakesAfter - 5 * minute);
+      await hub.sweep();
+      expect(woken).toEqual([]);
+      pass(5 * minute);
+      await hub.sweep();
+      expect(woken).toEqual(["vm1"]);
+    }
+  });
+
+  test("wakes for a time that came while it went to sleep, also right after a read that failed", async () => {
+    for (const unreadable of [false, true]) {
+      const vm1 = fakeT3("vm1");
+      vm1.state.list.workflows = scheduled;
+      vm1.state.needs = { ...idle, times: [{ trigger: "tick/every:10800000", at: Date.now() + 20 }] };
+      const { start, woken, control, store } = setup({ vm1 });
+      const { connect, hub } = start();
+      await connect("vm1");
+      await settle();
+      vm1.state.unreadable = unreadable;
+      control.sleepMs = 40;
+      const { at } = vm1.state.needs.times[0]!;
+      await hub.sleepNow("vm1");
+      expect(store.vm("vm1")!.lastSleptAt).toBeGreaterThan(at);
+      await hub.sweep();
+      expect(woken).toEqual(["vm1"]);
+    }
+  });
+
+  test("wakes for a schedule saved just before its connection was lost, and within the hour for what was not read yet", async () => {
+    const vm1 = fakeT3("vm1");
+    const { start, woken } = setup({ vm1 });
+    const { connect, hub, drop } = start();
     await connect("vm1");
-    const before = Date.now();
+    await settle();
+    vm1.state.list.workflows = scheduled;
+    vm1.state.needs = { ...idle, times: [{ trigger: "tick/every:10800000", at: Date.now() + 30 * minute }] };
+    vm1.reload();
+    await settle();
+    drop("vm1");
+    pass(29 * minute);
+    await hub.sweep();
+    expect(woken).toEqual(["vm1"]);
+
+    // Awake for long since the last read, it may have started a run that sleeps, or a schedule that moved on.
+    vm1.state.needs = { ...idle, times: [{ trigger: "tick/every:10800000", at: Date.now() + 5 * hour }] };
+    await settle();
+    vm1.reload();
+    await settle();
+    pass(10 * minute);
+    drop("vm1");
+    pass(59 * minute);
+    await hub.sweep();
+    expect(woken).toEqual(["vm1", "vm1"]);
+  });
+
+  test("is woken three times at most while its database cannot be read, and again once it can", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.state.list.workflows = scheduled;
+    vm1.state.unreadable = true;
+    const { start, woken } = setup({ vm1 });
+    const { connect, hub } = start();
+    await connect("vm1");
+    await settle();
     await hub.sleepNow("vm1");
-    expect(hub.nextRun("vm1")).toBeWithin(before + hour, Date.now() + hour + 1);
+    const at: number[] = [];
+    const began = Date.now();
+    // Every quarter of an hour for two days, asleep again right after each wake.
+    for (let i = 0; i < 2 * 24 * 4; i++) {
+      pass(15 * minute);
+      await hub.sweep();
+      if (woken.length === at.length) continue;
+      at.push(Math.round((Date.now() - began) / hour));
+      await settle();
+      await hub.sleepNow("vm1");
+    }
+    expect(at).toEqual([1, 2, 3]);
+
+    vm1.state.unreadable = false;
+    vm1.state.needs = { ...idle, times: [{ trigger: "tick/every:10800000", at: Date.now() + 3 * hour }] };
+    await connect("vm1");
+    await settle();
+    await hub.sleepNow("vm1");
+    pass(3 * hour);
+    await hub.sweep();
+    expect(woken).toHaveLength(4);
+  });
+
+  test("is not woken for a time T3 left behind, such as of a schedule it cannot start", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.state.list.workflows = scheduled;
+    vm1.state.needs = { ...idle, times: [{ trigger: "tick/every:10800000", at: Date.now() - 10 * minute }] };
+    const { start, woken } = setup({ vm1 });
+    const { connect, hub } = start();
+    await connect("vm1");
+    await settle();
+    await hub.sleepNow("vm1");
+    for (let i = 0; i < 4; i++) {
+      pass(hour);
+      await hub.sweep();
+    }
+    expect(woken).toEqual([]);
+  });
+
+  test("is not held awake by a run in which nothing changed for six hours", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.state.list = { workflows: scheduled, runs: [run("hangs", { status: "running", endedAt: null })], questions: [] };
+    vm1.state.needs = { ...idle, running: [{ run: "hangs", changedAt: Date.now() }] };
+    const { start, slept } = setup({ vm1 });
+    const { connect, hub } = start();
+    await connect("vm1");
+    pass(5 * hour);
+    await hub.sweep();
+    expect(slept).toEqual([]);
+    pass(2 * hour);
+    await hub.sweep();
+    expect(slept).toEqual(["vm1"]);
+  });
+
+  test("neither sleeps nor restarts when a run starts after VM Bridge first looked", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.state.list.workflows = scheduled;
+    const { start, slept, restarted, control } = setup({ vm1 });
+    const { connect, hub } = start();
+    await connect("vm1");
+    await settle();
+    const works = { ...idle, running: [{ run: "works", changedAt: Date.now() + 2 * hour }] };
+    // It starts while the sleep saves what the VM has.
+    hub.workflows.keep = async () => void (vm1.state.needs = works);
+    pass(hour);
+    await hub.sweep();
+    expect(slept).toEqual([]);
+
+    control.stale = true;
+    await hub.credentialsChanged();
+    expect(restarted).toEqual([]);
+    vm1.state.needs = idle;
+    await hub.credentialsChanged();
+    expect(restarted).toEqual(["vm1"]);
   });
 
   test("still sleeps when its next run cannot be read, and says so", async () => {
     const vm1 = fakeT3("vm1");
     vm1.state.list.workflows = scheduled;
-    Object.assign(vm1.box, { run: async () => ({ ok: false, exitCode: 1, stdout: "", stderr: "no such column" }) });
+    vm1.state.unreadable = true;
     const { start, slept } = setup({ vm1 });
     const { connect, hub, recorded } = start();
     await connect("vm1");
-    await hub.sweep(Date.now() + hour);
+    pass(hour);
+    await hub.sweep();
     expect(slept).toEqual(["vm1"]);
     expect(recorded.find((event) => event.status === "error")).toMatchObject({ operation: "Could not read when workflows run next", vmId: "vm1" });
   });
@@ -517,7 +795,7 @@ describe("a VM with workflows", () => {
     const hooks = () => hub.webhooksOnVms().map(({ vmId, task, token }) => [vmId, task.id, task.enabled, token]);
     expect(hooks()).toEqual([["vm1", "wf-on%20push.in%2Ebox", true, "t1"]]);
     settings.set("t3Settings", { workflowsEnabled: false });
-    expect([hooks(), hub.nextRun("vm1")]).toEqual([[], null]);
+    expect(hooks()).toEqual([]);
   });
 
   test("keeps them through Labs being off, and wakes once it is on again to see what came due", async () => {
@@ -530,12 +808,14 @@ describe("a VM with workflows", () => {
     settings.set("t3Settings", { workflowsEnabled: false });
     vm1.state.list = { workflows: [], runs: [], questions: [] };
     vm1.reload();
-    await hub.sweep(Date.now() + hour);
-    await hub.sweep(Date.now() + 5 * hour);
+    pass(hour);
+    await hub.sweep();
+    pass(5 * hour);
+    await hub.sweep();
     expect([slept, woken]).toEqual([["vm1"], []]);
     settings.set("t3Settings", { workflowsEnabled: true });
     expect(ids((await ask("workflows.subscribe")).values()[0]!.runs)).toEqual(["vm1.a"]);
-    await hub.sweep(Date.now() + 5 * hour);
+    await hub.sweep();
     await settle();
     expect(woken).toEqual(["vm1"]);
   });
@@ -562,31 +842,33 @@ describe("what T3's database says of its workflows", () => {
     // The columns of T3 0.1.17 that are read.
     db.exec(`
       PRAGMA journal_mode = WAL;
-      CREATE TABLE workflow_runs (run_id TEXT, status TEXT, ended_at TEXT);
-      CREATE TABLE workflow_steps (run_id TEXT, name TEXT, kind TEXT, status TEXT, detail TEXT, thread_id TEXT, environment_id TEXT);
-      CREATE TABLE workflow_waits (run_id TEXT, deadline TEXT, signalled_at TEXT, watch_json TEXT);
+      CREATE TABLE workflow_runs (run_id TEXT, status TEXT, updated_at TEXT, ended_at TEXT);
+      CREATE TABLE workflow_steps (run_id TEXT, name TEXT, kind TEXT, status TEXT, detail TEXT, thread_id TEXT, environment_id TEXT, started_at TEXT, ended_at TEXT);
+      CREATE TABLE workflow_waits (run_id TEXT, deadline TEXT, opened_at TEXT, signalled_at TEXT, watch_json TEXT);
       CREATE TABLE workflow_triggers (trigger_id TEXT, next_at TEXT);
       CREATE TABLE workflow_hooks (hook_id TEXT, token TEXT);
-      INSERT INTO workflow_runs VALUES ('code', 'running', NULL), ('beside', 'waiting', NULL), ('linked', 'waiting', NULL), ('starting', 'waiting', NULL),
-        ('local', 'waiting', NULL), ('naps', 'waiting', NULL), ('asks', 'waiting', NULL), ('pr', 'waiting', NULL), ('paused', 'paused', NULL), ('done', 'completed', '2026-12-01T00:00:00Z');
-      INSERT INTO workflow_steps VALUES ('beside', 's', 'step', 'running', NULL, NULL, NULL), ('linked', 's', 'agent', 'running', NULL, 't1', 'env-2'), ('starting', 's', 'agent', 'running', NULL, NULL, NULL),
-        ('local', 's', 'agent', 'running', NULL, 't2', NULL), ('naps', 's', 'sleep', 'running', '2026-12-26T10:00:00.000Z', NULL, NULL), ('naps', 'before', 'sleep', 'completed', '2026-12-24T10:00:00.000Z', NULL, NULL),
-        ('paused', 's', 'step', 'running', NULL, NULL, NULL);
-      INSERT INTO workflow_waits VALUES ('asks', '2026-12-27T10:00:00.000Z', NULL, NULL), ('asks', '2026-12-25T10:00:00.000Z', '2026-12-25T09:00:00.000Z', NULL),
-        ('pr', NULL, NULL, '{"pullRequest":{},"until":"merged"}'), ('local', NULL, NULL, '{"agent":{}}');
+      INSERT INTO workflow_runs SELECT column1, column2, '2026-12-25T01:00:00.000Z', column3 FROM (VALUES ('code', 'running', NULL), ('beside', 'waiting', NULL), ('linked', 'waiting', NULL), ('starting', 'waiting', NULL),
+        ('local', 'waiting', NULL), ('naps', 'waiting', NULL), ('asks', 'waiting', NULL), ('pr', 'waiting', NULL), ('paused', 'paused', NULL), ('done', 'completed', '2026-12-01T00:00:00Z'));
+      INSERT INTO workflow_steps VALUES ('beside', 's', 'step', 'running', NULL, NULL, NULL, '2026-12-25T03:00:00.000Z', NULL), ('linked', 's', 'agent', 'running', NULL, 't1', 'env-2', '2026-12-25T00:30:00.000Z', NULL),
+        ('starting', 'first', 'step', 'completed', NULL, NULL, NULL, '2026-12-25T01:00:00.000Z', '2026-12-25T02:00:00.000Z'), ('starting', 's', 'agent', 'running', NULL, NULL, NULL, '2026-12-25T01:30:00.000Z', NULL),
+        ('local', 's', 'agent', 'running', NULL, 't2', NULL, '2026-12-25T01:00:00.000Z', NULL), ('naps', 's', 'sleep', 'running', '2026-12-26T10:00:00.000Z', NULL, NULL, '2026-12-25T01:00:00.000Z', NULL),
+        ('naps', 'before', 'sleep', 'completed', '2026-12-24T10:00:00.000Z', NULL, NULL, '2026-12-24T01:00:00.000Z', '2026-12-24T10:00:00.000Z'), ('paused', 's', 'step', 'running', NULL, NULL, NULL, '2026-12-25T01:00:00.000Z', NULL);
+      INSERT INTO workflow_waits VALUES ('asks', '2026-12-27T10:00:00.000Z', '2026-12-25T01:00:00.000Z', NULL, NULL), ('asks', '2026-12-25T10:00:00.000Z', '2026-12-25T01:00:00.000Z', '2026-12-25T09:00:00.000Z', NULL),
+        ('pr', NULL, '2026-12-20T01:00:00.000Z', NULL, '{"pullRequest":{},"until":"merged"}'), ('local', NULL, '2026-12-25T01:00:00.000Z', NULL, '{"agent":{}}');
       INSERT INTO workflow_triggers VALUES ('a/b/every:3600000', '2026-12-25T11:00:00.000Z'), ('a/daily:09:00:1,2', '2026-12-28T09:00:00.000Z'), ('a/["issues","p1",["every:1"],""]', '2026-12-25T00:00:00.000Z');
       INSERT INTO workflow_hooks VALUES ('wf-a.push', 'token');
     `);
     const needs = await readWorkflowNeeds(box, dir);
-    expect({ ...needs, running: needs.running.sort() }).toEqual({
-      running: ["beside", "code", "linked", "starting"],
+    expect({ ...needs, running: needs.running.map(({ run, changedAt }) => [run, new Date(changedAt).toISOString().slice(11, 16)]).sort() }).toEqual({
+      // The last of what T3 noted of the run and of its steps, as a step's start does not count as a change of its run.
+      running: [["beside", "03:00"], ["code", "01:00"], ["linked", "01:00"], ["starting", "02:00"]],
       times: [
         { trigger: "a/b/every:3600000", at: Date.parse("2026-12-25T11:00:00.000Z") },
         { trigger: "a/daily:09:00:1,2", at: Date.parse("2026-12-28T09:00:00.000Z") },
         { run: "asks", at: Date.parse("2026-12-27T10:00:00.000Z") },
         { run: "naps", at: Date.parse("2026-12-26T10:00:00.000Z") },
       ],
-      polls: [{ trigger: 'a/["issues","p1",["every:1"],""]' }, { run: "pr" }],
+      polls: [{ trigger: 'a/["issues","p1",["every:1"],""]' }, { run: "pr", since: Date.parse("2026-12-20T01:00:00.000Z") }],
       hooks: [{ id: "wf-a.push", token: "token" }],
     });
     db.close();

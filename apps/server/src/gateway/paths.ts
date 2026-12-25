@@ -30,6 +30,8 @@ export interface Environments {
   vm: string;
   client: string;
   localThread?: (environmentId: string, threadId: string) => boolean;
+  /** The VM whose T3 has this environment ID. */
+  vmOf?: (environmentId: string) => string | undefined;
   /** Whether a thread is on another VM, so a link to it keeps VM Bridge's ID on its way into this one. */
   elsewhere?: (threadId: string) => boolean;
 }
@@ -46,14 +48,23 @@ export function translate(value: unknown, vmId: string, direction: Direction, pr
 
   const [from, to] = direction === "out" ? [environments?.vm, environments?.client] : [environments?.client, environments?.vm];
   // T3's `t3-thread://v2/<environment>/<thread>` links, and the hosted `/threads/<environment>/<thread>` form.
-  const runLink = (environment: string, side: Direction) => `/workflows?env=${environment}&run=${side === "out" ? runOnVm(vmId, "") : ""}`;
-  const link = (item: string) => {
+  const threadLink = (item: string) => {
     if (!from || !to || !item.includes(from)) return item;
-    const linked = item.replaceAll(runLink(from, direction === "out" ? "in" : "out"), runLink(to, direction));
-    if (direction === "out") return linked.replaceAll(`t3-thread://v2/${from}/`, `t3-thread://v2/${to}/`).replaceAll(`/threads/${from}/`, `/threads/${to}/`);
-    return linked.replace(/(t3-thread:\/\/v2\/|\/threads\/)([\w-]+)\/([\w%.~:-]*)/g, (match, prefix: string, environment: string, thread: string) =>
+    if (direction === "out") return item.replaceAll(`t3-thread://v2/${from}/`, `t3-thread://v2/${to}/`).replaceAll(`/threads/${from}/`, `/threads/${to}/`);
+    return item.replace(/(t3-thread:\/\/v2\/|\/threads\/)([\w-]+)\/([\w%.~:-]*)/g, (match, prefix: string, environment: string, thread: string) =>
       environment !== from || environments?.elsewhere?.(decoded(thread)) ? match : `${prefix}${to}/${thread}`);
   };
+  // A run can be on another VM than the text that links to it. On the way in, only this VM's own get its ID, as for threads.
+  const runVm = (environment: string) => (environment === environments?.vm ? vmId : environments?.vmOf?.(environment));
+  const runLink = (item: string) => {
+    if (!from || !to || !item.includes("/workflows?env=")) return item;
+    if (direction === "in") return item.replaceAll(`/workflows?env=${from}&run=${runOnVm(vmId, "")}`, `/workflows?env=${to}&run=`);
+    return item.replace(/\/workflows\?env=([\w-]+)&run=/g, (match, environment: string) => {
+      const owner = runVm(environment);
+      return owner ? `/workflows?env=${to}&run=${runOnVm(owner, "")}` : match;
+    });
+  };
+  const link = (item: string) => runLink(threadLink(item));
 
   const path = (item: string) => {
     for (const checkout of checkouts) {
@@ -85,9 +96,10 @@ export function translate(value: unknown, vmId: string, direction: Direction, pr
         copy.environmentId = environments.client;
       }
       // The run a thread is a step of.
-      if (direction === "out" && key === "workflowRun" && environments && copy.environmentId === environments.vm) {
-        copy.environmentId = environments.client;
-        copy.runId = runOnVm(vmId, String(copy.runId));
+      const runOwner = direction === "out" && key === "workflowRun" ? runVm(String(copy.environmentId)) : undefined;
+      if (runOwner) {
+        copy.environmentId = environments!.client;
+        copy.runId = runOnVm(runOwner, String(copy.runId));
       }
       return copy;
     }

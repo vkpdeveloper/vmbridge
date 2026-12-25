@@ -66,8 +66,14 @@ interface Copy {
   list: List;
   counts: Counts;
   files: { files: DefinitionFile[]; problems: Problem[] };
-  /** When T3 next needs the VM awake, as last read from it. */
+  /** When a schedule or a run next goes on by itself, as last read from the VM, or guessed where that failed. */
   nextAt: number | null;
+  /** When to wake the VM for what its T3 finds only by asking. */
+  lookAt: number | null;
+  /** When both were last read. */
+  readAt: number;
+  /** How often VM Bridge woke the VM for them since a read last worked. */
+  tries: number;
   hooks: WorkflowNeeds["hooks"];
 }
 
@@ -76,6 +82,9 @@ const emptyCopy = (): Copy => ({
   counts: { needsYou: 0, active: 0, total: 0 },
   files: { files: [], problems: [] },
   nextAt: null,
+  lookAt: null,
+  readAt: 0,
+  tries: 0,
   hooks: [],
 });
 
@@ -84,8 +93,15 @@ const emptyCopy = (): Copy => ({
  * on. T3 asks every minute, which would keep the VM awake for good, and misses nothing by asking later.
  */
 const lookEveryMs = 60 * 60_000;
-/** A time longer past than this is not one T3 is about to act on. */
-const pastMs = 2 * 60_000;
+/** A run that has waited this long for its pull request can wait a day between looks. */
+const longWaitMs = 7 * 24 * 60 * 60_000;
+const lookDailyMs = 24 * 60 * 60_000;
+/** A VM wakes this long before T3 needs it. A time longer past than this is one T3 did not act on, and will not now. */
+const nearMs = 2 * 60_000;
+/** A run in which nothing changed for this long hangs, and no longer keeps its VM awake. */
+const hungMs = 6 * 60 * 60_000;
+/** Wakes in a row after which T3's record could still not be read. Then only something else wakes the VM. */
+const maxTries = 3;
 const saveDelayMs = 2_000;
 /** The most runs T3 lists about one issue or pull request. */
 const maxAbout = 500;
@@ -96,6 +112,7 @@ const oldestFirst = (left: Question, right: Question) => byText(left.askedAt, ri
 const questionKey = ({ runId, name }: { runId: string; name: string }) => JSON.stringify([runId, name]);
 /** Changes whenever T3 changed the run, so a saved copy with the same stamp is current. */
 const stampOf = (run: Run) => JSON.stringify([run.updatedAt, run.progress ?? null]);
+const isSchedule = (trigger: string) => /^(every|daily at) /.test(trigger);
 const folded = (value: unknown) => (typeof value === "string" ? value.trim().toLowerCase() : value);
 
 const answer = (call: ToolCall, value: unknown) => call.client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success", value } });
@@ -143,10 +160,16 @@ export class Workflows {
     this.events.setMaxListeners(0);
     for (const vm of hub.store.vms()) {
       const saved = hub.store.workflowCopy<Copy>(vm.id, "state");
-      if (saved) this.copies.set(vm.id, saved);
+      if (!saved) continue;
+      this.copies.set(vm.id, saved);
+      // VM Bridge stopped while it was awake, so what came up since is not known.
+      if (vm.state !== "sleeping") this.guess(saved, Date.now());
     }
-    hub.on("awake", (vmId) => void this.readHooks(vmId));
+    hub.on("awake", (vmId) => void this.running(vmId));
     hub.on("offline", (vmId) => {
+      const copy = this.copies.get(vmId);
+      // Not read just before, as a sleep does: its connection was lost, or Labs is off.
+      if (copy && Date.now() - copy.readAt > nearMs) this.guess(copy, Date.now());
       this.save(vmId);
       if (!hub.store.vm(vmId)) this.copies.delete(vmId);
       if (hub.store.vmState(vmId) === "gone" || !this.copies.has(vmId)) this.events.emit("change");
@@ -187,20 +210,17 @@ export class Workflows {
     });
   }
 
+  /** Returns whether T3 said which files there are. Schedules and webhooks are new with the files, so those are read again too. */
   private async readFiles(vmId: string, backend: Backend) {
     const copy = this.copies.get(vmId);
     const read = await backend.call<Copy["files"]>("workflows.getDefinition", {}).catch(() => null);
-    if (!copy || !read) return;
+    if (!copy || !read) return false;
     copy.files = { files: read.files, problems: read.problems };
     this.revision++;
     this.saveSoon(vmId);
     this.events.emit("change");
-    await this.readHooks(vmId);
-  }
-
-  /** The address of a webhook is made as its file loads, so it is read again then. */
-  private async readHooks(vmId: string) {
-    if (this.copies.get(vmId)?.list.workflows.some((workflow) => workflow.triggers.some((trigger) => trigger.startsWith("webhook ")))) await this.running(vmId);
+    void this.running(vmId);
+    return true;
   }
 
   private saveSoon(vmId: string) {
@@ -255,43 +275,73 @@ export class Workflows {
    * The titles of the runs a sleep now would cut off on an awake VM. Asking runs a command on the VM, which also reads
    * when T3 next needs it awake, so callers ask only when the answer matters.
    */
-  async running(vmId: string, now = Date.now()): Promise<string[]> {
+  async running(vmId: string): Promise<string[]> {
     const copy = this.copies.get(vmId);
-    if (!copy || !this.holds(vmId)) return [];
-    if (!this.on(vmId)) {
-      // What comes due while Labs is off is not known here, so the VM wakes to see once it is on again.
-      copy.nextAt = now + lookEveryMs;
-      this.save(vmId);
-      return [];
-    }
+    if (!copy || !this.on(vmId) || !this.holds(vmId)) return [];
     const box = this.hub.fleet.box(vmId);
     if (!box) return [];
-    const { list } = copy;
-    // A run whose version is no longer in any file does not go on.
-    const stuck = new Set(list.runs.filter((run) => run.retired).map((run) => run.runId));
-    const live = <T extends { trigger?: string; run?: string }>({ trigger, run }: T) =>
-      run !== undefined ? !stuck.has(run) : list.workflows.some(({ name }) => trigger?.startsWith(`${name}/`));
-    const resumes = list.runs.flatMap((run) => (run.status === "paused" && run.resumesAt ? [Date.parse(run.resumesAt)] : []));
-    let needs: WorkflowNeeds;
+    let needs: WorkflowNeeds | undefined;
     try {
       needs = await readWorkflowNeeds(box);
     } catch (error) {
-      // What T3 lists still says what runs, but not when a schedule is due.
-      this.hub.traffic.record({ kind: "system", operation: "Could not read when workflows run next", vmId, status: "error", reason: message(error) });
-      needs = { running: list.runs.filter((run) => run.status === "running").map((run) => run.runId), times: [], polls: [], hooks: copy.hooks };
+      const stopped = copy.tries >= maxTries ? " The VM no longer wakes for them until this works." : "";
+      this.hub.traffic.record({ kind: "system", operation: "Could not read when workflows run next", vmId, status: "error", reason: message(error) + stopped });
     }
-    const times = [...needs.times.filter(live).map(({ at }) => at), ...resumes, ...(needs.polls.some(live) ? [now + lookEveryMs] : [])];
-    const ahead = times.filter((at) => at > now - pastMs);
-    copy.nextAt = ahead.length ? Math.min(...ahead) : null;
-    copy.hooks = needs.hooks;
+    const now = Date.now();
+    const { list } = copy;
+    // A run whose version is no longer in any file does not go on.
+    const stuck = new Set(list.runs.filter((run) => run.retired).map((run) => run.runId));
+    if (needs) {
+      const live = <T extends { trigger?: string; run?: string }>({ trigger, run }: T) =>
+        run !== undefined ? !stuck.has(run) : list.workflows.some(({ name }) => trigger?.startsWith(`${name}/`));
+      const resumes = list.runs.flatMap((run) => (run.status === "paused" && run.resumesAt ? [Date.parse(run.resumesAt)] : []));
+      const times = [...needs.times.filter(live).map(({ at }) => at), ...resumes].filter((at) => at > now - nearMs);
+      const looks = needs.polls.filter(live).map(({ since = now }) => now + (now - since > longWaitMs ? lookDailyMs : lookEveryMs));
+      copy.nextAt = times.length ? Math.min(...times) : null;
+      copy.lookAt = looks.length ? Math.min(...looks) : null;
+      copy.hooks = needs.hooks;
+      copy.tries = 0;
+    } else this.guess(copy, now);
+    copy.readAt = now;
     this.save(vmId);
+    // What T3 lists still says what runs.
+    const running = needs?.running ?? list.runs.filter((run) => run.status === "running").map((run) => ({ run: run.runId, changedAt: Date.parse(run.updatedAt) }));
     const titles = new Map(list.runs.map((run) => [run.runId, str(run.title)]));
-    return needs.running.flatMap((runId) => (stuck.has(runId) ? [] : [titles.get(runId) || "A workflow run"]));
+    return running.flatMap(({ run, changedAt }) => (stuck.has(run) || now - changedAt > hungMs ? [] : [titles.get(run) || "A workflow run"]));
   }
 
-  /** When T3 on a VM next goes on with a workflow by itself, as last read. Null: never, or not known. */
+  /** Without a read, a VM with something to wake for wakes at the time known so far, or in an hour where that is sooner or past. */
+  private guess(copy: Copy, now: number) {
+    const { workflows, runs } = copy.list;
+    const triggers = workflows.flatMap((workflow) => workflow.triggers);
+    const goesOn = runs.some((run) => run.endedAt === null && !run.retired && (run.status !== "paused" || run.resumesAt));
+    const soonest = (known: number | null) => Math.min(known !== null && known > now - nearMs ? known : Infinity, now + lookEveryMs);
+    copy.nextAt = goesOn || triggers.some(isSchedule) ? soonest(copy.nextAt) : null;
+    copy.lookAt = triggers.some((trigger) => trigger.startsWith("new ")) ? soonest(copy.lookAt) : null;
+  }
+
+  /** When a schedule or a run on a VM next goes on by itself, as last read. Null: never, or not known. */
   nextRun(vmId: string): number | null {
     return this.on(vmId) ? (this.copies.get(vmId)?.nextAt ?? null) : null;
+  }
+
+  /** Whether a sleeping VM has to wake for its workflows now. `mayLook` is whether the budget allows a wake nobody asked for. */
+  due(vmId: string, now: number, mayLook: () => boolean) {
+    const copy = this.copies.get(vmId);
+    if (!copy || !this.on(vmId) || copy.tries >= maxTries) return false;
+    const near = (at: number | null) => at !== null && now >= at - nearMs;
+    return near(copy.nextAt) || (near(copy.lookAt) && mayLook());
+  }
+
+  /** Noted as such a wake starts. Until a read works, the next is an hour later, and only a few follow. */
+  waking(vmId: string, now: number) {
+    const copy = this.copies.get(vmId);
+    if (!copy) return;
+    copy.tries++;
+    copy.nextAt = null;
+    copy.lookAt = null;
+    this.guess(copy, now);
+    this.save(vmId);
   }
 
   /** Whether a VM has a workflow, or a run that has not ended. */
@@ -433,12 +483,21 @@ export class Workflows {
     return { vmId, runId: id.slice(at + 1) };
   }
 
-  /** T3's own answer, which says what is wrong when it refuses. Holds the VM awake until then, waking it if it sleeps. */
-  private async ask(call: ToolCall, vmId: string, payload: Wire): Promise<Exit["exit"]> {
-    const release = this.hub.fleet.lease(vmId);
+  /** The T3 of a VM, which wakes if it sleeps. */
+  private async reach(vmId: string) {
+    const backend = await this.hub.fleet.ensure(vmId);
+    if (!this.served(vmId)) throw new Error(`${this.hub.store.vmLabel(vmId)?.name ?? "This VM"} runs a T3 release without workflows.`);
+    return backend;
+  }
+
+  /**
+   * T3's own answer, which says what is wrong when it refuses. Holds the VM awake until then, waking it if it sleeps.
+   * With `touch` off, it does not count as use of the VM.
+   */
+  private async ask(call: ToolCall, vmId: string, payload: Wire, { touch = true } = {}): Promise<Exit["exit"]> {
+    const release = this.hub.fleet.lease(vmId, { touch });
     try {
-      const backend = await this.hub.fleet.ensure(vmId);
-      if (!this.served(vmId)) throw new Error(`${this.hub.store.vmLabel(vmId)?.name ?? "This VM"} runs a T3 release without workflows.`);
+      const backend = await this.reach(vmId);
       return await new Promise((resolve, reject) => {
         try {
           backend.request(call.tag, this.hub.into(payload, vmId), (frame) => frame._tag === "Exit" && resolve((frame as Exit).exit));
@@ -464,7 +523,8 @@ export class Workflows {
       if (kept) return answer(call, this.shownDetail(vmId, kept));
       if (call.client.access?.level === "view") throw new Error("This run's VM is asleep, and this device can only view.");
     }
-    const exit = await this.ask(call, vmId, { runId });
+    // The page reads its open run again whenever any run changes, which would keep the VM awake as long as it is open.
+    const exit = await this.ask(call, vmId, { runId }, { touch: false });
     if (exit._tag === "Success") return answer(call, this.shownDetail(vmId, exit.value as Detail));
     call.client.send({ _tag: "Exit", requestId: call.id, exit });
   }
@@ -503,17 +563,24 @@ export class Workflows {
     }, text);
   }
 
-  /** Every file with its VM, by the name clients know it by: its own, or after its VM's where more than one VM has it. */
+  /**
+   * Every file with its VM, by the name clients know it by: its own, or after its VM's where more than one VM has it. A VM
+   * whose name another one has too goes by its ID there, as which of them the name means would change.
+   */
   private files() {
     const found = this.live().flatMap(([vmId, copy]) => copy.files.files.map((file) => ({ vmId, file })));
-    const files = new Map<string, (typeof found)[number]>();
-    for (const entry of found) {
-      const { name } = entry.file;
-      const named = `${this.hub.store.vmLabel(entry.vmId)?.name}/${name}`;
-      const alone = found.filter((other) => other.file.name === name).length === 1;
-      files.set(alone ? name : files.has(named) ? `${entry.vmId}/${name}` : named, entry);
-    }
-    return files;
+    const vms = this.hub.store.vms().filter((vm) => vm.state !== "gone");
+    const label = (vmId: string) => {
+      const name = vms.find((vm) => vm.id === vmId)?.name;
+      return vms.some((vm) => vm.id !== vmId && (vm.name === name || vm.id === name)) ? vmId : name;
+    };
+    return new Map(
+      found.map((entry) => {
+        const { name } = entry.file;
+        const alone = found.filter((other) => other.file.name === name).length === 1;
+        return [alone ? name : `${label(entry.vmId)}/${name}`, entry];
+      }),
+    );
   }
 
   definitions() {
@@ -538,6 +605,10 @@ export class Workflows {
 
   /** The VM and name of a file clients know as `name`. Null when no VM has it. */
   private fileAt(name: string) {
+    // A name with its VM's ID holds whatever other VMs and files there are by now.
+    const [vmId = "", ...rest] = name.split("/");
+    const named = this.copies.get(vmId)?.files.files.some((file) => file.name === rest.join("/"));
+    if (named && this.live().some(([id]) => id === vmId)) return { vmId, name: rest.join("/") };
     const known = this.files().get(name);
     if (known) return { vmId: known.vmId, name: known.file.name };
     if (this.live().some(([, copy]) => copy.files.files.some((file) => file.name === name))) throw new Error(`More than one VM has ${name}. Open it from the list again.`);
@@ -557,10 +628,23 @@ export class Workflows {
     return this.hub.homeVm() ?? (await this.hub.fleet.any());
   }
 
+  /** Where a file no VM is known to have goes. Its VM is asked first: T3 would replace one VM Bridge has not read yet. */
+  private async newFile(name: string, source: string) {
+    const vmId = await this.place(source);
+    const release = this.hub.fleet.lease(vmId);
+    try {
+      if (!(await this.readFiles(vmId, await this.reach(vmId)))) throw new Error("T3 on the VM did not say which files it has. Try again.");
+    } finally {
+      release();
+    }
+    if (this.copies.get(vmId)?.files.files.some((file) => file.name === name)) throw new Error("A file with this name already exists.");
+    return { vmId, name };
+  }
+
   async saveFile(call: ToolCall) {
     const name = str(call.payload.name) ?? "";
     const source = str(call.payload.source) ?? "";
-    await this.changeFile(call, name, async () => this.fileAt(name) ?? { vmId: await this.place(source), name }, (vmId) => ({ source: this.paths(source, vmId, "in") }));
+    await this.changeFile(call, name, async () => this.fileAt(name) ?? (await this.newFile(name, source)), (vmId) => ({ source: this.paths(source, vmId, "in") }));
   }
 
   async deleteFile(call: ToolCall) {
