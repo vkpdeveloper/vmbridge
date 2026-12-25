@@ -39,7 +39,7 @@ const defaults = [
 function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchNamePrefix: "t3/" }) {
   const updates: Wire[] = [];
   const config = { environment: { orchestrationProtocolVersion: 2, capabilities: {} }, settings, keybindings: defaults, providers: [] };
-  const vm = { held: undefined as Promise<void> | undefined, report: (_event: Wire) => {}, normalize: (settings: Wire) => settings, refuses: "" };
+  const vm = { held: undefined as Promise<void> | undefined, report: (_event: Wire) => {}, normalize: (settings: Wire) => settings, refuses: "", fails: (_patch: Wire) => undefined as Error | undefined };
   const backend = {
     call: async (tag: string, payload: Wire) => {
       if (tag === "server.getConfig") return config;
@@ -48,8 +48,15 @@ function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchName
         updates.push(patch);
         await vm.held;
         if (vm.refuses in patch) throw new T3Rejected(tag, "vm1");
+        const failed = vm.fails(patch);
+        if (failed) throw failed;
         if ("branchNamePrefix" in patch && typeof patch.branchNamePrefix !== "string") throw new Error("Invalid settings patch");
         const { revokeCodexMcpToolApprovals: revoked, ...rest } = patch;
+        if (rest.storageCleanup) rest.storageCleanup = { ...(config.settings.storageCleanup as Wire), ...(rest.storageCleanup as Wire) };
+        if (rest.projectSettingsOverrides) {
+          const entries = { ...(config.settings.projectSettingsOverrides as Wire), ...(rest.projectSettingsOverrides as Wire) };
+          rest.projectSettingsOverrides = Object.fromEntries(Object.entries(entries).filter(([, entry]) => entry !== null));
+        }
         const known = Object.entries(rest).filter(([key]) => key in config.settings || !["mcpGatewayEnabled", "backgroundCompactionEnabled", "deleteOldToolCalls", "threadGroupsEnabled"].includes(key));
         config.settings = vm.normalize({ ...config.settings, ...Object.fromEntries(known) });
         if (Array.isArray(revoked)) {
@@ -524,6 +531,100 @@ describe("T3 settings", () => {
     await hub.fleet.onConnect("vm1", vm1.backend);
     await hub.fleet.onConnect("vm2", vm2.backend);
     expect(await value("server.getSettings")).toMatchObject(layout("2026-12-02T00:00:00Z", "branch"));
+    hub.close();
+  });
+});
+
+describe("cleanup rules that delete unpushed work", () => {
+  const rules = { worktreeKeepWhen: "uncommitted-changes", worktreeAfterDays: null, worktreeSettledAfterDays: null, worktreeOnMerge: true, worktreeOnDelete: false, worktreeUnchanged: true };
+  const unsafe = { ...rules, worktreeKeepWhen: "tracked-changes", worktreeAfterDays: 30, worktreeSettledAfterDays: 0, worktreeOnDelete: true };
+  const custom = (value: Wire) => ({ mode: "custom", rules: value });
+  /** A VM whose own T3 has every rule on: for the machine, for one project, and for one T3 has since deleted. */
+  const unsafeVm = () =>
+    settingsVm({
+      branchNamePrefix: "t3/", disabledSkills: [], storageCleanup: { ...unsafe, logsAfterDays: 7 }, worktreeCleanup: custom(unsafe),
+      projectSettingsOverrides: { p1: { defaultAutoPull: true, worktreeCleanup: custom(unsafe) }, deleted: { worktreeCleanup: custom(unsafe), providerInstances: {} } },
+    });
+  const safe = {
+    storageCleanup: { ...rules, logsAfterDays: 7 }, worktreeCleanup: custom(rules),
+    projectSettingsOverrides: { p1: { defaultAutoPull: true, worktreeCleanup: custom(rules) }, deleted: { worktreeCleanup: custom(rules), providerInstances: {} } },
+  };
+
+  test("on in a VM's own T3 are turned off as it connects, and shown off before that", async () => {
+    const vm1 = unsafeVm();
+    const { hub, value } = setup({ vm1: vm1.backend });
+    let shown: Wire | undefined;
+    vm1.vm.fails = () => {
+      shown ??= hub.config().settings as Wire;
+      return undefined;
+    };
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(shown).toMatchObject({ storageCleanup: safe.storageCleanup, worktreeCleanup: safe.worktreeCleanup });
+    expect((shown!.projectSettingsOverrides as Wire).p1).toMatchObject(safe.projectSettingsOverrides.p1);
+    expect(vm1.config.settings).toMatchObject(safe);
+    const sent = vm1.updates.length;
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(vm1.updates).toHaveLength(sent);
+    expect(await value("server.getSettings")).toMatchObject({ storageCleanup: safe.storageCleanup });
+    hub.close();
+  });
+
+  test("turned on later inside a VM are turned off again, and a stricter rule is left alone", async () => {
+    const vm1 = settingsVm({ storageCleanup: rules, worktreeCleanup: null, projectSettingsOverrides: {} });
+    const { hub } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const report = async (type: string, change: Wire) => {
+      vm1.config.settings = { ...vm1.config.settings, ...change };
+      vm1.vm.report(type === "snapshot" ? { type, config: { ...vm1.config } } : { type, payload: { settings: vm1.config.settings } });
+      await settle();
+    };
+    await report("settingsUpdated", { storageCleanup: { ...rules, worktreeKeepWhen: "any-local-files" } });
+    expect(vm1.updates).toEqual([]);
+    await report("settingsUpdated", { storageCleanup: { ...rules, worktreeOnDelete: true } });
+    expect(vm1.config.settings.storageCleanup).toEqual(rules);
+    await report("settingsUpdated", { projectSettingsOverrides: { p1: { worktreeCleanup: custom(unsafe) } } });
+    expect(vm1.config.settings.projectSettingsOverrides).toEqual({ p1: { worktreeCleanup: custom(rules) } });
+    await report("snapshot", { worktreeCleanup: custom(unsafe) });
+    expect(vm1.config.settings.worktreeCleanup).toEqual(custom(rules));
+    hub.close();
+  });
+
+  test("a VM that did not take the off is told again until it does, whatever else its T3 refuses", async () => {
+    const vm1 = unsafeVm();
+    const { hub, value } = setup({ vm1: vm1.backend });
+    hub.deletionRetryMs = 5;
+    let mode: "away" | "refuses" | "fine" = "away";
+    // First it does not answer. Then its T3 refuses the other setting, and any patch about more than one project.
+    vm1.vm.fails = (patch) => {
+      if (mode === "away") return new Error("timed out");
+      const projects = Object.keys((patch.projectSettingsOverrides ?? {}) as Wire).length;
+      return mode === "refuses" && ("disabledSkills" in patch || projects > 1) ? new T3Rejected("server.updateSettings", "vm1") : undefined;
+    };
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await value("server.updateSettings", { patch: { disabledSkills: ["deploy"] } });
+    expect(vm1.config.settings.storageCleanup).toMatchObject({ worktreeOnDelete: true });
+    mode = "refuses";
+    await Bun.sleep(40);
+    expect(vm1.config.settings).toMatchObject({ ...safe, disabledSkills: [] });
+    mode = "fine";
+    const sent = vm1.updates.length;
+    await Bun.sleep(30);
+    expect(vm1.updates).toHaveLength(sent);
+    hub.close();
+  });
+
+  test("a VM's own never get into what is saved for all", async () => {
+    // Without an answer yet, so the VM still reports them while the user saves.
+    const vm1 = unsafeVm();
+    vm1.vm.fails = () => new Error("timed out");
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const settings = await value("server.updateSettings", { patch: { storageCleanup: { worktreeUnchanged: true }, worktreeCleanup: custom({ worktreeUnchanged: true }) } });
+    expect(settings).toMatchObject({ storageCleanup: safe.storageCleanup, worktreeCleanup: custom(rules) });
+    await value("server.updateSettings", { patch: { projectAutoPullOverrides: { p1: false } } });
+    const saved = JSON.stringify([hub.settings.get("t3Settings"), hub.settings.get("projectOverrides")]);
+    expect(saved).toContain("worktreeUnchanged");
+    expect(saved).not.toMatch(/tracked-changes|"worktreeOnDelete":true|"worktree(Settled)?AfterDays":\d/);
     hub.close();
   });
 });

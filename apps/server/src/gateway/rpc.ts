@@ -1177,6 +1177,7 @@ export class Rpc {
         if (!backend) return lines.push(vmEntry("kept", `${vm.name} is asleep, so nothing was cleaned up there. T3 on it checks every hour while it is awake.`));
         const release = fleet.lease(vm.id);
         try {
+          if (!(await this.hub.hasCleanupRules(vm.id, backend))) return lines.push(vmEntry("failed", `${vm.name} did not take VM Bridge's cleanup settings, so nothing was cleaned up there.`));
           reports.push(this.hub.out(await backend.call(call.tag, {}, 10 * 60_000), vm.id) as Wire);
         } catch {
           lines.push(vmEntry("failed", `The cleanup on ${vm.name} did not finish.`));

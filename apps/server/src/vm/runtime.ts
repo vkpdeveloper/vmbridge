@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgentSecrets } from "../agent-auth/profiles.ts";
 import type { Encryption } from "../encryption.ts";
+import { refusedRuleOff } from "../gateway/storage-cleanup.ts";
 import type { OwnerToken } from "../github-app.ts";
 import type { Box } from "../providers/index.ts";
 import { isNewer } from "../release.ts";
@@ -676,6 +677,32 @@ export const clearCaches = `rm -rf ${npmCache} ${openCodeDir}/npm-cache; [ ! -r 
 
 // Sets only VMBRIDGE_ variables, which the dashboard cannot: assigning a name the env file exported would change it for T3
 // and its agents, and a value set in the dashboard would change the script.
+/**
+ * Turns off, in T3's settings file, the cleanup rules VM Bridge turns off on every VM (see `refusedRules`). T3 cleans up
+ * as soon as it starts, before VM Bridge can connect, so one left on in the file would already have deleted work.
+ */
+const cleanupOffScript = `const fs = require("fs");
+const path = process.argv[1];
+const off = ${JSON.stringify(refusedRuleOff)};
+const settings = JSON.parse(fs.readFileSync(path, "utf8"));
+let changed = false;
+const turnOff = (rules) => {
+  if (rules === null || typeof rules !== "object") return;
+  for (const [rule, value] of Object.entries(off)) {
+    if ((rules[rule] ?? value) === value || rules[rule] === "any-local-files") continue;
+    rules[rule] = value;
+    changed = true;
+  }
+};
+turnOff(settings.storageCleanup);
+turnOff(settings.worktreeCleanup?.rules);
+for (const entry of Object.values(settings.projectSettingsOverrides ?? {})) turnOff(entry?.worktreeCleanup?.rules);
+if (changed) {
+  const temp = path + ".vmbridge-" + require("crypto").randomUUID();
+  fs.writeFileSync(temp, JSON.stringify(settings, null, 2) + "\\n", { mode: fs.statSync(path).mode });
+  fs.renameSync(temp, path);
+}`;
+
 const startScript = `#!/bin/bash
 set -euo pipefail
 . ${root}/env
@@ -701,6 +728,10 @@ fi
 # In the background, once T3 is up and the server it replaced has ended. Whatever happens to it, T3 starts.
 if [ "$(ls -A ${t3Versions} 2>/dev/null | wc -l)" -gt 1 ]; then
   ( { sleep 30; ${removeOldT3}; } < /dev/null > /dev/null 2>&1 & )
+fi
+VMBRIDGE_SETTINGS=${t3DataDir}/userdata/settings.json
+if grep -Eqs 'worktree(OnDelete|AfterDays|SettledAfterDays|KeepWhen)' "$VMBRIDGE_SETTINGS"; then
+  node -e ${quote(cleanupOffScript)} "$VMBRIDGE_SETTINGS" || echo "Could not check T3's cleanup rules before it starts." >&2
 fi
 exec t3 --base-dir ${t3DataDir} --host ${listenHost} --port ${t3Port} --no-browser
 `;

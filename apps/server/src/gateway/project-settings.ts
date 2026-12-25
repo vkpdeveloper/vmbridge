@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Secrets } from "../settings.ts";
 import { primaryVm } from "../store.ts";
 import type { Hub } from "./hub.ts";
-import { refusedCleanup } from "./storage-cleanup.ts";
+import { refusedCleanup, safeCleanup } from "./storage-cleanup.ts";
 import { str, type Wire } from "./types.ts";
 
 type Entries = Record<string, Wire>;
@@ -100,7 +100,7 @@ export class ProjectSettings {
     }
     const saved = this.hub.settings.get("projectOverrides");
     for (const id of new Set([...Object.keys(entries), ...Object.keys(saved), ...Object.keys(this.own)])) {
-      const entry = withoutServers(id in saved ? saved[id] : entries[id]);
+      const entry = safeCleanup(withoutServers(id in saved ? saved[id] : entries[id]));
       const servers = present({ ...(entries[id]?.mcpServers as Entries | undefined), ...this.own[id]?.servers });
       if (Object.keys(servers).length) entry.mcpServers = Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, redacted(server)]));
       if (Object.keys(entry).length) entries[id] = entry;
@@ -142,7 +142,8 @@ export class ProjectSettings {
       const next = withoutServers(entry);
       // T3 clients from before per-project agents leave these out without meaning to clear them.
       if (entry && !("providerInstances" in entry) && shown[id]?.providerInstances) next.providerInstances = shown[id].providerInstances;
-      saved[id] = Object.keys(next).length ? next : null;
+      // Also what was filled in from a VM's own.
+      saved[id] = Object.keys(next).length ? safeCleanup(next) : null;
       const before = (shown[id]?.mcpServers ?? {}) as Entries;
       const after = (entry?.mcpServers ?? {}) as Entries;
       const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((name) => !isDeepStrictEqual(before[name], after[name]));
@@ -190,7 +191,7 @@ export class ProjectSettings {
       // T3 drops a setting it does not have, which would then never match. Each is also a setting for all projects, by
       // the same name, but for the agents'. T3 leaves the thread mode out while it is unset.
       const known = ([key]: [string, unknown]) => key === "providerInstances" || key === "defaultThreadEnvMode" || key in reported;
-      const entry = id in saved ? Object.fromEntries(Object.entries(withoutServers(saved[id])).filter(known)) : withoutServers(current);
+      const entry = safeCleanup(id in saved ? Object.fromEntries(Object.entries(withoutServers(saved[id])).filter(known)) : withoutServers(current));
       // One missing although it was sent is on a VM restored from an earlier backup.
       const hasServers = !own || (own.sent.includes(vmId) && Object.keys(present(own.servers)).every((name) => name in ((current?.mcpServers ?? {}) as Entries)));
       if (!all && isDeepStrictEqual(entry, withoutServers(current)) && hasServers) continue;
@@ -214,6 +215,12 @@ export class ProjectSettings {
       if (current.length) this.persist();
     };
     return { entries, delivered };
+  }
+
+  /** Whether a VM's T3 has other worktree cleanup rules for one of its projects than clients see. */
+  lacksCleanup(vmId: string) {
+    const current = (this.hub.nativeConfig(vmId)?.settings?.projectSettingsOverrides ?? {}) as Entries;
+    return Object.entries(this.missing(vmId)?.entries ?? {}).some(([id, entry]) => !isDeepStrictEqual(entry?.worktreeCleanup, current[id]?.worktreeCleanup));
   }
 
   /** Drops what was saved for a project that was removed. */

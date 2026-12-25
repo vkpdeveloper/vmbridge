@@ -382,6 +382,26 @@ describe("storage cleanup", () => {
     hub.close();
   });
 
+  test("a run leaves out a VM whose T3 would still delete unpushed work", async () => {
+    const vm1 = fakeVm((tag) => {
+      if (tag === "server.updateSettings") throw new Error("timed out");
+      return report("2026-12-25T00:00:05Z", [entry("/workspace/wt/a")], 100);
+    });
+    const vm2 = fakeVm(() => report("2026-12-25T00:00:05Z", [entry("/workspace/wt/b")], 20));
+    const { rpc, hub } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    hub.store.updateVm("vm3", { state: "gone" });
+    const cleanup = { worktreeKeepWhen: "uncommitted-changes", worktreeOnDelete: false };
+    await hub.fleet.onConnect("vm1", { ...vm1.backend, call: async () => ({ environment: { orchestrationProtocolVersion: 2 }, settings: { storageCleanup: cleanup } }) } as never);
+    hub.nativeConfig("vm1")!.settings = { storageCleanup: { ...cleanup, worktreeOnDelete: true } };
+    const { sent, rpcClient } = client();
+    vm1.requests.length = 0;
+    await rpc.handle(rpcClient, request(1, "server.runStorageCleanup"));
+    expect(vm1.requests.map(({ tag }) => tag)).not.toContain("server.runStorageCleanup");
+    expect(valueOf(sent, 1)).toMatchObject({ counts: { removed: 1, kept: 0, failed: 1 } });
+    expect((valueOf(sent, 1).entries as Wire[]).at(-1)!.reason).toBe("vm1 did not take VM Bridge's cleanup settings, so nothing was cleaned up there.");
+    hub.close();
+  });
+
   test("the last run shown is every awake VM's last one, and moves on with each", async () => {
     const vm1 = fakeVm();
     const vm2 = fakeVm();

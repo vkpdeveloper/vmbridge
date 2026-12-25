@@ -8,7 +8,7 @@ import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
-import type { Backend } from "../src/vm/backend.ts";
+import { T3Rejected, type Backend } from "../src/vm/backend.ts";
 import { testEncryption } from "./key.ts";
 
 type Overrides = Record<string, Wire>;
@@ -37,12 +37,16 @@ function projectVm(overrides: Overrides = {}, known = ["defaultModelSelection", 
     ),
   });
   const config = { environment: { orchestrationProtocolVersion: 2, capabilities: { projectSettingsOverrides: true } }, settings: report() as Wire, keybindings: [], providers: [] };
+  const vm = { refuses: "" };
+  let shell: (frame: Wire) => void = () => {};
+  let settings: (frame: Wire) => void = () => {};
   const backend = {
     call: async (tag: string, payload: Wire) => {
       if (tag === "server.getConfig") return config;
       if (tag !== "server.updateSettings") return {};
       const patch = payload.patch as Wire;
       updates.push(structuredClone(patch));
+      if (vm.refuses && vm.refuses in ((patch.projectSettingsOverrides ?? {}) as Wire)) throw new T3Rejected(tag, "vm1");
       for (const [id, entry] of Object.entries((patch.projectSettingsOverrides ?? {}) as Record<string, Wire | null>)) {
         const before = held[id];
         delete held[id];
@@ -58,9 +62,22 @@ function projectVm(overrides: Overrides = {}, known = ["defaultModelSelection", 
       return config.settings;
     },
     json: async () => ({ projects: [] }),
-    request: () => () => {},
+    request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
+      if (tag === "orchestration.subscribeShell") shell = handler;
+      if (tag === "subscribeServerConfig") settings = handler;
+      if (tag === "projects.mutate") {
+        delete held[String(payload.projectId)];
+        config.settings = report();
+        settings({ _tag: "Chunk", values: [{ type: "settingsUpdated", payload: { settings: config.settings } }] });
+        shell({ _tag: "Chunk", values: [{ kind: "project.removed", projectId: payload.projectId }] });
+        queueMicrotask(() => handler({ _tag: "Exit", exit: { _tag: "Success", value: {} } }));
+      }
+      return () => {};
+    },
   } as unknown as Backend;
-  return { backend, updates, held, config };
+  /** The projects T3 lists, as its shell stream opens with. */
+  const list = (...ids: string[]) => shell({ _tag: "Chunk", values: [{ kind: "snapshot", snapshot: { projects: ids.map((id) => ({ id, title: id, workspaceRoot: `/workspace/${id}` })), threads: [], archivedThreads: [] } }] });
+  return { backend, updates, held, config, vm, list };
 }
 
 /** p1 is on vm1 and vm2, and p2 on vm2 alone. `backends` are the VMs awake. */
@@ -196,6 +213,20 @@ describe("settings of one project", () => {
     await save({ projectSettingsOverrides: { p1: { defaultAutoPull: true, defaultRuntimeMode: "auto" } } });
     await connect("vm1", vm1);
     expect(vm1.updates).toEqual([{ projectSettingsOverrides: { p1: { defaultAutoPull: true } } }]);
+  });
+
+  test("one VM's own cleanup rules do not reach the project's other VMs with another change", async () => {
+    const known = ["worktreeCleanup", "defaultAutoPull", "mcpServers"];
+    const cleanup = (rules: Wire) => ({ worktreeCleanup: { mode: "custom", rules } });
+    const vm1 = projectVm({ p1: cleanup({ worktreeOnDelete: true, worktreeOnMerge: true, worktreeKeepWhen: "tracked-changes" }) }, known);
+    const vm2 = projectVm({}, known);
+    const { save, connect } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    await connect("vm1", vm1);
+    await connect("vm2", vm2);
+    const off = cleanup({ worktreeOnDelete: false, worktreeOnMerge: true, worktreeKeepWhen: "uncommitted-changes" });
+    expect(vm1.held).toEqual({ p1: off });
+    await save({ projectAutoPullOverrides: { p1: true } });
+    expect([vm1.held, vm2.held]).toEqual([{ p1: { ...off, defaultAutoPull: true } }, { p1: { ...off, defaultAutoPull: true } }]);
   });
 
   test("a device for some projects sees only theirs", async () => {

@@ -38,6 +38,7 @@ import { supported as supportsInbound } from "./peer-target.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
+import { cleanupOff, safeCleanup, settingParts } from "./storage-cleanup.ts";
 import { hookPrefix, Webhooks } from "./webhooks.ts";
 import { Workflows } from "./workflows.ts";
 import { syncWorktrees } from "./worktree-sessions.ts";
@@ -193,6 +194,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private deletingToolCalls = false;
   /** VMs to tell once more to stop deleting old tool calls (see `retryDeletionOff`). */
   private readonly deletionRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  /** VMs to tell once more to turn off cleanup rules (see `turnCleanupOff`). */
+  private readonly cleanupRetries = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * Per device and thread, the VM and the newest sequence VM Bridge passed the device from that VM while it was awake.
@@ -391,10 +394,10 @@ export class Hub extends EventEmitter<HubEvents> {
             this.learnModels(current.providers);
           } else if (event.type === "settingsUpdated" && current) {
             current.settings = (event.payload as { settings: Wire }).settings;
-            // Turned on inside the VM, where nobody sees it.
-            if (current.settings.deleteOldToolCalls === true && !this.deletesOldToolCalls()) void this.applyFleetSettings(vmId, backend);
           }
           const latest = this.configs.get(vmId);
+          // Turned on inside the VM, where nobody sees it.
+          if ((latest?.settings?.deleteOldToolCalls === true && !this.deletesOldToolCalls()) || cleanupOff(latest?.settings)) void this.applyFleetSettings(vmId, backend);
           if (latest) this.store.saveSnapshot(vmId, "config", latest);
         }
         this.emit("config");
@@ -1045,7 +1048,7 @@ export class Hub extends EventEmitter<HubEvents> {
     base.providers = agents;
     base.keybindings = resolveKeybindings(this.defaultKeybindings(base), this.settings.get("keybindings"));
     if (base.settings) {
-      base.settings = shownSettings(base.settings, this.settings.get("t3Settings"));
+      base.settings = safeCleanup(shownSettings(base.settings, this.settings.get("t3Settings")));
       Object.assign(base.settings, this.agentDefaults(), this.projectSettings.view());
       base.settings.codexMcpToolApprovals = codexApprovals(this);
       base.settings.agentFeedback = { mode: this.settings.get("agentFeedback") };
@@ -1162,7 +1165,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (name !== undefined) this.settings.set("machineName", name);
     if (feedback) this.setAgentFeedback(feedback);
     if (Array.isArray(revoked)) await revokeApprovals(this, revoked);
-    this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
+    this.settings.set("t3Settings", safeCleanup(mergeSettings(this.settings.get("t3Settings"), patch)));
     this.deletingToolCalls = this.deletesOldToolCalls();
     this.applyFleetSettingsToAll();
     this.emit("config");
@@ -1236,7 +1239,40 @@ export class Hub extends EventEmitter<HubEvents> {
     return next;
   }
 
+  /**
+   * Turns off the cleanup rules that delete work saved nowhere else (see `refusedRules`), whoever turned them on in the
+   * VM's T3. Alone and before anything else, so that no setting T3 refuses can keep one on. Tells the VM again until its
+   * T3 reports them off.
+   */
+  private async turnCleanupOff(vmId: string, backend: Backend) {
+    clearTimeout(this.cleanupRetries.get(vmId));
+    this.cleanupRetries.delete(vmId);
+    const patch = cleanupOff(this.configs.get(vmId)?.settings);
+    if (!patch) return;
+    const send = async (part: Wire) => this.noteSettings(vmId, await backend.call<Wire>("server.updateSettings", { patch: part }, 15_000));
+    await send(patch).catch(async (error: unknown) => {
+      if (error instanceof T3Rejected) for (const part of settingParts(patch)) await send(part).catch(() => {});
+    });
+    if (!cleanupOff(this.configs.get(vmId)?.settings)) return;
+    console.warn(`[hub] VM ${vmId} still has cleanup rules on that delete unpushed work. Trying again.`);
+    const retry = setTimeout(() => {
+      this.cleanupRetries.delete(vmId);
+      if (this.fleet.backend(vmId) === backend) void this.applyFleetSettings(vmId, backend);
+    }, this.deletionRetryMs);
+    this.cleanupRetries.set(vmId, retry);
+  }
+
+  /** Whether a VM's T3 has the cleanup rules clients see, and none that deletes unpushed work, after sending it any it lacks. */
+  async hasCleanupRules(vmId: string, backend: Backend) {
+    await this.applyFleetSettings(vmId, backend);
+    const reported = this.configs.get(vmId)?.settings;
+    const { storageCleanup, worktreeCleanup } = this.settings.get("t3Settings");
+    const saved = Object.fromEntries(Object.entries({ storageCleanup, worktreeCleanup }).filter(([, value]) => value !== undefined));
+    return !this.unsureSettings.has(vmId) && !cleanupOff(reported) && hasSettings(reported ?? {}, settingsFor(saved, reported)) && !this.projectSettings.lacksCleanup(vmId);
+  }
+
   private async sendFleetSettings(vmId: string, backend: Backend) {
+    await this.turnCleanupOff(vmId, backend);
     // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
     const unsure = this.unsureSettings.has(vmId);
     const reported = this.configs.get(vmId)?.settings;
@@ -2722,7 +2758,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   close() {
     this.emit("close");
-    for (const timer of [...this.projectionRefreshes.values(), ...this.deletionRetries.values()]) clearTimeout(timer);
+    for (const timer of [...this.projectionRefreshes.values(), ...this.deletionRetries.values(), ...this.cleanupRetries.values()]) clearTimeout(timer);
   }
 }
 
