@@ -230,14 +230,39 @@ test("a launch goes to the repository's VM once, and a message wakes a sleeping 
   expect(t.store.threadVm("new-b")).toBe("b");
   await t.call("a", "t3_thread_launch", launch);
   expect([t.wakes, t.placed]).toEqual([["b"], ["repo-b"]]);
-  // One the VM's T3 refuses is not noted as started.
+  // One the VM's T3 refuses is not noted as started, nor does it keep room on the VM.
   expect((await t.call("a", "t3_thread_launch", { projectId: "repo-c", title: "refused" })).refused).toBeTrue();
-  expect(t.logged).toEqual(["Thread started by an agent on VM a", "Thread started by an agent on VM a"]);
+  expect(t.logged).toEqual(["Thread started by an agent on VM a"]);
+  const turns = (vm: string) => t.hub.fleet.load(t.store.vm(vm)!).turns;
+  expect([turns("b"), turns("c")]).toEqual([1, 0]);
+  // Once its VM lists the thread, it counts there alone.
+  t.store.saveSnapshot("b", "shell", { threads: [] });
+  t.hub.settleLaunch("new-b");
+  expect(turns("b")).toBe(0);
   // It can be followed before its VM lists it.
   expect((await t.call("a", "t3_thread_wait", { threadId: "new-b" })).status).toBe(200);
   t.sleep("c");
   expect((await t.call("a", "t3_thread_send", { threadId: "t-c", message: "Hi" })).value.threadId).toBe("t-c");
   expect(t.wakes).toEqual(["b", "c"]);
+});
+
+test("no call goes on to a machine the other VM is linked to", async () => {
+  const t = setup();
+  await t.start();
+  for (const [tool, args] of [["t3_thread_launch", { projectId: "repo-b", title: "x", message: "x" }], ["t3_thread_send", { threadId: "t-b", message: "x" }], ["t3_thread_list", {}]] as const) {
+    expect((await t.call("a", tool, { ...args, environmentId: "env-elsewhere" })).status).toBe(400);
+  }
+  expect(t.calls).toEqual([]);
+});
+
+test("a level picked while the last one is still being set links every VM at the new one", async () => {
+  const t = setup();
+  t.links.set("read-only");
+  while (!t.rpcs.includes("a peerLinks.link")) await Bun.sleep(0);
+  t.links.set("full-access");
+  await t.links.refresh();
+  expect([...t.held.keys()].toSorted()).toEqual(["a", "b", "c"]);
+  expect(await t.titles("a")).toEqual(["t-b", "t-c"]);
 });
 
 test("a spent budget refuses a launch and a wake, and says so", async () => {

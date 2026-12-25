@@ -1779,6 +1779,14 @@ export class Hub extends EventEmitter<HubEvents> {
     return { vmId, payload: outgoing, claim };
   }
 
+  /** Counts a launch by the ID its thread got from T3 rather than the one it was placed with, or not at all when none started. */
+  settleLaunch(reserved: string, threadId?: string) {
+    const launch = this.launches.get(reserved);
+    this.launches.delete(reserved);
+    this.busyNotices.delete(reserved);
+    if (launch && threadId) this.launches.set(threadId, launch);
+  }
+
   /**
    * The local branches one of a project's VMs has: from its checkout while it is awake, else what VM Bridge last
    * read there plus the branches of the threads it last reported.

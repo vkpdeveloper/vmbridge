@@ -225,14 +225,14 @@ const fleetAccessLabels: Record<FleetAccess, string> = {
   "full-access": "Full access",
 };
 
-const startThere = "Agents can read the threads on your other VMs and start new ones there, so a harmful instruction in one repository could reach the others.";
+const startThere = (asks: string) => `Agents can read the threads on your other VMs, start their own there and message those, which ${asks}. A harmful instruction in one repository could reach the others.`;
 
 const fleetAccessDescriptions: Record<FleetAccess, string> = {
   off: "Agents see only the projects and threads on their own VM.",
   "read-only": "Agents can read the threads on your other VMs, so a harmful instruction in one repository could see the others.",
-  "approval-required": startThere,
-  "auto-accept-edits": startThere,
-  auto: startThere,
+  "approval-required": startThere("ask before commands and file changes"),
+  "auto-accept-edits": startThere("change files without asking, but ask before other actions"),
+  auto: startThere("approve routine actions by themselves if their agent supports it"),
   "full-access": "Agents can read, start, message and change threads on your other VMs, so a harmful instruction in one repository could reach the others.",
 };
 

@@ -243,6 +243,8 @@ export class FleetLinks {
     } catch {
       this.signIns.delete(vmId);
       if (!this.link(vmId)?.hash) this.routes.remove(vmId, bridgeId);
+      // The level changed meanwhile. The sync that change asked for comes next.
+      if (this.access(vmId) !== access) return;
       this.retryAt.set(backend, Date.now() + retryMs);
       this.hub.traffic.record({ kind: "system", operation: "Link this VM's agents to the other VMs", vmId, status: "error" });
     }
@@ -310,7 +312,8 @@ export class FleetLinks {
     if (method === "notifications/initialized") return new Response(null, { status: 202 });
     const name = str(params.name);
     const args = (params.arguments ?? {}) as Wire;
-    if (method !== "tools/call" || !name || typeof args !== "object" || Array.isArray(args)) return denied("invalid_request");
+    // An environment named here would be one the other VM is linked to, which the user let that VM's agents reach, not these.
+    if (method !== "tools/call" || !name || typeof args !== "object" || Array.isArray(args) || args.environmentId !== undefined) return denied("invalid_request");
     const call = { link, headers, signal, ...this.view(source) };
     try {
       const result = await this.run(call, name, args);
@@ -533,35 +536,42 @@ export class FleetLinks {
     this.mayWrite(call);
     const { link, signal } = call;
     const { fleet, store } = this.hub;
-    const vmId = await this.place(call, args);
-    if (vmId === link.source) throw new Refusal(ownVmText);
-    // Placement can have just made the VM.
-    const { vms } = this.view(link.source);
-    if (!vms.has(vmId)) throw new Refusal("New threads of this project go on a VM that agents on other VMs cannot reach. Nothing was started.", "capability_denied");
-    const release = fleet.lease(vmId);
+    const { vmId, reserved } = await this.place(call, args);
+    let release = () => {};
+    let started: string | undefined;
     try {
+      if (vmId === link.source) throw new Refusal(ownVmText);
+      // Placement can have just made the VM.
+      const { vms } = this.view(link.source);
+      if (!vms.has(vmId)) throw new Refusal("New threads of this project go on a VM that agents on other VMs cannot reach. Nothing was started.", "capability_denied");
+      release = fleet.lease(vmId);
       await this.wake(call, vmId, "Nothing was started.");
       await this.hub.fetchBase(vmId, "orchestration.launchThread", args);
       signal.throwIfAborted();
       const answer = await this.forward({ ...call, vms }, vmId, "t3_thread_launch", args);
       const threadId = str((answer.result as { structuredContent?: Wire } | undefined)?.structuredContent?.threadId);
+      const known = threadId && store.threadVm(threadId);
       if (threadId && store.claimThread(threadId, vmId)) {
+        started = threadId;
         this.session(link).launched.add(threadId);
-        this.hub.traffic.record({ kind: "system", operation: `Thread started by an agent on ${store.vm(link.source)?.name ?? "another VM"}`, vmId });
+        // A launch asked for again by its key gets the thread it started before.
+        if (!known) this.hub.traffic.record({ kind: "system", operation: `Thread started by an agent on ${store.vm(link.source)?.name ?? "another VM"}`, vmId });
       }
       return answer;
     } finally {
       release();
+      if (reserved) this.hub.settleLaunch(reserved, started);
     }
   }
 
-  private async place(call: Call, args: Wire) {
+  /** The VM for a new thread, and the ID it takes up room there under until T3 gives it its own. */
+  private async place(call: Call, args: Wire): Promise<{ vmId: string; reserved?: string }> {
     const { link, signal, vms, allows } = call;
     const { store, settings } = this.hub;
     if (args.scratch === true) {
       const home = this.hub.homeVm();
       if (!home || (home !== link.source && !vms.has(home))) throw new Refusal("No VM can take a scratch thread.");
-      return home;
+      return { vmId: home };
     }
     const project = this.projects(call).find((row) => row.id === args.projectId);
     const registered = store.project(String(args.projectId));
@@ -573,7 +583,8 @@ export class FleetLinks {
     const { workspaceStrategy = { type: "root" }, message: text } = args;
     try {
       const payload = { commandId: this.launchKey(link, args), projectId: project.id, workspaceStrategy, initialMessage: { text } };
-      return (await this.hub.prepare("orchestration.launchThread", payload, true, undefined, signal)).vmId;
+      const prepared = await this.hub.prepare("orchestration.launchThread", payload, true, undefined, signal);
+      return { vmId: prepared.vmId, reserved: str((prepared.payload as Wire).threadId) };
     } catch (error) {
       signal.throwIfAborted();
       throw new Refusal(`${error instanceof BudgetReached ? error.message : "VM Bridge could not find a VM for this. The user can see why in its dashboard."} Nothing was started.`, "orchestration_error");
@@ -588,7 +599,7 @@ export class FleetLinks {
     const { sessions } = this.session(link);
     const target = { vmId, environmentId, sealed: null, manager: null };
     const wakes = name === "t3_thread_send" || name === "t3_thread_launch";
-    const answer = await callNative(this.hub, target, () => this.bearer(link, vmId, environmentId), sessions, headers, name, args, signal, wakes);
+    const answer = await callNative(this.hub, target, () => this.bearer(link, vmId, environmentId), sessions, headers, name, args, signal, { wake: wakes, touch: wakes });
     if (!(answer instanceof Response)) return answer;
     // T3 there ended the sign-in. It refused before running the tool, so a new one can ask again.
     if (answer.status !== 401 || !again) throw new Error();

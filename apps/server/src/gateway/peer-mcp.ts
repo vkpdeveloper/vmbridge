@@ -108,7 +108,7 @@ export class PeerMcp {
     if (method !== "tools/call" || !name || typeof args !== "object" || Array.isArray(args) || args.environmentId !== undefined) return invalid();
     const list = name === "t3_project_list" || name === "t3_thread_list";
     const call = (target: Target, tool: string, input: Wire) =>
-      callNative(this.hub, target, () => this.bearer(grant, target), session.native, request.headers, tool, input, signal, !list);
+      callNative(this.hub, target, () => this.bearer(grant, target), session.native, request.headers, tool, input, signal, { wake: !list, touch: true });
     const invoke = (target: Target, input: Wire) => call(target, name, input);
     if (list) return this.list(grant, id, name, args, invoke);
 
@@ -326,10 +326,10 @@ export async function callNative(
   name: string,
   args: Wire,
   signal: AbortSignal,
-  wake: boolean,
+  /** Whether it may wake the VM, and whether it starts an awake one's idle time again. */
+  { wake, touch }: { wake: boolean; touch: boolean },
 ) {
-  // A read holds an awake VM for its answer, without starting its idle time again.
-  const release = hub.fleet.lease(target.vmId, { touch: wake });
+  const release = hub.fleet.lease(target.vmId, { touch });
   try {
     const { send } = await destination(hub, target, signal, wake);
     const headers = new Headers({ authorization: "Bearer " + (await bearer()), accept: "application/json, text/event-stream" });
