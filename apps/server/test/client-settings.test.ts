@@ -518,6 +518,9 @@ describe("T3 settings", () => {
     const { hub, call, value } = setup({ vm1: vm1.backend });
     await hub.fleet.onConnect("vm1", vm1.backend);
     const policy = async () => (await value("server.getConfig")).managedPolicy as { organization: string; lockedSettings: string[] };
+    // What an administrator limits on the VM itself still holds.
+    hub.nativeConfig("vm1")!.managedPolicy = { organization: "Acme", lockedSettings: [], limits: { webhookTasks: false } };
+    expect(await policy()).toMatchObject({ limits: { webhookTasks: false } });
     const { organization, lockedSettings } = await policy();
     expect(organization).toBe("VM Bridge");
     const refused = ["worktreesDirectory", "ghqCloneLayout", "keepAwakeWhileAgentsWork", "guestSharingEnabled"];

@@ -274,6 +274,11 @@ describe("settings of one project", () => {
     const seen = await ask("server.getSettings", {}, { level: "view", projects: ["p2"] });
     expect(seen).toMatchObject({ projectSettingsOverrides: { p2: { defaultAutoPull: true } }, projectAutoPullOverrides: { p2: true } });
     expect(JSON.stringify(seen)).not.toContain("p1");
+    // Nor the names of servers, which are not of its projects.
+    vm1.config.settings = { ...vm1.config.settings, mcpServers: { payroll: { enabled: true, transport: { type: "stdio", command: "x" } } }, eagerMcpServers: ["payroll"] };
+    await connect("vm1", vm1);
+    expect((await ask("server.getSettings")).eagerMcpServers).toEqual(["payroll"]);
+    expect(await ask("server.getSettings", {}, { level: "full", projects: ["p2"] })).toMatchObject({ mcpServers: {}, eagerMcpServers: [] });
   });
 });
 

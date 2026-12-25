@@ -258,7 +258,7 @@ export class View {
       settings[key] ? [[key, Object.fromEntries(Object.entries(settings[key] as Wire).filter(([id]) => this.project(id)))]] : [],
     );
     const approvals = ((settings.codexMcpToolApprovals ?? []) as Wire[]).filter((approval) => this.project(approval.projectId));
-    return { ...shown, mcpServers: {}, workflowsEnabled: false, ...Object.fromEntries(byProject), codexMcpToolApprovals: approvals };
+    return { ...shown, mcpServers: {}, eagerMcpServers: [], workflowsEnabled: false, ...Object.fromEntries(byProject), codexMcpToolApprovals: approvals };
   }
 }
 
