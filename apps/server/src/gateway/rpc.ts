@@ -30,6 +30,7 @@ import { PreviewTabs, type Visit } from "./preview-tabs.ts";
 import { tunnelScope } from "./preview.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
 import { str, threadsOf, type Projection, type Row, type Shell, type Wire } from "./types.ts";
+import { workflowHandlers } from "./workflows.ts";
 
 /** One connected T3 client socket. */
 export interface RpcClient {
@@ -458,6 +459,7 @@ export class Rpc {
       // MCP apps, the tools agents load, and images sent inline. See `AgentTools`.
       ...mcp.handlers(),
       ...new AgentTools(hub, traffic).handlers(),
+      ...workflowHandlers(hub),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
     this.localServers = new LocalServers(hub);
@@ -560,6 +562,8 @@ export class Rpc {
       client.send(tagged(id, { _tag: "ScheduledTaskError", message: text, ...(typeof payload.id === "string" ? { taskId: payload.id } : {}) }));
     } else if (tag.startsWith("pullRequests.")) {
       client.send(tagged(id, { _tag: "PullRequestOperationError", operation: tag.slice("pullRequests.".length), detail: text }));
+    } else if (tag.startsWith("workflows.")) {
+      client.send(tagged(id, { _tag: "WorkflowRequestError", message: text }));
     } else if (tag.startsWith("issues.")) {
       client.send(tagged(id, { _tag: "IssueOperationError", operation: tag.slice("issues.".length), detail: text }));
     } else if (tag === "orchestration.subscribeCommandOutput" && typeof payload.threadId === "string") {

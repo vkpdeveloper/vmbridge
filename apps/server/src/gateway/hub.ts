@@ -34,6 +34,7 @@ import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, t
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
 import { hookPrefix, Webhooks } from "./webhooks.ts";
+import { Workflows } from "./workflows.ts";
 import { syncWorktrees } from "./worktree-sessions.ts";
 import {
   hasLiveWork,
@@ -230,6 +231,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Images threads show, kept for while their VMs sleep. */
   readonly images: KeptImages;
   readonly webhooks: Webhooks;
+  readonly workflows: Workflows;
 
   constructor(
     readonly store: Store,
@@ -255,6 +257,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.learnModels([...this.configs.values()].flatMap((config) => config.providers ?? []).sort((a, b) => checkedAt(a) - checkedAt(b)));
     this.schedules = store.schedules();
     this.webhooks = new Webhooks(this);
+    this.workflows = new Workflows(this);
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
     fleet.load = (vm) => this.load(vm);
@@ -396,6 +399,7 @@ export class Hub extends EventEmitter<HubEvents> {
       }
       this.emit("scheduledTasks");
     });
+    this.workflows.attach(vmId, backend);
     // A VM may have slept through agent releases. T3 checks for them when its agents refresh
     // and reports the result on the config stream above. New models come first: a plain refresh
     // fetches T3's model list in the background, so it would still report the old one.
@@ -1441,23 +1445,26 @@ export class Hub extends EventEmitter<HubEvents> {
     return { tasks: live.flatMap(([vmId, value]) => this.out(value.tasks, vmId) as Wire[]), ...(timeZone ? { timeZone } : {}) };
   }
 
-  /** Every VM's webhook automations, with the token in the address T3 gave each. */
+  /** Every VM's webhook automations, with the token in the address T3 gave each, and its workflows' webhooks. */
   webhooksOnVms() {
-    return [...this.schedules].flatMap(([vmId, { tasks }]) => {
+    const automations = [...this.schedules].flatMap(([vmId, { tasks }]) => {
       const hooks = tasks.flatMap((task) => {
         const [, token] = str((task.webhook as Wire | undefined)?.path)?.split(hookPrefix)[1]?.split("/") ?? [];
         return token && (task.schedule as Wire | undefined)?.type === "webhook" ? [{ vmId, task, token }] : [];
       });
       return hooks.length && this.store.vmState(vmId) !== "gone" ? hooks : [];
     });
+    return [...automations, ...this.workflows.hooks()];
   }
 
-  /** When the next enabled automation on a VM runs, from what T3 there last reported. Null when none is scheduled. */
+  /** When the next enabled automation or workflow on a VM runs, from what T3 there last reported. Null when none is scheduled. */
   nextRun(vmId: string): number | null {
     const times = (this.schedules.get(vmId)?.tasks ?? []).flatMap((task) => {
       const at = task.enabled && !task.blockedByPolicy && typeof task.nextRunAt === "string" ? Date.parse(task.nextRunAt) : NaN;
       return Number.isNaN(at) ? [] : [at];
     });
+    const workflow = this.workflows.nextRun(vmId);
+    if (workflow !== null) times.push(workflow);
     return times.length ? Math.min(...times) : null;
   }
 
@@ -2130,7 +2137,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const backend = this.fleet.backend(vmId);
     if (!backend) return;
     const shell = this.reported.get(vmId);
-    await Promise.all([this.keepBranches(vmId, backend), shell && this.saveThreads(vmId, backend, shell, this.sleepSaveMs)]);
+    // Asked for when its workflows run next, not whether one runs now: this sleep happens either way.
+    await Promise.all([this.keepBranches(vmId, backend), shell && this.saveThreads(vmId, backend, shell, this.sleepSaveMs), this.workflows.keep(vmId, backend, this.sleepSaveMs), this.workflows.busy(vmId)]);
   }
 
   /** Keeps the local branches of each project on an awake VM, so the project's branch list still has them while it is away. */
@@ -2259,12 +2267,12 @@ export class Hub extends EventEmitter<HubEvents> {
     this.unanswered.delete(vmId);
     const minutes = this.fleet.idleMinutes(vm.provider);
     const idleMs = minutes * 60_000;
-    // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
-    // activity, so the next sweeps leave it for another idle period.
+    // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode or a running
+    // workflow counts as activity, so the next sweeps leave it for another idle period.
     const idle = now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
     const done = vm.sleepWhenDone && !threadsOf(shell).some(inBackground);
     const due = this.fleet.stale(vmId) || idle || done;
-    const openCode = due && !hasLiveWork(shell) && (await this.fleet.openCodeBusy(vmId));
+    const openCode = due && !hasLiveWork(shell) && ((await this.fleet.openCodeBusy(vmId)) || (await this.workflows.busy(vmId)));
     if (!openCode && (await this.updateCredentials(vmId, shell))) return;
     if (hasLiveWork(shell) || openCode || this.runDue(vmId, now) || (due && this.awaitsLinked(vmId, threadsOf(shell)))) {
       this.fleet.touch(vmId, now);
@@ -2351,6 +2359,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const schedule = this.schedules.get(vmId);
     if (!schedule) return "T3 on it did not say whether it has automations.";
     if (schedule.tasks.length) return "It has an automation.";
+    if (this.workflows.holds(vmId)) return "It has a workflow.";
     if (this.store.openCodeVm(vmId)?.opencodePassword) return "OpenCode was used on it, which does not say when it is done.";
     if (this.settings.get("peerRoutes").some((route) => route.target === vmId)) return "Agents on another VM are linked to it.";
     return null;
@@ -2397,7 +2406,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Restarts T3 on a VM with the current sign-ins and T3 version (see `Fleet.restart`), unless an agent works there. */
   private restartT3(vmId: string) {
     return this.fleet
-      .restart(vmId, async (live) => !hasLiveWork(await live.json<Shell>("/api/orchestration/shell")) && !(await this.fleet.openCodeBusy(vmId)))
+      .restart(vmId, async (live) => !hasLiveWork(await live.json<Shell>("/api/orchestration/shell")) && !(await this.fleet.openCodeBusy(vmId)) && !(await this.workflows.busy(vmId)))
       .catch(() => {});
   }
 
@@ -2409,9 +2418,10 @@ export class Hub extends EventEmitter<HubEvents> {
     const projects = this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId));
     const listing = this.keepFiles(vmId, shell);
     const syncing = Promise.race([Promise.all(projects.map(({ id }) => syncWorktrees(this.store, this.fleet, id, { only: vmId }))), sleep(this.sleepSaveMs)]);
+    const workflows = this.workflows.keep(vmId, live, this.sleepSaveMs);
     await this.saveThreads(vmId, live, this.owned(vmId, shell), this.sleepSaveMs);
     await this.keepBranches(vmId, live);
-    await Promise.all([listing, syncing]);
+    await Promise.all([listing, syncing, workflows]);
   }
 
   /**
@@ -2527,7 +2537,7 @@ export class Hub extends EventEmitter<HubEvents> {
     await this.keepForAway(vmId, live, shell);
     // Caching took a while: work may have started on the VM meanwhile.
     const latest = await live.json<Shell>("/api/orchestration/shell");
-    if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId))) return null;
+    if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId)) || (await this.workflows.busy(vmId))) return null;
     // A prompt or a key that came after an agent was asked is work it did not know of.
     if (this.store.vm(vmId)?.lastActivityAt !== usedAt) return null;
     const own = this.owned(vmId, latest);

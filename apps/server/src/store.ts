@@ -783,6 +783,40 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     this.saveSnapshot(vmId, "scheduled_tasks", { tasks: [], sealed: this.encryption.seal(JSON.stringify(schedules), `vm:${vmId}:schedules`) });
   }
 
+  /** Part of what a VM's T3 last said of its workflows. Null when it is not kept, or cannot be opened. */
+  workflowCopy<T>(vmId: string, name: string): T | null {
+    const parts = this.db.all<{ data: string }>("SELECT data FROM workflow_copies WHERE vm_id = ? AND name = ? ORDER BY seq", vmId, name);
+    if (!parts.length) return null;
+    try {
+      return JSON.parse(parts.map(({ data }, seq) => this.encryption.open(data, `workflow:${vmId}:${name}:${seq}`)).join("")) as T;
+    } catch (error) {
+      if (error instanceof EncryptionKeyError) return null;
+      throw error;
+    }
+  }
+
+  /** The stamp each copy of a VM's workflows was saved with, by name. */
+  workflowStamps(vmId: string): Map<string, string> {
+    const rows = this.db.all<{ name: string; stamp: string }>("SELECT name, stamp FROM workflow_copies WHERE vm_id = ? AND seq = 0", vmId);
+    return new Map(rows.map((row) => [row.name, row.stamp]));
+  }
+
+  /** Sealed: a workflow's source and results can hold anything, and whoever has its webhook address can start it. */
+  saveWorkflowCopy(vmId: string, name: string, stamp: string, value: unknown) {
+    const parts = textParts(JSON.stringify(value), projectionPartChars);
+    const save = () => {
+      this.dropWorkflowCopy(vmId, name);
+      parts.forEach((part, seq) =>
+        this.db.run("INSERT INTO workflow_copies (vm_id, name, seq, stamp, data) VALUES (?, ?, ?, ?, ?)", vmId, name, seq, stamp, this.encryption.seal(part, `workflow:${vmId}:${name}:${seq}`)),
+      );
+    };
+    this.db.unsynced(() => this.db.transaction(save));
+  }
+
+  dropWorkflowCopy(vmId: string, name: string) {
+    this.db.run("DELETE FROM workflow_copies WHERE vm_id = ? AND name = ?", vmId, name);
+  }
+
   threadVm(threadId: string): string | null {
     return (
       this.db.one<{ vmId: string }>("SELECT vm_id AS vmId FROM threads WHERE id = ?", threadId)?.vmId ??

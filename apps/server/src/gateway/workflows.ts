@@ -1,0 +1,589 @@
+import { EventEmitter } from "node:events";
+import { message } from "../fleet.ts";
+import { sleep } from "../runtime.ts";
+import type { Backend, Exit } from "../vm/backend.ts";
+import { readWorkflowNeeds, workflowHookId, workflowsDir, type WorkflowNeeds } from "../vm/workflows.ts";
+import type { ToolCall } from "./agent-tools.ts";
+import type { Hub } from "./hub.ts";
+import { projectRoot, runOnVm, type Direction } from "./paths.ts";
+import { str, type ScheduledTasks, type Wire } from "./types.ts";
+
+type Run = Wire & {
+  runId: string;
+  parentRunId: string | null;
+  status: string;
+  startedAt: string;
+  updatedAt: string;
+  endedAt: string | null;
+  resumesAt?: string | null;
+  retired?: boolean;
+  subject?: Wire & { kind: string; url: string | null; address: Wire | null };
+};
+type Question = Wire & { runId: string; name: string; askedAt: string; thread: ThreadLink | null };
+type Step = Wire & ThreadLink;
+type Problem = Wire & { message: string; file?: string };
+type DefinitionFile = Wire & { name: string; source: string; problems: Problem[] };
+type Summary = Wire & { name: string; version: number; triggers: string[] };
+
+interface ThreadLink {
+  threadId: string | null;
+  environmentId: string | null;
+}
+
+interface List {
+  workflows: Summary[];
+  runs: Run[];
+  questions: Question[];
+  definition?: { revision: number; problem: string | null };
+  unlisted?: { runs: number; questions: number };
+}
+
+interface Change {
+  _tag: "changed";
+  runs: Run[];
+  removed: string[];
+  questions: Question[];
+  closed: { runId: string; name: string }[];
+  unlisted?: List["unlisted"];
+}
+
+interface Detail extends Wire {
+  run: Run;
+  steps: Step[];
+  questions?: Question[];
+  children?: Run[];
+}
+
+interface Counts {
+  needsYou: number;
+  active: number;
+  total: number;
+}
+
+/** What a VM's T3 last said of its workflows, with its own IDs and paths. */
+interface Copy {
+  list: List;
+  counts: Counts;
+  files: { files: DefinitionFile[]; problems: Problem[] };
+  /** When T3 next needs the VM awake, as last read from it. */
+  nextAt: number | null;
+  hooks: WorkflowNeeds["hooks"];
+}
+
+const emptyCopy = (): Copy => ({
+  list: { workflows: [], runs: [], questions: [] },
+  counts: { needsYou: 0, active: 0, total: 0 },
+  files: { files: [], problems: [] },
+  nextAt: null,
+  hooks: [],
+});
+
+/**
+ * How often a sleeping VM wakes for what its T3 finds only by asking: new issues and pull requests, or one a run waits
+ * on. T3 asks every minute, which would keep the VM awake for good, and misses nothing by asking later.
+ */
+const lookEveryMs = 60 * 60_000;
+/** A time longer past than this is not one T3 is about to act on. */
+const pastMs = 2 * 60_000;
+const saveDelayMs = 2_000;
+/** The most runs T3 lists about one issue or pull request. */
+const maxAbout = 500;
+
+const byText = (left: string, right: string) => (left === right ? 0 : left < right ? -1 : 1);
+const newestFirst = (left: Run, right: Run) => byText(right.startedAt, left.startedAt);
+const oldestFirst = (left: Question, right: Question) => byText(left.askedAt, right.askedAt) || byText(left.runId, right.runId) || byText(left.name, right.name);
+const questionKey = ({ runId, name }: { runId: string; name: string }) => JSON.stringify([runId, name]);
+/** Changes whenever T3 changed the run, so a saved copy with the same stamp is current. */
+const stampOf = (run: Run) => JSON.stringify([run.updatedAt, run.progress ?? null]);
+const folded = (value: unknown) => (typeof value === "string" ? value.trim().toLowerCase() : value);
+
+const answer = (call: ToolCall, value: unknown) => call.client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success", value } });
+const chunk = (call: ToolCall, value: unknown) => call.client.send({ _tag: "Chunk", requestId: call.id, values: [value] });
+
+function applyChange(list: List, change: Change): List {
+  const runs = new Map(list.runs.map((run) => [run.runId, run]));
+  for (const runId of change.removed) runs.delete(runId);
+  for (const run of change.runs) runs.set(run.runId, run);
+  const questions = new Map(list.questions.map((question) => [questionKey(question), question]));
+  for (const closed of change.closed) questions.delete(questionKey(closed));
+  for (const question of change.questions) questions.set(questionKey(question), question);
+  return { ...list, runs: [...runs.values()], questions: [...questions.values()], unlisted: change.unlisted };
+}
+
+export const workflowHandlers = (hub: Hub): Record<string, (call: ToolCall) => unknown> => ({
+  "workflows.subscribe": (call) => hub.workflows.subscribe(call),
+  "workflows.counts": (call) => hub.workflows.counts(call),
+  "workflows.get": (call) => hub.workflows.get(call),
+  "workflows.about": (call) => hub.workflows.about(call),
+  "workflows.answer": (call) => hub.workflows.act(call),
+  "workflows.resume": (call) => hub.workflows.act(call),
+  "workflows.cancel": (call) => hub.workflows.act(call),
+  "workflows.getDefinition": (call) => answer(call, hub.workflows.definitions()),
+  "workflows.saveDefinition": (call) => hub.workflows.saveFile(call),
+  "workflows.deleteDefinition": (call) => hub.workflows.deleteFile(call),
+});
+
+/**
+ * T3's Workflows over every VM. Each VM's T3 runs the files in its own folder, so a file is on one VM only: on two, its
+ * triggers would start everything twice. VM Bridge shows them all as one server's, from what each VM last said, and
+ * sends what someone does with a run or file to its VM.
+ *
+ * T3 makes a run's ID from its workflow and what started it, so two VMs can have the same one. Clients get each with its
+ * VM's ID in front (`runOnVm`).
+ */
+export class Workflows {
+  private readonly copies = new Map<string, Copy>();
+  private readonly events = new EventEmitter<{ change: [vmId?: string, change?: Change]; counts: [] }>();
+  private readonly saves = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Goes up whenever a VM's files changed, which has clients read them again. From the clock, so a restart never repeats one. */
+  private revision = Date.now();
+
+  constructor(private readonly hub: Hub) {
+    this.events.setMaxListeners(0);
+    for (const vm of hub.store.vms()) {
+      const saved = hub.store.workflowCopy<Copy>(vm.id, "state");
+      if (saved) this.copies.set(vm.id, saved);
+    }
+    hub.on("awake", (vmId) => void this.readHooks(vmId));
+    hub.on("offline", (vmId) => {
+      this.save(vmId);
+      if (!hub.store.vm(vmId)) this.copies.delete(vmId);
+      if (hub.store.vmState(vmId) === "gone" || !this.copies.has(vmId)) this.events.emit("change");
+    });
+    hub.on("close", () => {
+      for (const timer of this.saves.values()) clearTimeout(timer);
+    });
+  }
+
+  // What each VM reports
+
+  /** Follows the workflows of a VM whose T3 has them. */
+  attach(vmId: string, backend: Backend) {
+    if (!this.served(vmId)) return;
+    const copy = this.copies.get(vmId) ?? emptyCopy();
+    this.copies.set(vmId, copy);
+    let revision: number | undefined;
+    backend.request("workflows.subscribe", { changes: true }, (frame) => {
+      if (frame._tag !== "Chunk") return;
+      for (const update of frame.values as (List | Change)[]) {
+        const change = "_tag" in update ? update : undefined;
+        copy.list = change ? applyChange(copy.list, change) : (update as List);
+        this.saveSoon(vmId);
+        this.events.emit("change", vmId, change);
+        const latest = copy.list.definition?.revision;
+        if (change || latest === revision) continue;
+        revision = latest;
+        void this.readFiles(vmId, backend);
+      }
+    });
+    backend.request("workflows.counts", {}, (frame) => {
+      if (frame._tag !== "Chunk") return;
+      copy.counts = (frame.values as Counts[]).at(-1) ?? copy.counts;
+      this.saveSoon(vmId);
+      this.events.emit("counts");
+    });
+  }
+
+  private async readFiles(vmId: string, backend: Backend) {
+    const copy = this.copies.get(vmId);
+    const read = await backend.call<Copy["files"]>("workflows.getDefinition", {}).catch(() => null);
+    if (!copy || !read) return;
+    copy.files = { files: read.files, problems: read.problems };
+    this.revision++;
+    this.saveSoon(vmId);
+    this.events.emit("change");
+    await this.readHooks(vmId);
+  }
+
+  /** The address of a webhook is made as its file loads, so it is read again then. */
+  private async readHooks(vmId: string) {
+    if (this.copies.get(vmId)?.list.workflows.some((workflow) => workflow.triggers.some((trigger) => trigger.startsWith("webhook ")))) await this.busy(vmId);
+  }
+
+  private saveSoon(vmId: string) {
+    if (this.saves.has(vmId)) return;
+    const timer = setTimeout(() => this.save(vmId), saveDelayMs);
+    timer.unref?.();
+    this.saves.set(vmId, timer);
+  }
+
+  private save(vmId: string) {
+    clearTimeout(this.saves.get(vmId));
+    this.saves.delete(vmId);
+    const copy = this.copies.get(vmId);
+    if (copy && this.hub.store.vm(vmId)) this.hub.store.saveWorkflowCopy(vmId, "state", "", copy);
+  }
+
+  /** Keeps each run of a VM about to sleep that changed since its copy, newest first, so it opens without waking the VM. */
+  async keep(vmId: string, backend: Backend, budgetMs: number) {
+    const copy = this.copies.get(vmId);
+    if (!copy) return;
+    this.save(vmId);
+    const { store } = this.hub;
+    const stamps = store.workflowStamps(vmId);
+    const listed = new Set(copy.list.runs.map((run) => `run:${run.runId}`));
+    for (const name of stamps.keys()) if (name !== "state" && !listed.has(name)) store.dropWorkflowCopy(vmId, name);
+    const queue = copy.list.runs.filter((run) => stamps.get(`run:${run.runId}`) !== stampOf(run)).sort(newestFirst);
+    const deadline = Date.now() + budgetMs;
+    const next = async (): Promise<void> => {
+      const run = queue.shift();
+      const left = deadline - Date.now();
+      if (!run || left <= 0) return;
+      const detail = await backend.call<Detail>("workflows.get", { runId: run.runId }, left).catch(() => null);
+      if (detail && store.vm(vmId)) store.saveWorkflowCopy(vmId, `run:${run.runId}`, stampOf(run), detail);
+      return next();
+    };
+    await Promise.race([Promise.all([next(), next(), next()]), sleep(budgetMs)]);
+  }
+
+  // What each VM has, for its sleep, its webhooks and the dashboard
+
+  /** Whether a VM's T3 has workflows, which its settings show from T3 0.1.17 on. */
+  private served(vmId: string) {
+    return typeof this.hub.nativeConfig(vmId)?.settings?.workflowsEnabled === "boolean";
+  }
+
+  /** The Labs switch, which is one for all VMs. While it is off, T3 starts nothing and knows no webhook. */
+  private on(vmId: string) {
+    return (this.hub.settings.get("t3Settings").workflowsEnabled ?? this.hub.nativeConfig(vmId)?.settings?.workflowsEnabled) === true;
+  }
+
+  /**
+   * Whether a sleep now would cut off a run on an awake VM. Asking runs a command on the VM, which also reads when T3
+   * next needs it awake, so callers ask only when the answer matters.
+   */
+  async busy(vmId: string, now = Date.now()): Promise<boolean> {
+    const copy = this.copies.get(vmId);
+    if (!copy || !this.on(vmId) || !this.holds(vmId)) return false;
+    const box = this.hub.fleet.box(vmId);
+    if (!box) return false;
+    const { list } = copy;
+    // A run whose version is no longer in any file does not go on.
+    const stuck = new Set(list.runs.filter((run) => run.retired).map((run) => run.runId));
+    const live = <T extends { trigger?: string; run?: string }>({ trigger, run }: T) =>
+      run !== undefined ? !stuck.has(run) : list.workflows.some(({ name }) => trigger?.startsWith(`${name}/`));
+    const resumes = list.runs.flatMap((run) => (run.status === "paused" && run.resumesAt ? [Date.parse(run.resumesAt)] : []));
+    let needs: WorkflowNeeds;
+    try {
+      needs = await readWorkflowNeeds(box);
+    } catch (error) {
+      // What T3 lists still says what runs, but not when a schedule is due.
+      this.hub.traffic.record({ kind: "system", operation: "Could not read when workflows run next", vmId, status: "error", reason: message(error) });
+      needs = { running: list.runs.filter((run) => run.status === "running").map((run) => run.runId), times: [], polls: [], hooks: copy.hooks };
+    }
+    const times = [...needs.times.filter(live).map(({ at }) => at), ...resumes, ...(needs.polls.some(live) ? [now + lookEveryMs] : [])];
+    const ahead = times.filter((at) => at > now - pastMs);
+    copy.nextAt = ahead.length ? Math.min(...ahead) : null;
+    copy.hooks = needs.hooks;
+    this.save(vmId);
+    return needs.running.some((runId) => !stuck.has(runId));
+  }
+
+  /** When T3 on a VM next goes on with a workflow by itself, as last read. Null: never, or not known. */
+  nextRun(vmId: string): number | null {
+    return this.on(vmId) ? (this.copies.get(vmId)?.nextAt ?? null) : null;
+  }
+
+  /** Whether a VM has a workflow, or a run that has not ended. */
+  holds(vmId: string) {
+    const copy = this.copies.get(vmId);
+    return Boolean(copy && (copy.files.files.length || copy.list.workflows.length || copy.list.runs.some((run) => run.endedAt === null)));
+  }
+
+  /** The workflows a VM runs, by name. */
+  names(vmId: string) {
+    return (this.copies.get(vmId)?.list.workflows ?? []).map(({ name }) => name);
+  }
+
+  /** The webhooks of workflows on every VM, in the shape of a webhook automation. */
+  hooks(): { vmId: string; task: ScheduledTasks["tasks"][number]; token: string }[] {
+    return this.live().flatMap(([vmId, copy]) => {
+      if (!this.on(vmId)) return [];
+      // T3 keeps the token of a webhook that was taken out of its file.
+      const current = new Set(
+        copy.list.workflows.flatMap(({ name, triggers }) =>
+          triggers.filter((trigger) => trigger.startsWith("webhook ")).map((trigger) => workflowHookId(name, trigger.slice("webhook ".length))),
+        ),
+      );
+      return copy.hooks.flatMap(({ id, token }) => (current.has(id) ? [{ vmId, task: { id, enabled: true, schedule: { type: "webhook" } }, token }] : []));
+    });
+  }
+
+  private live() {
+    return [...this.copies].filter(([vmId]) => {
+      const state = this.hub.store.vmState(vmId);
+      return state && state !== "gone";
+    });
+  }
+
+  // As clients see it
+
+  /** An agent on a linked machine that is one of the fleet's VMs is in this environment, as clients see it. */
+  private thread<T extends ThreadLink>(link: T): T {
+    const owner = link.environmentId && link.threadId ? this.hub.store.threadVm(link.threadId) : null;
+    return owner && this.hub.nativeConfig(owner)?.environment?.environmentId === link.environmentId ? { ...link, environmentId: null } : link;
+  }
+
+  private shownRun = (vmId: string) => (run: Run): Run => ({
+    ...run,
+    runId: runOnVm(vmId, run.runId),
+    parentRunId: run.parentRunId && runOnVm(vmId, run.parentRunId),
+  });
+
+  private shownQuestion = (vmId: string) => (question: Question): Question => ({
+    ...question,
+    runId: runOnVm(vmId, question.runId),
+    thread: question.thread && this.thread(question.thread),
+  });
+
+  private shownDetail(vmId: string, detail: Detail): Detail {
+    const shown = this.hub.out(detail, vmId) as Detail;
+    return {
+      ...shown,
+      run: this.shownRun(vmId)(shown.run),
+      steps: shown.steps.map((step) => this.thread(step)),
+      ...(shown.questions && { questions: shown.questions.map(this.shownQuestion(vmId)) }),
+      ...(shown.children && { children: shown.children.map(this.shownRun(vmId)) }),
+    };
+  }
+
+  /** What the VMs leave out of their lists, together. */
+  private unlisted() {
+    const left = this.live().flatMap(([, { list }]) => (list.unlisted ? [list.unlisted] : []));
+    if (!left.length) return {};
+    return { unlisted: { runs: left.reduce((sum, { runs }) => sum + runs, 0), questions: left.reduce((sum, { questions }) => sum + questions, 0) } };
+  }
+
+  /** Every VM's list as one server's. Two VMs can have a workflow of the same name, which clients list once. */
+  private list() {
+    const workflows = new Map<string, Summary>();
+    const runs: Run[] = [];
+    const questions: Question[] = [];
+    for (const [vmId, copy] of this.live()) {
+      const list = this.hub.out(copy.list, vmId) as List;
+      for (const summary of list.workflows) {
+        const seen = workflows.get(summary.name);
+        const newest = seen && seen.version > summary.version ? seen : summary;
+        const triggers = summary.triggers.map((trigger) => this.paths(trigger, vmId, "out"));
+        workflows.set(summary.name, { ...newest, triggers: [...new Set([...(seen?.triggers ?? []), ...triggers])] });
+      }
+      runs.push(...list.runs.map(this.shownRun(vmId)));
+      questions.push(...list.questions.map(this.shownQuestion(vmId)));
+    }
+    return { workflows: [...workflows.values()], runs: runs.sort(newestFirst), questions: questions.sort(oldestFirst), definition: this.definition(), ...this.unlisted() };
+  }
+
+  private definition() {
+    return { revision: this.revision, problem: this.live().map(([, { list }]) => list.definition?.problem).find((problem) => problem) ?? null };
+  }
+
+  private shownChange(vmId: string, change: Change) {
+    const { runs, questions } = this.hub.out({ runs: change.runs, questions: change.questions }, vmId) as Pick<Change, "runs" | "questions">;
+    return {
+      _tag: "changed",
+      runs: runs.map(this.shownRun(vmId)),
+      removed: change.removed.map((runId) => runOnVm(vmId, runId)),
+      questions: questions.map(this.shownQuestion(vmId)),
+      closed: change.closed.map(({ runId, name }) => ({ runId: runOnVm(vmId, runId), name })),
+      ...this.unlisted(),
+    };
+  }
+
+  subscribe(call: ToolCall) {
+    const send = (vmId?: string, change?: Change) => chunk(call, vmId && change && call.payload.changes === true ? this.shownChange(vmId, change) : this.list());
+    this.events.on("change", send);
+    call.client.cancels.set(String(call.id), () => this.events.off("change", send));
+    send();
+  }
+
+  counts(call: ToolCall) {
+    let last = "";
+    const send = () => {
+      const all = this.live().map(([, copy]) => copy.counts);
+      const total = (key: keyof Counts) => all.reduce((sum, counts) => sum + counts[key], 0);
+      const counts: Counts = { needsYou: total("needsYou"), active: total("active"), total: total("total") };
+      if (JSON.stringify(counts) === last) return;
+      last = JSON.stringify(counts);
+      chunk(call, counts);
+    };
+    // A VM that is gone takes its runs with it, which only "change" says.
+    this.events.on("counts", send).on("change", send);
+    call.client.cancels.set(String(call.id), () => this.events.off("counts", send).off("change", send));
+    send();
+  }
+
+  // Runs
+
+  private ownerOf(payload: Wire) {
+    const id = str(payload.runId) ?? "";
+    const at = id.indexOf(".");
+    const vmId = id.slice(0, at);
+    const state = at > 0 ? this.hub.store.vmState(vmId) : undefined;
+    if (!state || state === "gone") throw new Error("No VM has this workflow run any more.");
+    return { vmId, runId: id.slice(at + 1) };
+  }
+
+  /** T3's own answer, which says what is wrong when it refuses. Holds the VM awake until then, waking it if it sleeps. */
+  private async ask(call: ToolCall, vmId: string, payload: Wire): Promise<Exit["exit"]> {
+    const release = this.hub.fleet.lease(vmId);
+    try {
+      const backend = await this.hub.fleet.ensure(vmId);
+      if (!this.served(vmId)) throw new Error(`${this.hub.store.vmLabel(vmId)?.name ?? "This VM"} runs a T3 release without workflows.`);
+      return await new Promise((resolve, reject) => {
+        try {
+          backend.request(call.tag, this.hub.into(payload, vmId), (frame) => frame._tag === "Exit" && resolve((frame as Exit).exit));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    } finally {
+      release();
+    }
+  }
+
+  async act(call: ToolCall) {
+    const { vmId, runId } = this.ownerOf(call.payload);
+    call.client.send({ _tag: "Exit", requestId: call.id, exit: await this.ask(call, vmId, { ...call.payload, runId }) });
+  }
+
+  /** The page opens its first run by itself, so a run of a sleeping VM comes from its copy. Only one without a copy wakes it. */
+  async get(call: ToolCall) {
+    const { vmId, runId } = this.ownerOf(call.payload);
+    if (!this.hub.fleet.backend(vmId)) {
+      const kept = this.hub.store.workflowCopy<Detail>(vmId, `run:${runId}`);
+      if (kept) return answer(call, this.shownDetail(vmId, kept));
+      if (call.client.access?.level === "view") throw new Error("This run's VM is asleep, and this device can only view.");
+    }
+    const exit = await this.ask(call, vmId, { runId });
+    if (exit._tag === "Success") return answer(call, this.shownDetail(vmId, exit.value as Detail));
+    call.client.send({ _tag: "Exit", requestId: call.id, exit });
+  }
+
+  /** Read whenever an issue or pull request opens, so it wakes nothing: a VM that does not answer is read from its copy. */
+  async about(call: ToolCall) {
+    const { payload } = call;
+    const answers = await Promise.all(
+      this.live().map(async ([vmId, copy]) => {
+        const found = await this.hub.fleet.backend(vmId)?.call<Pick<List, "runs" | "questions">>(call.tag, this.hub.into(payload, vmId), 10_000).catch(() => null);
+        const runs = found?.runs ?? copy.list.runs.filter((run) => isAbout(run, payload));
+        const ids = new Set(runs.map((run) => run.runId));
+        const questions = found?.questions ?? copy.list.questions.filter((question) => ids.has(question.runId));
+        const shown = this.hub.out({ runs, questions }, vmId) as Pick<List, "runs" | "questions">;
+        return { runs: shown.runs.map(this.shownRun(vmId)), questions: shown.questions.map(this.shownQuestion(vmId)) };
+      }),
+    );
+    const runs = answers.flatMap((found) => found.runs).sort(newestFirst).slice(0, maxAbout);
+    const ids = new Set(runs.map((run) => run.runId));
+    answer(call, { runs, questions: answers.flatMap((found) => found.questions).filter((question) => ids.has(question.runId)).sort(oldestFirst) });
+  }
+
+  // Files
+
+  /** A project's folder in a workflow's text, which its T3 knows by the VM's path and clients by VM Bridge's. */
+  private paths(text: string, vmId: string, direction: Direction) {
+    return this.hub.projects().reduce((result, project) => {
+      const checkout = project.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
+      if (!checkout) return result;
+      const [from, to] = direction === "out" ? [checkout, projectRoot(project)] : [projectRoot(project), checkout];
+      return result.replace(new RegExp(`(?<![\\w./-])${from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.-])`, "g"), () => to);
+    }, text);
+  }
+
+  /** Every file with its VM, by the name clients know it by: its own, or after its VM's where more than one VM has it. */
+  private files() {
+    const found = this.live().flatMap(([vmId, copy]) => copy.files.files.map((file) => ({ vmId, file })));
+    const files = new Map<string, (typeof found)[number]>();
+    for (const entry of found) {
+      const { name } = entry.file;
+      const named = `${this.hub.store.vmLabel(entry.vmId)?.name}/${name}`;
+      const alone = found.filter((other) => other.file.name === name).length === 1;
+      files.set(alone ? name : files.has(named) ? `${entry.vmId}/${name}` : named, entry);
+    }
+    return files;
+  }
+
+  definitions() {
+    const files = [...this.files()].sort(([left], [right]) => byText(left, right));
+    const owners = new Set(files.map(([, { vmId }]) => vmId));
+    // Every VM has a folder of its own. Clients show one: the only one with files, or the one new files go to.
+    const [only] = owners;
+    const home = owners.size === 1 ? only : this.hub.homeVm();
+    return {
+      ...(this.hub.out({ directory: workflowsDir }, home ?? "") as { directory: string }),
+      single: false,
+      files: files.map(([name, { vmId, file }]) => ({
+        ...file,
+        name,
+        source: this.paths(file.source, vmId, "out"),
+        problems: file.problems.map((problem) => ({ ...problem, file: name })),
+      })),
+      problems: this.live().flatMap(([, copy]) => copy.files.problems),
+      ...this.definition(),
+    };
+  }
+
+  /** The VM and name of a file clients know as `name`. Null when no VM has it. */
+  private fileAt(name: string) {
+    const known = this.files().get(name);
+    if (known) return { vmId: known.vmId, name: known.file.name };
+    if (this.live().some(([, copy]) => copy.files.files.some((file) => file.name === name))) throw new Error(`More than one VM has ${name}. Open it from the list again.`);
+    if (name.includes("/")) throw new Error(`No VM has ${name}.`);
+    return null;
+  }
+
+  /**
+   * The VM a new file goes to. A workflow starts agents only in projects its own VM has, so that is the VM of the first
+   * project the file names, by its ID or folder, as for an automation. One that names none goes to the home VM.
+   */
+  private async place(source: string) {
+    const named = this.hub.projects().filter((project) => source.includes(project.id)).sort((left, right) => source.indexOf(left.id) - source.indexOf(right.id));
+    if (named[0]) return this.hub.fleet.place(named[0].id);
+    return this.hub.homeVm() ?? (await this.hub.fleet.any());
+  }
+
+  async saveFile(call: ToolCall) {
+    const name = str(call.payload.name) ?? "";
+    const source = str(call.payload.source) ?? "";
+    await this.changeFile(call, name, async () => this.fileAt(name) ?? { vmId: await this.place(source), name }, (vmId) => ({ source: this.paths(source, vmId, "in") }));
+  }
+
+  async deleteFile(call: ToolCall) {
+    const name = str(call.payload.name) ?? "";
+    const find = async () => {
+      const at = this.fileAt(name);
+      if (!at) throw new Error(`No VM has ${name}.`);
+      return at;
+    };
+    await this.changeFile(call, name, find, () => ({}));
+  }
+
+  private async changeFile(call: ToolCall, shown: string, find: () => Promise<{ vmId: string; name: string }>, more: (vmId: string) => Wire) {
+    let vmId: string;
+    let exit: Exit["exit"];
+    try {
+      const at = await find();
+      vmId = at.vmId;
+      exit = await this.ask(call, vmId, { name: at.name, ...more(vmId) });
+    } catch (error) {
+      // Nothing was sent. T3 has no error for this, only problems, which the editor shows beside the file.
+      return answer(call, { changed: false, problems: [{ message: message(error) }] });
+    }
+    if (exit._tag === "Failure") return call.client.send({ _tag: "Exit", requestId: call.id, exit });
+    const { changed, problems } = exit.value as { changed: boolean; problems: Problem[] };
+    // Read now, so the editor finds the file as it just left it.
+    const backend = this.hub.fleet.backend(vmId);
+    if (changed && backend) await this.readFiles(vmId, backend);
+    answer(call, { changed, problems: problems.map((problem) => ({ ...problem, ...(problem.file && { file: shown }) })) });
+  }
+}
+
+/** Whether a run is about the issue or pull request `workflows.about` names, as T3 decides it. */
+function isAbout({ subject }: Run, payload: Wire) {
+  if (!subject) return false;
+  if (subject.url !== null && subject.url === payload.subject) return true;
+  const same = (item: unknown, keys: string[]) => Boolean(item) && keys.every((key) => folded((item as Wire)[key]) === folded(subject.address?.[key]));
+  return (
+    (subject.kind === "issue" && same(payload.issue, ["tracker", "host", "scope", "key"])) ||
+    (subject.kind === "pullRequest" && same(payload.pullRequest, ["host", "repository", "number"]))
+  );
+}
