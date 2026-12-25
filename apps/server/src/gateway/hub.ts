@@ -1115,8 +1115,9 @@ export class Hub extends EventEmitter<HubEvents> {
   /** A VM that joins, leaves or changes its T3 can turn the deletion on or off for the others. */
   private followToolCallDeletion() {
     const { deleteOldToolCalls, ...rest } = this.settings.get("t3Settings");
-    // Once no VM has the setting, the choice is dropped, as a T3 without it does: it is not to start again much later.
-    if (deleteOldToolCalls !== undefined && !this.activeConfigs().some((config) => config.settings?.deleteOldToolCalls !== undefined)) {
+    // Once none of the VMs has the setting, the choice is dropped, as a T3 without it does: it is not to start again much later.
+    const configs = this.activeConfigs();
+    if (deleteOldToolCalls !== undefined && configs.length && configs.every((config) => config.settings?.deleteOldToolCalls === undefined)) {
       this.settings.set("t3Settings", rest);
     }
     if (this.deletingToolCalls === this.deletesOldToolCalls()) return;
@@ -1134,7 +1135,8 @@ export class Hub extends EventEmitter<HubEvents> {
       this.deletionRetries.delete(vmId);
       if (this.fleet.backend(vmId) !== backend || this.deletesOldToolCalls()) return;
       const settings = await backend.call<Wire>("server.updateSettings", { patch: { deleteOldToolCalls: false } }, 15_000).catch(() => null);
-      if (!settings) return this.retryDeletionOff(vmId, backend);
+      // A connection made since has a retry of its own.
+      if (!settings) return this.fleet.backend(vmId) === backend ? this.retryDeletionOff(vmId, backend) : undefined;
       const config = this.configs.get(vmId);
       if (config) config.settings = settings;
     }, this.deletionRetryMs);

@@ -465,6 +465,50 @@ describe("T3's Delete old tool calls", () => {
     hub.close();
   });
 
+  test("the choice outlives the last VM, for the one made next", async () => {
+    const vm1 = nightlyVm();
+    const vm2 = nightlyVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { hub, value } = setup(backends);
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: true } });
+    await settle();
+    delete backends.vm1;
+    hub.store.updateVm("vm1", { state: "gone" });
+    hub.fleet.emit("offline", "vm1");
+    backends.vm2 = vm2.backend;
+    await hub.fleet.onConnect("vm2", vm2.backend);
+    await settle();
+    expect(vm2.config.settings.deleteOldToolCalls).toBe(true);
+    hub.close();
+  });
+
+  test("an off that fails on a connection since replaced leaves the retry on the new one alone", async () => {
+    const before = nightlyVm();
+    const after = nightlyVm(true);
+    const backends: Record<string, Backend | undefined> = { vm1: before.backend };
+    const { hub } = setup(backends);
+    hub.deletionRetryMs = 20;
+    const old = Promise.withResolvers<void>();
+    before.config.settings.deleteOldToolCalls = true;
+    before.vm.held = Promise.reject(new Error("timed out"));
+    before.vm.held.catch(() => {});
+    await hub.fleet.onConnect("vm1", before.backend);
+    // The retry is on its way when the VM connects again, and T3 there refuses the off at first.
+    before.vm.held = old.promise;
+    await Bun.sleep(30);
+    after.vm.held = Promise.reject(new Error("timed out"));
+    after.vm.held.catch(() => {});
+    backends.vm1 = after.backend;
+    await hub.fleet.onConnect("vm1", after.backend);
+    old.reject(new Error("closed"));
+    await settle();
+    after.vm.held = undefined;
+    await Bun.sleep(60);
+    expect(after.config.settings.deleteOldToolCalls).toBe(false);
+    hub.close();
+  });
+
   test("a VM that goes back to a release without it is not sent it, however often it connects", async () => {
     const before = nightlyVm();
     const backends: Record<string, Backend | undefined> = { vm1: before.backend };
