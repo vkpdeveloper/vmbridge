@@ -40,6 +40,16 @@ export const fixWorktreeLinks = (checkout: string, path: string) =>
 id="$(sed -n 's|^gitdir: .*/worktrees/||p' ${path}/.git 2>/dev/null || true)"
 if [ -n "$id" ] && [ -d ${checkout}/.git/worktrees/"$id" ]; then printf 'gitdir: %s/.git/worktrees/%s\\n' ${checkout} "$id" > ${path}/.git; fi`;
 
+/**
+ * Shell lines, in the checkout, that wait for others making or removing a worktree there. Git reads every worktree as it
+ * fetches or makes one, and fails on one that is half made or half removed. After 30 seconds, as behind a fetch that
+ * hangs, or on a machine without flock, it goes on as it is.
+ *
+ * The lock ends with the program. Git commands that can leave a process behind, such as a fetch that tidies the
+ * repository afterwards or one with a hook, run with `9>&-`, or that process would keep it.
+ */
+const takeTurn = `if command -v flock >/dev/null; then exec 9>.git/vmbridge-worktrees.lock; flock -w 30 9 || true; fi`;
+
 /** Prints the branch a worktree is on, or nothing when its folder is gone. */
 export function findWorktreeProgram(checkout: string, name: string) {
   const path = quote(worktreePath(checkout, name));
@@ -69,17 +79,18 @@ done`;
 export function makeWorktreeProgram(checkout: string, name: string, branch: string, base: string | null) {
   const path = worktreePath(checkout, name);
   const named = base ? `git rev-parse --verify --quiet ${quote(`refs/remotes/origin/${base}`)} >/dev/null && base=${quote(base)}` : "";
-  // Of two fetches at once, as by two launches, git fails the one that finds a branch already moved. Again, it works.
-  // Two worktrees at once cannot both write to the repository's config, so neither notes there what its branch follows.
+  // T3 and agents fetch too. Of two fetches at once git fails the one that finds a branch already moved. Again, it works.
+  // Two git commands cannot both write to the repository's config, so this notes nothing there of what the branch follows.
   return `cd ${quote(checkout)}
 export GIT_TERMINAL_PROMPT=0
-[ -e ${partialClone} ] || git fetch --quiet origin 2>/dev/null || git fetch --quiet origin
+${takeTurn}
+[ -e ${partialClone} ] || git fetch --quiet origin 2>/dev/null 9>&- || git fetch --quiet origin 9>&-
 base=""
 ${named}
 [ -n "$base" ] || base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
 [ -n "$base" ] || base="$(git rev-parse --abbrev-ref HEAD)"
 mkdir -p ${quote(path.slice(0, path.lastIndexOf("/")))}
-git worktree add --quiet --no-track -b ${quote(branch)} ${quote(path)} "origin/$base" >&2
+git worktree add --quiet --no-track -b ${quote(branch)} ${quote(path)} "origin/$base" >&2 9>&-
 ${fixWorktreeLinks(quote(checkout), quote(path))}
 printf '%s' "$base"`;
 }
@@ -254,10 +265,11 @@ export function removeWorktreeProgram(checkout: string, name: string, agent: Lau
   const keep = `{ printf 'kept %s' "$(git -C ${path} branch --show-current)"; exit 0; }`;
   return `${savedFunction}
 cd ${quote(checkout)}
+${takeTurn}
 if [ -d ${path} ]; then
   ${fixWorktreeLinks(quote(checkout), path)}
   saved ${path} ${branch} || ${keep}
-  git worktree remove --force ${path}
+  git worktree remove --force ${path} 9>&-
 else
   # Not after a normal removal, which needs it no more: it can delete a worktree another command is just making.
   git worktree prune

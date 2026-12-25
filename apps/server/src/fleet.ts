@@ -3279,8 +3279,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const release = this.lease(vmId);
     try {
       await this.fetchRef(vmId, checkout, `origin/${base ?? "HEAD"}`);
-      // Several can be made at once. Of two fetches git fails the one that finds a branch already moved, and again it
-      // works. Neither may note in the repository's config what its branch follows, as only one could write there.
+      // Several can be asked for at once. On the VM they take turns.
       const used = await runProgram(
         box,
         `. ${checkoutRoot}/.vmbridge/env
