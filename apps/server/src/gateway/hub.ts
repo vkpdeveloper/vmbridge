@@ -38,7 +38,7 @@ import { supported as supportsInbound } from "./peer-target.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
-import { cleanupOff, safeCleanup, settingParts } from "./storage-cleanup.ts";
+import { cleanupOff, safeCleanup, settingParts, withRulesOff } from "./storage-cleanup.ts";
 import { hookPrefix, Webhooks } from "./webhooks.ts";
 import { Workflows } from "./workflows.ts";
 import { syncWorktrees } from "./worktree-sessions.ts";
@@ -1304,7 +1304,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const wanted = { ...this.savedSettings(), deleteOldToolCalls: this.deletesOldToolCalls() };
     const fleet = Object.entries(settingsFor(wanted, reported)).filter(([key, value]) => unsure.has(key) || !hasSettings(reported, { [key]: value }));
     const projects = this.projectSettings.missing(vmId, unsure);
-    const saved: Wire = { ...Object.fromEntries(fleet), ...(projects ? { projectSettingsOverrides: projects.entries } : {}) };
+    const saved = withRulesOff({ ...Object.fromEntries(fleet), ...(projects ? { projectSettingsOverrides: projects.entries } : {}) }, reported);
     if (Object.keys(saved).length === 0) return;
     const names = ({ projectSettingsOverrides, ...patch }: Wire) => [...Object.keys(patch), ...Object.keys((projectSettingsOverrides ?? {}) as Wire)];
     const send = async (patch: Wire) => {

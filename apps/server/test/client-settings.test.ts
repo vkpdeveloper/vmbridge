@@ -656,6 +656,41 @@ describe("cleanup rules that delete unpushed work", () => {
     hub.close();
   });
 
+  test("one turned on inside a VM that has not reported it yet does not meet another rule from VM Bridge", async () => {
+    const vm1 = settingsVm({ storageCleanup: { ...rules, worktreeUnchanged: false, worktreeOnMerge: false }, worktreeCleanup: null, projectSettingsOverrides: {} });
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const states: Wire[] = [];
+    vm1.vm.normalize = (settings) => {
+      states.push(settings.storageCleanup as Wire);
+      return settings;
+    };
+    /** Changes the VM's settings, with VM Bridge still holding its last report. */
+    const inside = (change: Wire) => {
+      vm1.vm.report({ type: "snapshot", config: { ...vm1.config } });
+      vm1.config.settings = { ...vm1.config.settings, storageCleanup: { ...(vm1.config.settings.storageCleanup as Wire), ...change } };
+    };
+    // T3 cleans up at each change, so at no time may both be on.
+    for (const patch of [{ storageCleanup: { worktreeUnchanged: true } }, { worktreeCleanup: custom(rules) }, { worktreeCleanup: null }]) {
+      inside({ worktreeKeepWhen: "tracked-changes", worktreeOnDelete: true });
+      await value("server.updateSettings", { patch });
+      await settle();
+    }
+    expect(states).toHaveLength(3);
+    for (const state of states) expect(state).toMatchObject({ worktreeKeepWhen: "uncommitted-changes", worktreeOnDelete: false });
+    // A stricter one set there stays, and nothing goes out again.
+    const strict = { ...(vm1.config.settings.storageCleanup as Wire), worktreeKeepWhen: "any-local-files" };
+    vm1.config.settings = { ...vm1.config.settings, storageCleanup: strict };
+    vm1.vm.report({ type: "settingsUpdated", payload: { settings: vm1.config.settings } });
+    vm1.updates.length = 0;
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(vm1.updates).toEqual([]);
+    await value("server.updateSettings", { patch: { storageCleanup: { logsAfterDays: 7 } } });
+    await settle();
+    expect(vm1.config.settings.storageCleanup).toEqual({ ...strict, logsAfterDays: 7 });
+    hub.close();
+  });
+
   test("a VM's own never get into what is saved for all", async () => {
     // Without an answer yet, so the VM still reports them while the user saves.
     const vm1 = unsafeVm();

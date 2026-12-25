@@ -57,6 +57,25 @@ export function cleanupOff(reported: Wire | undefined): Wire | undefined {
   return Object.keys(patch).length ? patch : undefined;
 }
 
+/**
+ * A patch for a VM whose T3 reports `reported`, with every refused rule off in it when it can change what is cleaned up.
+ * T3 cleans up at each change, and something in the VM may have turned one on that it has not reported yet: together
+ * with a rule in the patch, it would delete work before `cleanupOff` gets there. Comes first, for a patch sent in parts.
+ */
+export function withRulesOff(patch: Wire, reported: Wire = {}): Wire {
+  const current = reported.storageCleanup as Wire | undefined;
+  if (!current || !["storageCleanup", "worktreeCleanup", "projectSettingsOverrides"].some((key) => key in patch)) return patch;
+  const strict = current.worktreeKeepWhen === "any-local-files" ? { worktreeKeepWhen: "any-local-files" } : {};
+  // An older T3 may not have all of them, and would never report the one it lacks.
+  const rules = Object.fromEntries(Object.entries({ ...refusedRuleOff, ...strict }).filter(([rule]) => rule in current));
+  const cleanup = patch.worktreeCleanup as Wire | null | undefined;
+  return {
+    storageCleanup: { ...rules, ...(patch.storageCleanup as Wire | undefined) },
+    ...(cleanup?.rules ? { worktreeCleanup: { ...cleanup, rules: { ...rules, ...(cleanup.rules as Wire) } } } : {}),
+    ...Object.fromEntries(Object.entries(patch).filter(([key]) => key !== "storageCleanup" && !(key === "worktreeCleanup" && cleanup?.rules))),
+  };
+}
+
 /** A settings patch in the parts T3 can refuse one of: each setting, and each project's. */
 export const settingParts = (patch: Wire): Wire[] =>
   Object.entries(patch).flatMap(([key, value]) =>
