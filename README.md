@@ -27,6 +27,7 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
   project needs. Off until you turn it on in Settings.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
+- Agents on every VM use your MCP servers through VM Bridge, which keeps their keys and sign-ins.
 - Monthly spending budget with a warning at 80%.
 - A message on your phone or in Slack when a thread needs you, finishes or fails.
 - Provider keys, sign-ins and saved conversations are encrypted in the database. That protects a copy of the
@@ -107,7 +108,8 @@ vmbridge login <pairing link>                     Sign this terminal in to anoth
 
 `vb codex`, `vb claude`, `vb pi`, `vb grok` and `vb droid` take your settings along, such as the model and effort.
 `vb codex`, `vb claude` and `vb droid` also take your permission mode, and `vb pi`, `vb grok` and `vb droid` your theme.
-Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
+Your own environment variables, hooks, plugins and permission rules stay on your computer. So do your MCP servers, except
+those you add under **Accounts**, **MCP servers**.
 Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM, so
 open only repositories you trust.
 All of them go on working on the VM when your laptop closes.
