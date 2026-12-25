@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, setSystemTime, spyOn, test } from "bun:test";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { AgentAuth } from "../src/agent-auth/profiles.ts";
 import { openSocket } from "../src/bun/socket.ts";
@@ -10,7 +10,7 @@ import { Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
-import { baseMaxAgeMs, baseSetupLimitMs, baseStamp, chooseBase } from "../src/vm/bases.ts";
+import { baseMaxAgeMs, baseRetryMs, baseSetupLimitMs, baseStamp, chooseBase, renewRetryMs } from "../src/vm/bases.ts";
 import { setupStamp } from "../src/vm/runtime.ts";
 import { testEncryption } from "./key.ts";
 
@@ -85,6 +85,7 @@ function setup() {
     },
     destroy: async (sandboxId: string) => void events.push(`destroy ${sandboxId}`),
     deleteCheckpoint: async (snapshot: string) => void events.push(`delete ${snapshot}`),
+    keepAlive: async () => {},
   };
   const fleet = new Fleet(store, settings, secrets, traffic, agents, new Skills(db, testEncryption), openSocket);
   fleet.driver = () => driver as unknown as Driver;
@@ -540,7 +541,8 @@ describe("a repository's own snapshot", () => {
         const said = (stdout: string) => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
         const written = /\/script' <<'VMBRIDGE_FILE'\n([^]*?)VMBRIDGE_FILE/.exec(options?.stdin ?? "")?.[1];
         if (written) {
-          ran.push(`${box.id}: ${Buffer.from(written, "base64").toString()}`);
+          const text = Buffer.from(written, "base64").toString();
+          if (!text.includes("vb-warm.sh")) ran.push(`${box.id}: ${text}`);
           return said("started");
         }
         if (options?.stdin?.includes("state=running")) {
@@ -646,6 +648,46 @@ describe("a repository's own snapshot", () => {
     expect(own(context.store)?.snapshot).toBe("snap1");
     expect(context.fleet.repoSetups()[0]?.snapshot).toEqual({ state: "ready", updatingSince: null });
     expect(context.recorded).toContainEqual(expect.objectContaining({ operation: "clone Acme/app into its snapshot", status: "error", reason: expect.stringContaining("repository not found") }));
+  });
+
+  test("a renewal whose clone fails keeps the snapshot that has the code, and does not call its tools broken", async () => {
+    const context = opened();
+    const { fleet, store } = context;
+    context.setScript("install meteor");
+    await context.prepare();
+    programs(context, true);
+    fleet.bases.rebuild("boxd", "2x8", "1.0.0", false, fleet.initScript(url)!, true);
+    await fleet.bases.settled();
+    expect(own(store)?.snapshot).toBe("snap1");
+    expect(store.retiredSnapshots("boxd")).toEqual([]);
+    expect(fleet.repoSetups()[0]?.snapshot).toEqual({ state: "ready", updatingSince: null });
+  });
+
+  // A lockfile that cannot be installed had a VM build for nothing every 10 minutes.
+  test("a renewal that failed is not tried again for a day, while other builds are", async () => {
+    const context = opened();
+    const { fleet } = context;
+    context.setScript("install meteor");
+    await context.prepare();
+    programs(context, true);
+    const builds = () => context.recorded.filter(({ operation }) => operation === "clone Acme/app into its snapshot").length;
+    const rebuild = async (renew: boolean) => {
+      fleet.bases.rebuild("boxd", "2x8", "1.0.0", false, fleet.initScript(url)!, renew);
+      await fleet.bases.settled();
+      return builds();
+    };
+    const failedAt = Date.now();
+    expect(await rebuild(true)).toBe(1);
+    try {
+      setSystemTime(failedAt + baseRetryMs + 60_000);
+      expect(await rebuild(true)).toBe(1);
+      setSystemTime(failedAt + renewRetryMs + 60_000);
+      expect(await rebuild(true)).toBe(2);
+      setSystemTime(failedAt + renewRetryMs + baseRetryMs + 120_000);
+      expect(await rebuild(false)).toBe(3);
+    } finally {
+      setSystemTime();
+    }
   });
 
   test("comes from the repository's vb-init.sh, unless a script is saved in the dashboard", async () => {

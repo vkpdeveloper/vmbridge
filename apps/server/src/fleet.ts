@@ -66,7 +66,7 @@ import {
 } from "./vm/opencode.ts";
 import { readOpenCodeSessions } from "./vm/opencode-sessions.ts";
 import { codexBusy, codexFolders, codexPort, startCodex, stopCodex } from "./vm/codex.ts";
-import { takeCheckout } from "./vm/saved-checkout.ts";
+import { outdatedNote, takeCheckout } from "./vm/saved-checkout.ts";
 import { syncSkills } from "./vm/skills.ts";
 import { readT3Log } from "./vm/t3-log.ts";
 import { forgetProgram, programSessions, programsBusy, terminalPrograms, type ProgramSession, type SessionState } from "./vm/terminal-programs.ts";
@@ -3586,7 +3586,11 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     try {
       const result = await box.run(command, { timeoutMs: 10 * 60_000, signal });
       signal?.throwIfAborted();
-      if (result.ok) return result.stdout.trim() === "partial";
+      if (result.ok) {
+        const said = result.stdout.split("\n").map((line) => line.trim());
+        if (said.includes(outdatedNote)) this.renewSnapshot(vmId, project);
+        return said.includes("partial");
+      }
       const output = result.stderr.slice(-400);
       if (/not found|could not read|authentication|403|404/i.test(output)) {
         const vm = this.store.vm(vmId);
@@ -3603,6 +3607,17 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
       // A provider kill can bypass the shell's EXIT trap. Never remove a published checkout.
       if (signal?.aborted) await box.run(`rm -rf -- ${quote(staging)}`, { timeoutMs: 30_000 }).catch(() => {});
     }
+  }
+
+  /**
+   * Builds a repository's snapshot again, once a VM made from it found its packages or caches outdated. Only then, so a
+   * repository nobody uses costs nothing. A snapshot newer than the VM is not the one it was made from, so it stays.
+   */
+  private renewSnapshot(vmId: string, project: Pick<ProjectRow, "url">) {
+    const vm = this.store.vm(vmId);
+    const init = this.initScript(project.url);
+    if (!vm || !init || (this.store.base(vm.provider, vm.size, snapshotOwner(init))?.createdAt ?? Infinity) > vm.createdAt) return;
+    this.bases.rebuild(vm.provider, vm.size, this.t3Version(), false, init, true);
   }
 
   private async register(backend: Backend, project: ProjectRow, checkoutPath: string, { signal, onCommit }: PlacementOptions) {
