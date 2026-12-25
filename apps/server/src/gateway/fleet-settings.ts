@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { refusedCleanup, refusedRules } from "./storage-cleanup.ts";
 import type { ServerConfig, Wire } from "./types.ts";
 
 /**
@@ -44,6 +45,9 @@ export const fleetSettingKeys = new Set([
   // Agent updates. VM Bridge installs them itself: see `ownSettings`.
   "enableProviderUpdateChecks",
   "autoUpdateProviders",
+  // Disk space on each VM. VM Bridge refuses some rules: see `refusedRules`.
+  "storageCleanup",
+  "worktreeCleanup",
   // Background work on each VM, and the usage page.
   "backgroundActivity",
   "usagePriceOverrides",
@@ -77,7 +81,11 @@ const replacedKeys = new Set([
   "reviewGuideModelSelection",
   "providerModelPreferences",
   "backgroundActivity",
+  "worktreeCleanup",
 ]);
+
+/** Settings T3 stores in another form than it was sent, which `Hub.sendFleetSettings` then saves. */
+export const reshapedKeys = ["backgroundActivity", "worktreeCleanup"];
 
 /** Records T3 merges by entry: one sent replaces the entry whole, and null removes it. Saved with their nulls, to resend. */
 const entryKeys = new Set(["usagePriceOverrides", "usageModelAliases"]);
@@ -100,6 +108,8 @@ const unevenSettings = new Set([
   "usageModelAliases",
   "githubStarPromptDismissed",
   "enableProviderUpdateChecks",
+  "storageCleanup",
+  "worktreeCleanup",
 ]);
 
 /**
@@ -245,6 +255,10 @@ export function refusedSettings(patch: Wire, current: Wire): string[] {
     if (switches.includes(key) && typeof value !== "boolean") return [key];
     if (key === "disabledAgentMcpServers" || key === "dismissedMcpSignIns") {
       return Array.isArray(value) && value.every((name) => typeof name === "string") ? [] : [key];
+    }
+    if (key === "storageCleanup" || key === "worktreeCleanup") {
+      const refused = key === "storageCleanup" ? refusedRules(value) : refusedCleanup(value);
+      if (refused.length) return refused;
     }
     const held = current[key];
     const fits = held === undefined || held === null || value === null || kind(held) === kind(value);

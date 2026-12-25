@@ -406,6 +406,27 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("cleanup rules are saved, but none that deletes a worktree VM Bridge would keep", async () => {
+    const vm1 = settingsVm({ storageCleanup: { worktreeOnMerge: false, logsAfterDays: null }, worktreeCleanup: null });
+    const { hub, call, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await value("server.updateSettings", { patch: { storageCleanup: { logsAfterDays: 14 } } });
+    const settings = await value("server.updateSettings", { patch: { storageCleanup: { worktreeOnMerge: true, worktreeUnchanged: true, worktreeKeepWhen: "any-local-files" } } });
+    const saved = { logsAfterDays: 14, worktreeOnMerge: true, worktreeUnchanged: true, worktreeKeepWhen: "any-local-files" };
+    expect(settings.storageCleanup).toEqual(saved);
+    // T3 deletes these with commits that are on no remote, or with files never added to Git.
+    for (const rule of [{ worktreeOnDelete: true }, { worktreeAfterDays: 30 }, { worktreeSettledAfterDays: 0 }, { worktreeKeepWhen: "tracked-changes" }]) {
+      const [name] = Object.keys(rule);
+      const everywhere = [{ storageCleanup: rule }, { worktreeCleanup: { mode: "custom", rules: rule } }, { projectSettingsOverrides: { p1: { worktreeCleanup: { mode: "custom", rules: rule } } } }];
+      for (const patch of everywhere) expect(failure(await call("server.updateSettings", { patch })).managedSetting).toBe(name);
+    }
+    // Switching one off is always fine.
+    await value("server.updateSettings", { patch: { storageCleanup: { worktreeOnDelete: false, worktreeAfterDays: null } } });
+    await settle();
+    expect(vm1.config.settings).toEqual({ storageCleanup: { ...saved, worktreeOnDelete: false, worktreeAfterDays: null }, worktreeCleanup: null });
+    hub.close();
+  });
+
   test("a setting one VM's T3 refuses does not hold back the others", async () => {
     const vm1 = settingsVm({ disabledSkills: [], branchNamePrefix: "t3/", reviewGuidesEnabled: false });
     const { hub, value } = setup({ vm1: vm1.backend });

@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Secrets } from "../settings.ts";
 import { primaryVm } from "../store.ts";
 import type { Hub } from "./hub.ts";
+import { refusedCleanup } from "./storage-cleanup.ts";
 import { str, type Wire } from "./types.ts";
 
 type Entries = Record<string, Wire>;
@@ -121,6 +122,8 @@ export class ProjectSettings {
     const sent = (patch.projectSettingsOverrides ?? {}) as Record<string, Wire | null>;
     const entries = new Map(Object.entries(sent));
     if (![...entries.values()].every((entry) => entry === null || isStruct(entry))) throw new Error("projectSettingsOverrides");
+    const refused = Object.values(sent).flatMap((entry) => refusedCleanup(entry?.worktreeCleanup));
+    if (refused.length) throw new Error(refused.join(", "));
     for (const [map, key] of Object.entries(olderMaps)) {
       if (patch[map] !== undefined && !isStruct(patch[map])) throw new Error(map);
       for (const [id, value] of Object.entries((patch[map] ?? {}) as Wire)) {

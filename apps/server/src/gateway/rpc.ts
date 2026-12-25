@@ -19,6 +19,7 @@ import { shellChanges } from "./shell-changes.ts";
 import { draftKeyFolder } from "./draft-keys.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
+import { mergeReports, vmEntry } from "./storage-cleanup.ts";
 import type { Terminals } from "./terminals.ts";
 import { refusedGroupChange } from "./thread-groups.ts";
 import { bridgeScopes, type Hub } from "./hub.ts";
@@ -314,6 +315,8 @@ export class Rpc {
       "server.removeKeybinding": (call) => this.keybindings(call, (saved) => removeKeybinding(saved, call.payload)),
       "server.refreshProviders": async (call) => this.reply(call, { providers: await hub.refreshAgents(call.payload) }),
       "server.updateProvider": async (call) => this.reply(call, { providers: await hub.updateAgent(call.payload) }),
+      "server.runStorageCleanup": (call) => this.runCleanup(call),
+      "server.getStorageCleanupReport": (call) => this.cleanupReports(call),
       subscribeServerConfig: (call) => this.serverConfig(call),
       "orchestration.subscribeShell": (call) => this.followShell(call),
       "scheduledTasks.subscribe": (call) => this.stream(call, "scheduledTasks", () => hub.scheduledTasks()),
@@ -1158,6 +1161,41 @@ export class Rpc {
     const text = output.slice(-commandOutputChars);
     this.chunk(call, { kind: "replace", text, truncated: text.length < output.length, running: false });
     this.reply(call, null);
+  }
+
+  /** Runs T3's storage cleanup on every awake VM. The others are not woken: T3 cleans up by itself while its VM is awake. */
+  private async runCleanup(call: Call) {
+    const { fleet, store } = this.hub;
+    const reports: Wire[] = [];
+    const lines: Wire[] = [];
+    await Promise.all(
+      store.vms().map(async (vm) => {
+        const backend = fleet.backend(vm.id);
+        if (vm.state === "gone" || vm.distrustedAt !== null) return;
+        if (!backend) return lines.push(vmEntry("kept", `${vm.name} is asleep, so nothing was cleaned up there. T3 on it checks every hour while it is awake.`));
+        const release = fleet.lease(vm.id);
+        try {
+          reports.push(this.hub.out(await backend.call(call.tag, {}, 10 * 60_000), vm.id) as Wire);
+        } catch {
+          lines.push(vmEntry("failed", `The cleanup on ${vm.name} did not finish.`));
+        } finally {
+          release();
+        }
+      }),
+    );
+    // Failures first: T3 shows the first one's reason.
+    lines.sort((a, b) => String(a.outcome).localeCompare(String(b.outcome)));
+    this.reply(call, mergeReports(reports, lines));
+  }
+
+  /** Every awake VM's last cleanup as one, again each time a VM did another. */
+  private cleanupReports(call: Call) {
+    const last = new Map<string, Wire | null>();
+    if (!this.hub.fleet.connected().length) this.chunk(call, null);
+    this.fanIn(call, (values, vmId) => {
+      last.set(vmId, (this.hub.out(values.at(-1), vmId) ?? null) as Wire | null);
+      this.chunk(call, mergeReports([...last.values()].filter((report) => report !== null)));
+    });
   }
 
   /** The same stream from every awake VM, and from each VM that wakes later, until the client interrupts. */

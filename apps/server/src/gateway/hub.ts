@@ -21,7 +21,7 @@ import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./a
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
 import { codexApprovals, revokeApprovals, sendRevokes } from "./codex-approvals.ts";
-import { applyModelEdits, hasSettings, mergeSettings, refusedSettings, settingsFor, shownSettings } from "./fleet-settings.ts";
+import { applyModelEdits, hasSettings, mergeSettings, refusedSettings, reshapedKeys, settingsFor, shownSettings } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
@@ -1236,11 +1236,10 @@ export class Hub extends EventEmitter<HubEvents> {
       const settings = await backend.call<Wire>("server.updateSettings", { patch }, 15_000);
       this.noteSettings(vmId, settings);
       if (patch.projectSettingsOverrides) projects?.delivered();
-      // T3 leaves out what the profile already has. Kept in that form, it counts as sent the next time.
+      // Kept in the form T3 gives them, these count as sent the next time.
       const now = this.settings.get("t3Settings");
-      if (settings?.backgroundActivity && patch.backgroundActivity && isDeepStrictEqual(now.backgroundActivity, patch.backgroundActivity)) {
-        this.settings.set("t3Settings", { ...now, backgroundActivity: settings.backgroundActivity });
-      }
+      const reshaped = reshapedKeys.filter((key) => settings?.[key] && patch[key] && isDeepStrictEqual(now[key], patch[key]) && !isDeepStrictEqual(now[key], settings[key]));
+      if (reshaped.length) this.settings.set("t3Settings", { ...now, ...Object.fromEntries(reshaped.map((key) => [key, settings[key]])) });
     };
     const warn = (error: unknown, key?: string) => console.warn(`[hub] could not set ${key ? `T3's ${key}` : "T3 settings"} on VM ${vmId}: ${message(error)}`);
     try {

@@ -181,6 +181,8 @@ describe("requests on a socket", () => {
       ["server.reportClientActivity", { clientId: "web", scopes: [{ type: "vcs-status", cwd: bRoot }] }, all],
       ["orchestration.subscribeShell", {}, all],
       ["server.updateSettings", { patch: {} }, ["full"]],
+      ["server.runStorageCleanup", {}, ["full"]],
+      ["server.getStorageCleanupReport", {}, ["full"]],
       ["server.upsertKeybinding", { key: "x", command: "y" }, ["full"]],
       ["server.updateProvider", { provider: "codex" }, ["full"]],
       ["mcpGateway.servers", {}, ["full", "view"]],

@@ -60,7 +60,7 @@ function fakeVm(answer: (tag: string, payload: Wire) => unknown = (tag) => ({ fr
   const backend = {
     request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
       requests.push({ tag, payload });
-      if (tag.includes("subscribe")) {
+      if (tag.includes("subscribe") || tag === "server.getStorageCleanupReport") {
         const push = (values: unknown[]) => handler({ _tag: "Chunk", values });
         streams.add(push);
         return () => streams.delete(push);
@@ -353,5 +353,51 @@ describe("client activity", () => {
     const scopes = [{ type: "provider-status" }, { type: "vcs-status", cwd: "/projects/p1/app1" }, { type: "thread", threadId: "t1" }];
     await rpc.handle(limited, { _tag: "Request", id: 1, tag: "server.reportClientActivity", payload: { ...report, scopes } });
     expect(vm1.requests[0]!.payload.scopes).toEqual([scopes[0]]);
+  });
+});
+
+describe("storage cleanup", () => {
+  const entry = (path: string | null, outcome = "removed", reason = "Merged") => ({ kind: "worktree", outcome, reason, path, projectPath: null, threadId: null, threadTitle: null, bytes: 10, files: null });
+  const report = (finishedAt: string, entries: Wire[], bytesFreed: number) => ({
+    trigger: "manual", startedAt: "2026-12-25T00:00:00Z", finishedAt, entries, omittedCount: 1, bytesFreed,
+    counts: { removed: entries.filter(({ outcome }) => outcome === "removed").length, kept: 0, failed: 0 },
+  });
+
+  test("a run cleans the awake VMs, adds up what they did, and says which VMs it left out", async () => {
+    const vm1 = fakeVm(() => report("2026-12-25T00:00:05Z", [entry("/workspace/wt/a")], 100));
+    const vm2 = fakeVm(() => {
+      throw new Error("busy");
+    });
+    const { rpc, woken, hub } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "server.runStorageCleanup"));
+    const result = valueOf(sent, 1);
+    expect(result).toMatchObject({ trigger: "manual", finishedAt: "2026-12-25T00:00:05Z", counts: { removed: 1, kept: 1, failed: 1 }, omittedCount: 1, bytesFreed: 100 });
+    expect((result.entries as Wire[]).map(({ path, outcome, reason }) => [path, outcome, reason])).toEqual([
+      ["/vms/vm1/workspace/wt/a", "removed", "Merged"],
+      [null, "failed", "The cleanup on vm2 did not finish."],
+      [null, "kept", "vm3 is asleep, so nothing was cleaned up there. T3 on it checks every hour while it is awake."],
+    ]);
+    expect(woken).toEqual([]);
+    hub.close();
+  });
+
+  test("the last run shown is every awake VM's last one, and moves on with each", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const { rpc, hub } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "server.getStorageCleanupReport"));
+    vm1.push([null]);
+    vm1.push([report("2026-12-25T01:00:00Z", [entry("/workspace/wt/a")], 100)]);
+    vm2.push([report("2026-12-25T02:00:00Z", [entry("/workspace/wt/b")], 20)]);
+    const values = sent.map((frame) => (frame.values as (Wire | null)[])[0]);
+    expect(values[0]).toBeNull();
+    expect(values.at(-1)).toMatchObject({ finishedAt: "2026-12-25T02:00:00Z", bytesFreed: 120, counts: { removed: 2, kept: 0, failed: 0 } });
+    // With no VM awake, T3's page would wait for an answer for good.
+    const asleep = client();
+    await setup({}).rpc.handle(asleep.rpcClient, request(1, "server.getStorageCleanupReport"));
+    expect(asleep.sent).toEqual([{ _tag: "Chunk", requestId: 1, values: [null] }]);
+    hub.close();
   });
 });
