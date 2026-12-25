@@ -10,6 +10,8 @@ import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
 import { importAuthFiles } from "./bun/auth-files.ts";
 import { copyDatabase } from "./bun/backups.ts";
+import { fillMcpServer, localMcpServers } from "./bun/local-mcp.ts";
+import { startMcpCommand } from "./bun/mcp-command.ts";
 import { PrivatePeers } from "./bun/peer-routes.ts";
 import { bunMachine } from "./bun/machine.ts";
 import { openDashboard } from "./bun/dashboard.ts";
@@ -237,6 +239,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
     openSocket,
     resolve: async (hostname) => (await Bun.dns.lookup(hostname)).map((entry) => entry.address),
     machine: bunMachine(dir),
+    mcp: { servers: localMcpServers, fill: fillMcpServer, start: startMcpCommand },
     peers(hub) {
       peers = new PrivatePeers(hub, async () => {
         const file = Bun.file(join(homedir(), ".t3", "userdata", "server-runtime.json"));
@@ -464,7 +467,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       gateway.close(restarting);
       peers?.close();
       await commands.ended();
-      await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
+      await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop(), bridge.mcpTunnels.close()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.
       if (!restarting) await Promise.all([hub.sleepIdle(15_000), moves.stop(15_000)]);

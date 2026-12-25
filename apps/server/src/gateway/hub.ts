@@ -146,7 +146,7 @@ function launchBranch(strategy: unknown): string | undefined {
 export class Hub extends EventEmitter<HubEvents> {
   /** Whether an awake VM waits for a task on a linked machine that only it can follow (see `LinkedTasks`). */
   awaitsLinked: (vmId: string, threads: Row[]) => boolean = () => false;
-  inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("../bun/peer-channel.ts").PeerFetch>;
+  inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("./peer-channel.ts").PeerFetch>;
   /** Each VM's shell as it last reported it. */
   private readonly reported: Map<string, Shell>;
   /** `reported` with the thread commands each VM has not shown yet laid over it: what clients see. */

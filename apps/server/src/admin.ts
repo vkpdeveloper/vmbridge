@@ -52,6 +52,7 @@ import type { Notifications } from "./notifications.ts";
 import { envVars, machineName, repoEnvVars, saveEnvVars, saveRepoEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
+import { McpError, type McpServers } from "./mcp/servers.ts";
 import { MoveRefused, type Moves } from "./moves.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
@@ -112,6 +113,7 @@ export interface AdminDeps {
   openCodeSessions: OpenCodeSessions;
   pullRequests: PullRequests;
   skills: Skills;
+  mcp: McpServers;
   usage: Usage;
   budget: Budget;
   notifications: Notifications;
@@ -239,18 +241,19 @@ export class Admin {
       // Before the session check: Boat's page sends the browser here from another site, which never brings the
       // dashboard's SameSite=Strict cookie. The sign-in's state is what proves the person started it (see BoatSignIn).
       if (path === "/providers/boat/callback" && request.method === "GET") return await this.boatCallback(request, address);
+      if (path === "/mcp/callback" && request.method === "GET") return await this.mcpCallback(request, address);
       if (!auth.authenticated(request)) return json({ error: "Log in first." }, 401);
       return await this.route(request, path, origin);
     } catch (error) {
       if (error instanceof TooManyAttempts) return json({ error: error.message }, 429);
       if (error instanceof MoveRefused) return json({ error: error.message }, 409);
-      if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof SkillError || error instanceof InstructionsError || error instanceof FolderNotListed) return json({ error: error.message }, 400);
+      if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof SkillError || error instanceof McpError || error instanceof InstructionsError || error instanceof FolderNotListed) return json({ error: error.message }, 400);
       return json({ error: message(error) }, 500);
     }
   }
 
   private async route(request: Request, path: string, { address, secure }: RequestOrigin): Promise<Response> {
-    const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, skills } = this.deps;
+    const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, skills, mcp } = this.deps;
     const method = request.method;
     const [, section, id, action, item] = path.split("/");
     const place = { device: browserName(request), address };
@@ -907,6 +910,28 @@ export class Admin {
       }
     }
 
+    // MCP servers for the agents on every VM. Keys go in and never come out.
+    if (section === "mcp") {
+      if (id === "local" && !action && method === "GET") return json(mcp.local());
+      if (!id && method === "POST") {
+        const input = await body(request);
+        const added = input.local === undefined ? mcp.add(text(input.name, "The name"), input.transport) : mcp.addLocal(text(input.local, "The server"), input.values);
+        note("secret-changed", `MCP server ${added.name}`);
+        return json(added);
+      }
+      if (id && !action && method === "DELETE") {
+        mcp.remove(id);
+        note("secret-removed", `MCP server ${id}`);
+        return json({ ok: true });
+      }
+      if (id && action === "check" && method === "POST") {
+        // A program can take a minute to start, so the answer comes with the overview.
+        void mcp.check(id);
+        return json(mcp.info(id));
+      }
+      // The dashboard's own origin, checked above, is where the browser comes back to.
+      if (id && action === "sign-in" && method === "POST") return json({ url: await mcp.startSignIn(id, request.headers.get("origin") ?? "") });
+    }
     if (path === "/instructions" && method === "GET") return json(skills.instructions.saved());
     if (section === "instructions" && id && isInstructionName(id) && !action && method === "PUT") {
       const input = await body(request);
@@ -1106,6 +1131,15 @@ export class Admin {
       void fleet.reconcile(id);
     }
     this.providersChanged();
+  }
+
+  /** The browser comes back here from an MCP server's sign-in: from another site, as from Boat's, so without the cookie. */
+  private async mcpCallback(request: Request, address: string): Promise<Response> {
+    const { outcome, name } = await this.deps.mcp.finishSignIn(new URL(request.url).searchParams);
+    if (outcome === "connected") recordAccess(this.deps.store.db, "secret-changed", { device: browserName(request), address }, `MCP server ${name}`);
+    else if (!name) this.deps.traffic.refused({ path: "MCP sign-in callback", reason: "No sign-in started here matches it." });
+    const location = `/dashboard?${new URLSearchParams({ view: "accounts", tab: "mcp", mcp: outcome })}`;
+    return new Response(null, { status: 303, headers: { location, "referrer-policy": "no-referrer", "cache-control": "no-store" } });
   }
 
   /**
@@ -1318,6 +1352,7 @@ export class Admin {
       syncLocalSkills: this.deps.skills.syncAll,
       instructions: this.deps.skills.instructions.list(),
       savedInstructions: this.deps.skills.instructions.savedNames(),
+      mcp: this.deps.mcp.list(),
       machine: this.deps.skills.hasMachine,
       passwordSource: this.deps.passwordSource,
       password: { minLength: auth.minLength, short: auth.isPublic() && auth.short },

@@ -4,7 +4,7 @@ import { skillNamePattern, skillUploadProblem, type AgentKind, type LocalSkill, 
 import { Encryption } from "./encryption.ts";
 import { Instructions } from "./instructions.ts";
 import { Settings, type Plaintext } from "./settings.ts";
-import { skillHash, skillsFingerprint, type SkillFile, type SkillsState } from "./vm/skills.ts";
+import { skillHash, skillsFingerprint, type SkillFile, type SkillsState, type VmMcpServer } from "./vm/skills.ts";
 import { memorySkill } from "./vm/memory-skill.ts";
 import { vmSkill } from "./vm/vm-skill.ts";
 
@@ -132,15 +132,15 @@ export class Skills extends EventEmitter<{ changed: [] }> {
 
   /**
    * What a VM should have: the installed skills, the one about the VM itself (see vm/vm-skill.ts) and, where a VM can have
-   * more memory, the one that asks for it. An installed skill of the same name wins, like on the VM.
+   * more memory, the one that asks for it. An installed skill of the same name wins, like on the VM. `mcp` goes with them.
    */
-  state({ memory = false } = {}): SkillsState {
+  state({ memory = false, mcp = [] }: { memory?: boolean; mcp?: VmMcpServer[] } = {}): SkillsState {
     const skills = this.db.all<{ name: string; hash: string }>("SELECT name, hash FROM skills ORDER BY name");
     for (const { name, hash } of memory ? [vmSkill, memorySkill] : [vmSkill]) {
       if (!skills.some((skill) => skill.name === name)) skills.push({ name, hash });
     }
     const instructions = this.instructions.state();
-    return { fingerprint: skillsFingerprint(skills, instructions), skills, instructions };
+    return { fingerprint: skillsFingerprint(skills, instructions, mcp), skills, instructions, mcp };
   }
 
   files(name: string): SkillFile[] {
