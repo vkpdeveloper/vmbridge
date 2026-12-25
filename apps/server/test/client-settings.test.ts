@@ -431,6 +431,23 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("renaming the environment renames VM Bridge, and no VM", async () => {
+    const vm1 = settingsVm({ environmentName: "" });
+    const { hub, call, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const environment = async () => (await value("server.getConfig")).environment as Wire & { capabilities: Wire };
+    expect((await environment()).capabilities.environmentName).toBe(true);
+    expect((await value("server.updateSettings", { patch: { environmentName: " Cloud " } })).environmentName).toBe("Cloud");
+    expect((await environment()).label).toBe("Cloud");
+    expect(failure(await call("server.updateSettings", { patch: { environmentName: "x".repeat(65) } })).managedSetting).toBe("environmentName");
+    // Emptied, it goes back to the name VM Bridge gives itself.
+    expect((await value("server.updateSettings", { patch: { environmentName: "" } })).environmentName).toBe("");
+    expect((await environment()).label).toBe("VM Bridge");
+    await settle();
+    expect(vm1.updates).toEqual([]);
+    hub.close();
+  });
+
   test("a setting one VM's T3 refuses does not hold back the others", async () => {
     const vm1 = settingsVm({ disabledSkills: [], branchNamePrefix: "t3/", reviewGuidesEnabled: false });
     const { hub, value } = setup({ vm1: vm1.backend });

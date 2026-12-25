@@ -26,7 +26,7 @@ export interface VmShape {
   diskGb?: number;
 }
 
-export const machineNameMaxLength = 40;
+export const machineNameMaxLength = 64;
 export const vmNameMaxLength = 60;
 
 /** How long the dashboard offers to undo removing an environment variable. */

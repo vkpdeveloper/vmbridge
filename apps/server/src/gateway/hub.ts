@@ -10,7 +10,7 @@ import { modelName } from "../model-name.ts";
 import { mayHold, type VmLoad } from "../placement.ts";
 import { isFree } from "../pricing.ts";
 import { unsavedWork } from "../vm/unsaved.ts";
-import type { Settings } from "../settings.ts";
+import { machineName, type Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
 import { finishedCheck, type Traffic } from "../traffic.ts";
@@ -968,6 +968,8 @@ export class Hub extends EventEmitter<HubEvents> {
         ...this.workspaceCapabilities(),
         peerLinks: configs.some(offersHandoff),
         agentMcpServerUpdates: true,
+        // Renames VM Bridge. See `updateFleetSettings`.
+        environmentName: true,
         ...(configs.some((config) => supportsInbound(config.environment)) ? {
           mcpModeLimitHeader: true, linkFence: true, linkThreadStream: true, peerLinkPairingCodes: true,
           runScopedThreadWait: configs.every((config) => (config.environment?.capabilities as Wire)?.runScopedThreadWait === true),
@@ -1044,6 +1046,8 @@ export class Hub extends EventEmitter<HubEvents> {
       base.settings = shownSettings(base.settings, this.settings.get("t3Settings"));
       Object.assign(base.settings, this.agentDefaults(), this.projectSettings.view());
       base.settings.codexMcpToolApprovals = codexApprovals(this);
+      const name = this.settings.get("machineName");
+      base.settings.environmentName = name === machineName("") ? "" : name;
       base.settings.addProjectBaseDirectory = "/projects";
       if (this.canDeleteOldToolCalls()) base.settings.deleteOldToolCalls = this.deletesOldToolCalls();
       else delete base.settings.deleteOldToolCalls;
@@ -1139,7 +1143,9 @@ export class Hub extends EventEmitter<HubEvents> {
       patch = { ...rest, disabledAgentMcpServers: [...names] };
     }
     const { projects, rest } = this.projectSettings.split(patch);
-    const { revokeCodexMcpToolApprovals: revoked, ...changes } = rest;
+    const { revokeCodexMcpToolApprovals: revoked, environmentName, ...changes } = rest;
+    const name = environmentName === undefined ? undefined : machineName(String(environmentName));
+    if (name === null) throw new Error("environmentName");
     patch = applyModelEdits(changes, this.config().settings as Wire);
     // T3 reads these older forms of `backgroundActivity` only without it.
     if (patch.backgroundActivity) for (const key of ["automaticGitFetchInterval", "providerHealthRefreshInterval", "backgroundActivityProfile"]) delete patch[key];
@@ -1147,6 +1153,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (patch.deleteOldToolCalls === true && !this.canDeleteOldToolCalls()) refused.push("deleteOldToolCalls");
     if (refused.length > 0) throw new Error(refused.join(", "));
     this.projectSettings.save(projects);
+    if (name !== undefined) this.settings.set("machineName", name);
     if (Array.isArray(revoked)) await revokeApprovals(this, revoked);
     this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
     this.deletingToolCalls = this.deletesOldToolCalls();
