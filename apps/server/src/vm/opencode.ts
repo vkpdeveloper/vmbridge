@@ -45,10 +45,11 @@ if [ -n "$id" ] && [ -d ${checkout}/.git/worktrees/"$id" ]; then printf 'gitdir:
  * fetches or makes one, and fails on one that is half made or half removed. After 30 seconds, as behind a fetch that
  * hangs, or on a machine without flock, it goes on as it is.
  *
- * The lock ends with the program. Git commands that can leave a process behind, such as a fetch that tidies the
- * repository afterwards or one with a hook, run with `9>&-`, or that process would keep it.
+ * The lock ends with the program. Git gets no hold of it: what a hook or a fetch that tidies the repository leaves
+ * running would keep it.
  */
-const takeTurn = `if command -v flock >/dev/null; then exec 9>.git/vmbridge-worktrees.lock; flock -w 30 9 || true; fi`;
+const takeTurn = `if command -v flock >/dev/null; then exec 9>.git/vmbridge-worktrees.lock; flock -w 30 9 || true; fi
+git() { command git "$@" 9>&-; }`;
 
 /** Prints the branch a worktree is on, or nothing when its folder is gone. */
 export function findWorktreeProgram(checkout: string, name: string) {
@@ -84,13 +85,13 @@ export function makeWorktreeProgram(checkout: string, name: string, branch: stri
   return `cd ${quote(checkout)}
 export GIT_TERMINAL_PROMPT=0
 ${takeTurn}
-[ -e ${partialClone} ] || git fetch --quiet origin 2>/dev/null 9>&- || git fetch --quiet origin 9>&-
+[ -e ${partialClone} ] || git fetch --quiet origin 2>/dev/null || git fetch --quiet origin
 base=""
 ${named}
 [ -n "$base" ] || base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
 [ -n "$base" ] || base="$(git rev-parse --abbrev-ref HEAD)"
 mkdir -p ${quote(path.slice(0, path.lastIndexOf("/")))}
-git worktree add --quiet --no-track -b ${quote(branch)} ${quote(path)} "origin/$base" >&2 9>&-
+git worktree add --quiet --no-track -b ${quote(branch)} ${quote(path)} "origin/$base" >&2
 ${fixWorktreeLinks(quote(checkout), quote(path))}
 printf '%s' "$base"`;
 }
@@ -269,7 +270,7 @@ ${takeTurn}
 if [ -d ${path} ]; then
   ${fixWorktreeLinks(quote(checkout), path)}
   saved ${path} ${branch} || ${keep}
-  git worktree remove --force ${path} 9>&-
+  git worktree remove --force ${path}
 else
   # Not after a normal removal, which needs it no more: it can delete a worktree another command is just making.
   git worktree prune

@@ -87,13 +87,13 @@ test.skipIf(!Bun.which("flock"))("making and removing worktrees take turns, what
   const log = join(checkout, "../log");
   mkdirSync(bin);
   // Git reads every worktree when it fetches, and fails on one that is half made or half removed. This one notes when
-  // two such commands run at once, and leaves a process behind, as git does to tidy a repository after a fetch.
+  // two such commands run at once. Each command leaves a process behind, as git can with a hook or to tidy up.
   writeFileSync(join(bin, "git"), `#!/bin/bash
+sleep 15 >/dev/null 2>&1 &
 case " $* " in *" fetch "*|*" worktree add "*|*" worktree remove "*) ;; *) exec ${Bun.which("git")} "$@" ;; esac
 mkdir ${quote(`${log}.busy`)} 2>/dev/null || echo "$*" >> ${quote(log)}
 sleep 0.05
 code=0; ${Bun.which("git")} "$@" || code=$?
-sleep 15 >/dev/null 2>&1 &
 rmdir ${quote(`${log}.busy`)} 2>/dev/null
 exit $code
 `, { mode: 0o755 });
