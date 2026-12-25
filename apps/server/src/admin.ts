@@ -1245,6 +1245,7 @@ export class Admin {
             };
           }),
           openCodeSessions,
+          workflows: hub.workflows.names(vm.id),
           t3Version: vm.t3Version,
           // An old VM never wakes, so nothing is on its way to it.
           updatePending: !vm.movedTo && fleet.behind(vm),

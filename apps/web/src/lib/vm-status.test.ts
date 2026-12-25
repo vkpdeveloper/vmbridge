@@ -38,6 +38,7 @@ const vm = (over: Partial<VmInfo>): VmInfo => ({
   projects: ["p1"],
   sessions: [],
   openCodeSessions: [],
+  workflows: [],
   t3Version: null,
   updatePending: false,
   t3Update: null,

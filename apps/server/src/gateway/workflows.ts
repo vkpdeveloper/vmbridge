@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { message } from "../fleet.ts";
 import { sleep } from "../runtime.ts";
 import type { Backend, Exit } from "../vm/backend.ts";
+import { checkoutRoot } from "../vm/runtime.ts";
 import { readWorkflowNeeds, workflowHookId, workflowsDir, type WorkflowNeeds } from "../vm/workflows.ts";
 import type { ToolCall } from "./agent-tools.ts";
 import type { Hub } from "./hub.ts";
@@ -166,6 +167,8 @@ export class Workflows {
     backend.request("workflows.subscribe", { changes: true }, (frame) => {
       if (frame._tag !== "Chunk") return;
       for (const update of frame.values as (List | Change)[]) {
+        // While Labs is off T3 lists nothing, though it keeps it all.
+        if (!this.on(vmId)) continue;
         const change = "_tag" in update ? update : undefined;
         copy.list = change ? applyChange(copy.list, change) : (update as List);
         this.saveSoon(vmId);
@@ -197,7 +200,7 @@ export class Workflows {
 
   /** The address of a webhook is made as its file loads, so it is read again then. */
   private async readHooks(vmId: string) {
-    if (this.copies.get(vmId)?.list.workflows.some((workflow) => workflow.triggers.some((trigger) => trigger.startsWith("webhook ")))) await this.busy(vmId);
+    if (this.copies.get(vmId)?.list.workflows.some((workflow) => workflow.triggers.some((trigger) => trigger.startsWith("webhook ")))) await this.running(vmId);
   }
 
   private saveSoon(vmId: string) {
@@ -249,14 +252,20 @@ export class Workflows {
   }
 
   /**
-   * Whether a sleep now would cut off a run on an awake VM. Asking runs a command on the VM, which also reads when T3
-   * next needs it awake, so callers ask only when the answer matters.
+   * The titles of the runs a sleep now would cut off on an awake VM. Asking runs a command on the VM, which also reads
+   * when T3 next needs it awake, so callers ask only when the answer matters.
    */
-  async busy(vmId: string, now = Date.now()): Promise<boolean> {
+  async running(vmId: string, now = Date.now()): Promise<string[]> {
     const copy = this.copies.get(vmId);
-    if (!copy || !this.on(vmId) || !this.holds(vmId)) return false;
+    if (!copy || !this.holds(vmId)) return [];
+    if (!this.on(vmId)) {
+      // What comes due while Labs is off is not known here, so the VM wakes to see once it is on again.
+      copy.nextAt = now + lookEveryMs;
+      this.save(vmId);
+      return [];
+    }
     const box = this.hub.fleet.box(vmId);
-    if (!box) return false;
+    if (!box) return [];
     const { list } = copy;
     // A run whose version is no longer in any file does not go on.
     const stuck = new Set(list.runs.filter((run) => run.retired).map((run) => run.runId));
@@ -276,7 +285,8 @@ export class Workflows {
     copy.nextAt = ahead.length ? Math.min(...ahead) : null;
     copy.hooks = needs.hooks;
     this.save(vmId);
-    return needs.running.some((runId) => !stuck.has(runId));
+    const titles = new Map(list.runs.map((run) => [run.runId, str(run.title)]));
+    return needs.running.flatMap((runId) => (stuck.has(runId) ? [] : [titles.get(runId) || "A workflow run"]));
   }
 
   /** When T3 on a VM next goes on with a workflow by itself, as last read. Null: never, or not known. */
@@ -479,12 +489,16 @@ export class Workflows {
 
   // Files
 
-  /** A project's folder in a workflow's text, which its T3 knows by the VM's path and clients by VM Bridge's. */
+  /** The folders in a workflow's text, which its T3 knows by the VM's paths and clients by VM Bridge's (see paths.ts). */
   private paths(text: string, vmId: string, direction: Direction) {
-    return this.hub.projects().reduce((result, project) => {
+    const folders = this.hub.projects().flatMap((project) => {
       const checkout = project.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
-      if (!checkout) return result;
-      const [from, to] = direction === "out" ? [checkout, projectRoot(project)] : [projectRoot(project), checkout];
+      return checkout ? [[checkout, projectRoot(project)] as const] : [];
+    });
+    // Last, as checkouts are in it. Projects without a remote have no other folder clients know.
+    folders.push([checkoutRoot, `/vms/${vmId}${checkoutRoot}`]);
+    return folders.reduce((result, [onVm, forClients]) => {
+      const [from, to] = direction === "out" ? [onVm, forClients] : [forClients, onVm];
       return result.replace(new RegExp(`(?<![\\w./-])${from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.-])`, "g"), () => to);
     }, text);
   }
@@ -536,6 +550,8 @@ export class Workflows {
    * project the file names, by its ID or folder, as for an automation. One that names none goes to the home VM.
    */
   private async place(source: string) {
+    const folder = /\/vms\/([^/\s"'`]+)\/workspace\//.exec(source)?.[1];
+    if (folder && (this.hub.store.vmState(folder) ?? "gone") !== "gone") return folder;
     const named = this.hub.projects().filter((project) => source.includes(project.id)).sort((left, right) => source.indexOf(left.id) - source.indexOf(right.id));
     if (named[0]) return this.hub.fleet.place(named[0].id);
     return this.hub.homeVm() ?? (await this.hub.fleet.any());

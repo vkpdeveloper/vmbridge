@@ -9,6 +9,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
+import { runningOn } from "../src/gateway/sleep.ts";
 import type { Wire } from "../src/gateway/types.ts";
 import type { Box } from "../src/providers/index.ts";
 import { Settings } from "../src/settings.ts";
@@ -161,6 +162,7 @@ function setup(t3s: Record<string, ReturnType<typeof fakeT3>>) {
       idleMinutes: () => 5,
       temporary: () => false,
       checkMoving: () => {},
+      machineReady: () => true,
       sleep: async (id: string, settled?: (backend: Backend) => Promise<boolean>) => {
         if (settled && !(await settled(awake.get(id)!))) return false;
         awake.delete(id);
@@ -356,6 +358,12 @@ describe("workflow files", () => {
     expect([[...t3s.vm1.files.keys()], t3s.vm2.files.get("two.ts")]).toEqual([["none.ts"], "workflow()"]);
     await ask("workflows.deleteDefinition", { name: "two.ts" });
     expect([...t3s.vm2.files]).toEqual([]);
+    // A project with no remote, which clients know by its folder on its VM.
+    const own = 'agent("fix", { project: "/vms/vm2/workspace/notes" })';
+    await ask("workflows.saveDefinition", { name: "own.ts", source: own });
+    expect(t3s.vm2.files.get("own.ts")).toBe('agent("fix", { project: "/workspace/notes" })');
+    expect((await ask("workflows.getDefinition")).value.files).toContainEqual(expect.objectContaining({ name: "own.ts", source: own }));
+    await ask("workflows.deleteDefinition", { name: "own.ts" });
     expect(names((await ask("workflows.getDefinition")).value)).toEqual(["none.ts"]);
   });
 
@@ -456,11 +464,14 @@ describe("a VM with workflows", () => {
     const vm1 = fakeT3("vm1");
     vm1.state.list = { workflows: scheduled, runs: [run("stuck", { status: "running", endedAt: null, retired: true }), run("asks", { status: "waiting", endedAt: null })], questions: [] };
     vm1.state.needs = { ...idle, running: ["stuck", "works"] };
-    const { start, slept } = setup({ vm1 });
+    vm1.state.list.runs.push(run("works", { status: "running", endedAt: null, title: "Release 1.2" }));
+    const { start, slept, store } = setup({ vm1 });
     const { connect, hub } = start();
     await connect("vm1");
     await hub.sweep(Date.now() + hour);
     expect(slept).toEqual([]);
+    // Named to whoever asks for a sleep, a restart or a delete.
+    expect(await runningOn({ store, hub, openCodeSessions: { get: () => [] }, commands: { on: () => [] } } as never, store.vm("vm1")!)).toEqual(["Release 1.2"]);
     vm1.state.needs = { ...idle, running: ["stuck"] };
     await hub.sweep(Date.now() + 2 * hour);
     expect(slept).toEqual(["vm1"]);
@@ -507,6 +518,26 @@ describe("a VM with workflows", () => {
     expect(hooks()).toEqual([["vm1", "wf-on%20push.in%2Ebox", true, "t1"]]);
     settings.set("t3Settings", { workflowsEnabled: false });
     expect([hooks(), hub.nextRun("vm1")]).toEqual([[], null]);
+  });
+
+  test("keeps them through Labs being off, and wakes once it is on again to see what came due", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.state.list = { workflows: scheduled, runs: [run("a")], questions: [] };
+    const { start, settings, slept, woken } = setup({ vm1 });
+    const { connect, hub, ask } = start();
+    await connect("vm1");
+    await settle();
+    settings.set("t3Settings", { workflowsEnabled: false });
+    vm1.state.list = { workflows: [], runs: [], questions: [] };
+    vm1.reload();
+    await hub.sweep(Date.now() + hour);
+    await hub.sweep(Date.now() + 5 * hour);
+    expect([slept, woken]).toEqual([["vm1"], []]);
+    settings.set("t3Settings", { workflowsEnabled: true });
+    expect(ids((await ask("workflows.subscribe")).values()[0]!.runs)).toEqual(["vm1.a"]);
+    await hub.sweep(Date.now() + 5 * hour);
+    await settle();
+    expect(woken).toEqual(["vm1"]);
   });
 });
 

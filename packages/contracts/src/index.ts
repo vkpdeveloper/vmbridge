@@ -59,16 +59,22 @@ export interface ProviderField {
   noneLabel?: string;
 }
 
+/** What deleting a VM loses. The dashboard and `vb rm` ask with these words. A VM Bridge from before workflows names none. */
+export function deleteLoss(workflows: string[] = []) {
+  const names = new Intl.ListFormat("en", { type: "conjunction" }).format(workflows);
+  return `${workflows.length > 0 ? `Its T3 workflows (${names}), its` : "Its"} disk and any work that is not pushed are lost.`;
+}
+
 /** What releasing a VM on a machine the user already has does to it. The dashboard and `vb rm` ask with these words. */
 export function releaseWarning(provider: ProviderId, several = false) {
   if (provider === "ssh") {
     return several
-      ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
-      : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
+      ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads and workflows, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
+      : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads and workflows, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
   }
   return several
-    ? "VM Bridge stops the instances and frees them for other VMs. Their disks are kept, but their T3 threads are cleared when a VM uses them again."
-    : "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads are cleared when a VM uses it again.";
+    ? "VM Bridge stops the instances and frees them for other VMs. Their disks are kept, but their T3 threads and workflows are cleared when a VM uses them again."
+    : "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads and workflows are cleared when a VM uses it again.";
 }
 
 /** How a provider keeps a VM between bursts of work. */
@@ -554,6 +560,8 @@ export interface VmInfo {
   sessions: VmSession[];
   /** From the last time the VM's OpenCode answered, which stays while the VM sleeps. */
   openCodeSessions: VmOpenCodeSession[];
+  /** The names of T3's workflows on this VM only, which go with it. */
+  workflows: string[];
   t3Version: string | null;
   /** T3 on the VM has not started with the current sign-ins and environment variables yet. */
   updatePending: boolean;

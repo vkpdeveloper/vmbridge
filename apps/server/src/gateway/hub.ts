@@ -2138,7 +2138,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (!backend) return;
     const shell = this.reported.get(vmId);
     // Asked for when its workflows run next, not whether one runs now: this sleep happens either way.
-    await Promise.all([this.keepBranches(vmId, backend), shell && this.saveThreads(vmId, backend, shell, this.sleepSaveMs), this.workflows.keep(vmId, backend, this.sleepSaveMs), this.workflows.busy(vmId)]);
+    await Promise.all([this.keepBranches(vmId, backend), shell && this.saveThreads(vmId, backend, shell, this.sleepSaveMs), this.workflows.keep(vmId, backend, this.sleepSaveMs), this.workflows.running(vmId)]);
   }
 
   /** Keeps the local branches of each project on an awake VM, so the project's branch list still has them while it is away. */
@@ -2272,7 +2272,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const idle = now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
     const done = vm.sleepWhenDone && !threadsOf(shell).some(inBackground);
     const due = this.fleet.stale(vmId) || idle || done;
-    const openCode = due && !hasLiveWork(shell) && ((await this.fleet.openCodeBusy(vmId)) || (await this.workflows.busy(vmId)));
+    const openCode = due && !hasLiveWork(shell) && ((await this.fleet.openCodeBusy(vmId)) || (await this.workflows.running(vmId)).length > 0);
     if (!openCode && (await this.updateCredentials(vmId, shell))) return;
     if (hasLiveWork(shell) || openCode || this.runDue(vmId, now) || (due && this.awaitsLinked(vmId, threadsOf(shell)))) {
       this.fleet.touch(vmId, now);
@@ -2406,7 +2406,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Restarts T3 on a VM with the current sign-ins and T3 version (see `Fleet.restart`), unless an agent works there. */
   private restartT3(vmId: string) {
     return this.fleet
-      .restart(vmId, async (live) => !hasLiveWork(await live.json<Shell>("/api/orchestration/shell")) && !(await this.fleet.openCodeBusy(vmId)) && !(await this.workflows.busy(vmId)))
+      .restart(vmId, async (live) => !hasLiveWork(await live.json<Shell>("/api/orchestration/shell")) && !(await this.fleet.openCodeBusy(vmId)) && !(await this.workflows.running(vmId)).length)
       .catch(() => {});
   }
 
@@ -2537,7 +2537,7 @@ export class Hub extends EventEmitter<HubEvents> {
     await this.keepForAway(vmId, live, shell);
     // Caching took a while: work may have started on the VM meanwhile.
     const latest = await live.json<Shell>("/api/orchestration/shell");
-    if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId)) || (await this.workflows.busy(vmId))) return null;
+    if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId)) || (await this.workflows.running(vmId)).length) return null;
     // A prompt or a key that came after an agent was asked is work it did not know of.
     if (this.store.vm(vmId)?.lastActivityAt !== usedAt) return null;
     const own = this.owned(vmId, latest);
