@@ -31,6 +31,7 @@ import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from
 import { mcpServers } from "./mcp-gateway.ts";
 import { eagerMcpServers } from "./mcp-routing.ts";
 import { PreviewProfiles } from "./preview-profiles.ts";
+import { ProjectSettings } from "./project-settings.ts";
 import { tunnelScope } from "./preview.ts";
 import { supported as supportsInbound } from "./peer-target.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
@@ -235,6 +236,7 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly images: KeptImages;
   readonly webhooks: Webhooks;
   readonly workflows: Workflows;
+  private readonly projectSettings: ProjectSettings;
 
   constructor(
     readonly store: Store,
@@ -261,6 +263,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.schedules = store.schedules();
     this.webhooks = new Webhooks(this);
     this.workflows = new Workflows(this);
+    this.projectSettings = new ProjectSettings(this);
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
     fleet.load = (vm) => this.load(vm);
@@ -474,6 +477,8 @@ export class Hub extends EventEmitter<HubEvents> {
       const only = item.kind === "project.updated" ? item.project?.id : undefined;
       this.refreshIcons(vmId, backend, only);
       this.followPrimaries(vmId, only);
+      // The VM may just have got a project with settings of its own.
+      void this.applyFleetSettings(vmId, backend);
     }
     const working = hasLiveWork(shell);
     if (working) this.fleet.touch(vmId);
@@ -563,6 +568,7 @@ export class Hub extends EventEmitter<HubEvents> {
       }
     }
     this.store.deleteProject(project.id);
+    this.projectSettings.forget(project.id);
     this.fleet.emit("changed");
     this.bump();
     this.emit("shell");
@@ -976,6 +982,8 @@ export class Hub extends EventEmitter<HubEvents> {
           : {}),
         // Thread and pull request features each VM serves for its own threads. See `capabilities.ts`.
         ...relayedCapabilities(configs),
+        // VM Bridge merges these edits itself. See `ProjectSettings`.
+        ...(configs.length && configs.every((config) => (config.environment?.capabilities as Wire | undefined)?.projectSettingsOverrides === true) ? { projectMcpServerEdits: true } : {}),
         // VM Bridge signals linked thread changes itself, from every VM. See `Rpc.linkedThreadRefreshes`.
         linkedThreadRefreshes: true,
       },
@@ -1031,7 +1039,7 @@ export class Hub extends EventEmitter<HubEvents> {
     base.keybindings = resolveKeybindings(this.defaultKeybindings(base), this.settings.get("keybindings"));
     if (base.settings) {
       base.settings = shownSettings(base.settings, this.settings.get("t3Settings"));
-      Object.assign(base.settings, this.agentDefaults());
+      Object.assign(base.settings, this.agentDefaults(), this.projectSettings.view());
       base.settings.codexMcpToolApprovals = codexApprovals(this);
       base.settings.addProjectBaseDirectory = "/projects";
       if (this.canDeleteOldToolCalls()) base.settings.deleteOldToolCalls = this.deletesOldToolCalls();
@@ -1127,13 +1135,15 @@ export class Hub extends EventEmitter<HubEvents> {
       else names.delete(change.name);
       patch = { ...rest, disabledAgentMcpServers: [...names] };
     }
-    const { revokeCodexMcpToolApprovals: revoked, ...changes } = patch;
+    const { projects, rest } = this.projectSettings.split(patch);
+    const { revokeCodexMcpToolApprovals: revoked, ...changes } = rest;
     patch = applyModelEdits(changes, this.config().settings as Wire);
     // T3 reads these older forms of `backgroundActivity` only without it.
     if (patch.backgroundActivity) for (const key of ["automaticGitFetchInterval", "providerHealthRefreshInterval", "backgroundActivityProfile"]) delete patch[key];
     const refused = refusedSettings(patch, (entry[1].settings ?? {}) as Wire);
     if (patch.deleteOldToolCalls === true && !this.canDeleteOldToolCalls()) refused.push("deleteOldToolCalls");
     if (refused.length > 0) throw new Error(refused.join(", "));
+    this.projectSettings.save(projects);
     if (Array.isArray(revoked)) await revokeApprovals(this, revoked);
     this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
     this.deletingToolCalls = this.deletesOldToolCalls();
@@ -1210,16 +1220,22 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   private async sendFleetSettings(vmId: string, backend: Backend) {
+    // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
+    const unsure = this.unsureSettings.has(vmId);
     const reported = this.configs.get(vmId)?.settings;
     // Always sent, so a VM where something else turned it on turns it off.
     const wanted = { ...this.settings.get("t3Settings"), deleteOldToolCalls: this.deletesOldToolCalls() };
-    const saved = settingsFor(wanted, reported);
+    const fleet = settingsFor(wanted, reported);
+    const projects = this.projectSettings.missing(vmId, unsure);
+    const saved: Wire = {
+      ...(unsure || !hasSettings(reported, fleet) ? fleet : {}),
+      ...(projects ? { projectSettingsOverrides: projects.entries } : {}),
+    };
     if (Object.keys(saved).length === 0) return;
-    // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
-    if (!this.unsureSettings.has(vmId) && hasSettings(reported, saved)) return;
     const send = async (patch: Wire) => {
       const settings = await backend.call<Wire>("server.updateSettings", { patch }, 15_000);
       this.noteSettings(vmId, settings);
+      if (patch.projectSettingsOverrides) projects?.delivered();
       // T3 leaves out what the profile already has. Kept in that form, it counts as sent the next time.
       const now = this.settings.get("t3Settings");
       if (settings?.backgroundActivity && patch.backgroundActivity && isDeepStrictEqual(now.backgroundActivity, patch.backgroundActivity)) {
@@ -1837,6 +1853,10 @@ export class Hub extends EventEmitter<HubEvents> {
       }
       vmId = claimed.vmId;
     }
+    // A VM that only now got the project has to have its settings before the thread starts.
+    const backend = project && allocate ? this.fleet.backend(vmId) : undefined;
+    if (backend) await this.applyFleetSettings(vmId, backend);
+    signal?.throwIfAborted();
     const outgoing = this.into({ ...payload }, vmId);
     if (threadId) outgoing.threadId = threadId;
     if (launching) {

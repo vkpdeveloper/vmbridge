@@ -121,12 +121,6 @@ export function settingsTarget(hub: Hub, patch: Wire): { vmId: string; patch: Wi
     return { ...target, patch: { ...target.patch, setMcpServerEager: { name: route?.name ?? name, eager } } };
   }
   if (Object.keys(patch).length !== 1) return;
-  const removal = patch.removeProjectMcpServer as Wire | undefined;
-  if (removal) {
-    const vmId = hub.routeOrNull({ projectId: removal.projectId });
-    if (vmId) return { vmId, patch };
-    return;
-  }
   if (!patch.mcpServers || typeof patch.mcpServers !== "object" || Array.isArray(patch.mcpServers)) return;
   const routes = mcpRoutes(hub);
   const entries = Object.entries(patch.mcpServers);

@@ -294,7 +294,7 @@ export class Rpc {
       "server.updateSettings": async (call) => {
         try {
           const { providerInstanceMutation, patch } = call.payload;
-          if (!providerInstanceMutation && patch && typeof patch === "object" && ("mcpServers" in patch || "setMcpServerEager" in patch || "removeProjectMcpServer" in patch)) {
+          if (!providerInstanceMutation && patch && typeof patch === "object" && ("mcpServers" in patch || "setMcpServerEager" in patch)) {
             return await mcp.change(call);
           }
           this.reply(call, providerInstanceMutation ? hub.updateAgentPreferences(call.payload) : await hub.updateFleetSettings((patch ?? {}) as Wire));

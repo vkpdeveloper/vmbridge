@@ -254,8 +254,11 @@ export class View {
   settings(settings: Wire): Wire {
     const shown = { ...settings, enablePreviewTunnel: false };
     if (!this.allowed) return shown;
-    const overrides = Object.entries((settings.projectSettingsOverrides ?? {}) as Wire).filter(([id]) => this.project(id));
-    return { ...shown, mcpServers: {}, workflowsEnabled: false, ...(settings.projectSettingsOverrides ? { projectSettingsOverrides: Object.fromEntries(overrides) } : {}) };
+    const byProject = ["projectSettingsOverrides", "projectScriptOverrides", "projectAutoPullOverrides", "projectAgentBrowserAccessOverrides"].flatMap((key) =>
+      settings[key] ? [[key, Object.fromEntries(Object.entries(settings[key] as Wire).filter(([id]) => this.project(id)))]] : [],
+    );
+    const approvals = ((settings.codexMcpToolApprovals ?? []) as Wire[]).filter((approval) => this.project(approval.projectId));
+    return { ...shown, mcpServers: {}, workflowsEnabled: false, ...Object.fromEntries(byProject), codexMcpToolApprovals: approvals };
   }
 }
 
