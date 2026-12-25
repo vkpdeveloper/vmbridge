@@ -46,6 +46,11 @@ export interface SettingValues {
   keybindings: KeybindingRule[];
   /** T3 settings saved from T3's settings screen, set on every VM (see gateway/fleet-settings.ts). */
   t3Settings: Wire;
+  /**
+   * Those of them an older VM Bridge can't handle, which it may have to when an update is undone: it would send them to
+   * every VM, or show clients a price removed as null. It does not know this one (see `apartKeys`).
+   */
+  t3SettingsApart: Wire;
   /** Settings of one project saved from T3, by project ID. Null is one whose settings were cleared (see gateway/project-settings.ts). */
   projectOverrides: Record<string, Wire | null>;
   /** T3's agent feedback mode on every VM. T3 ships it off. */
@@ -134,6 +139,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   agentPreferences: () => ({}),
   keybindings: () => [],
   t3Settings: () => ({}),
+  t3SettingsApart: () => ({}),
   projectOverrides: () => ({}),
   agentFeedback: () => "off",
   fleetAccess: () => "off",

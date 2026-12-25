@@ -118,6 +118,9 @@ const unevenSettings = new Set([
  */
 const ownSettings = new Set(["autoUpdateProviders"]);
 
+/** Saved settings kept under `t3SettingsApart`, as a VM Bridge from before them would send or show them wrong. */
+export const apartKeys = new Set([...entryKeys, ...ownSettings]);
+
 /**
  * The saved settings to send a VM whose T3 reports `reported`. T3 always reports the uneven ones it has. One without
  * them would drop them, never match what is saved, and be sent them again each time it wakes.

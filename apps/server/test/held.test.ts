@@ -696,7 +696,7 @@ describe("agent updates", () => {
           setSystemTime(start);
           const { hub, state, settings, claude } = awake({ result: current, needs: [] });
           Object.assign(claude, { compatibilityAdvisory: { status: "supported", latestVersionStatus } });
-          settings.set("t3Settings", saved);
+          settings.set("t3SettingsApart", saved);
           await hub.sweep();
           // Not on the day it came out: a broken one is often pulled by then. VM Bridge restarts in between.
           setSystemTime(start + day - 60_000);

@@ -358,6 +358,19 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("an older VM Bridge that takes over reads nothing it cannot handle, and a newer one after it still has it", async () => {
+    const vm1 = settingsVm({ usagePriceOverrides: { a: { input: 1 } }, usageModelAliases: { x: "y" }, autoUpdateProviders: false, branchNamePrefix: "t3/" });
+    const { db, hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await value("server.updateSettings", { patch: { usagePriceOverrides: { a: null }, usageModelAliases: { x: null }, autoUpdateProviders: true, branchNamePrefix: "me/" } });
+    // The one before this serves all of these to clients, which can't read a null price, and sends them to every VM.
+    expect(hub.settings.get("t3Settings")).toEqual({ branchNamePrefix: "me/" });
+    hub.close();
+    const restarted = setup({}, db);
+    expect(await restarted.value("server.getSettings")).toMatchObject({ usagePriceOverrides: {}, usageModelAliases: {}, autoUpdateProviders: true, branchNamePrefix: "me/" });
+    restarted.hub.close();
+  });
+
   test("a model chosen without options does not keep the last model's", async () => {
     const chosen = { instanceId: "codex", model: "gpt-a", options: [{ id: "reasoningEffort", value: "high" }] };
     const vm1 = settingsVm({ defaultModelSelection: chosen, textGenerationModelSelection: chosen });

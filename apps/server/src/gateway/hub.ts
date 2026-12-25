@@ -21,7 +21,7 @@ import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./a
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
 import { codexApprovals, revokeApprovals, sendRevokes } from "./codex-approvals.ts";
-import { applyModelEdits, completed, hasSettings, mergeSettings, refusedSettings, reshapedKeys, settingsFor, shownSettings } from "./fleet-settings.ts";
+import { apartKeys, applyModelEdits, completed, hasSettings, mergeSettings, refusedSettings, reshapedKeys, settingsFor, shownSettings } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
@@ -1063,7 +1063,7 @@ export class Hub extends EventEmitter<HubEvents> {
     base.providers = agents;
     base.keybindings = resolveKeybindings(this.defaultKeybindings(base), this.settings.get("keybindings"));
     if (base.settings) {
-      base.settings = safeCleanup(shownSettings(base.settings, this.settings.get("t3Settings")));
+      base.settings = safeCleanup(shownSettings(base.settings, this.savedSettings()));
       Object.assign(base.settings, this.agentDefaults(), this.projectSettings.view());
       base.settings.codexMcpToolApprovals = codexApprovals(this);
       base.settings.agentFeedback = { mode: this.settings.get("agentFeedback") };
@@ -1180,11 +1180,18 @@ export class Hub extends EventEmitter<HubEvents> {
     if (name !== undefined) this.settings.set("machineName", name);
     if (feedback) this.setAgentFeedback(feedback);
     if (Array.isArray(revoked)) await revokeApprovals(this, revoked);
-    this.settings.set("t3Settings", safeCleanup(mergeSettings(this.settings.get("t3Settings"), patch)));
+    const saved = Object.entries(safeCleanup(mergeSettings(this.savedSettings(), patch)));
+    this.settings.set("t3Settings", Object.fromEntries(saved.filter(([key]) => !apartKeys.has(key))));
+    this.settings.set("t3SettingsApart", Object.fromEntries(saved.filter(([key]) => apartKeys.has(key))));
     this.deletingToolCalls = this.deletesOldToolCalls();
     this.applyFleetSettingsToAll();
     this.emit("config");
     return this.config().settings as Wire;
+  }
+
+  /** The T3 settings saved for every VM. */
+  private savedSettings(): Wire {
+    return { ...this.settings.get("t3Settings"), ...this.settings.get("t3SettingsApart") };
   }
 
   private canDeleteOldToolCalls() {
@@ -1292,7 +1299,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const unsure = this.unsureSettings.has(vmId);
     const reported = this.configs.get(vmId)?.settings;
     // Always sent, so a VM where something else turned it on turns it off.
-    const wanted = { ...this.settings.get("t3Settings"), deleteOldToolCalls: this.deletesOldToolCalls() };
+    const wanted = { ...this.savedSettings(), deleteOldToolCalls: this.deletesOldToolCalls() };
     const fleet = Object.entries(settingsFor(wanted, reported)).filter(([key, value]) => unsure || !hasSettings(reported, { [key]: value }));
     const projects = this.projectSettings.missing(vmId, unsure);
     const saved: Wire = { ...Object.fromEntries(fleet), ...(projects ? { projectSettingsOverrides: projects.entries } : {}) };
@@ -1425,7 +1432,7 @@ export class Hub extends EventEmitter<HubEvents> {
    * as broken, and it has been out for a day, by when a bad one is usually pulled.
    */
   private settledUpdate({ instanceId, versionAdvisory, compatibilityAdvisory }: ProviderEntry) {
-    const { autoUpdateProviders, enableProviderUpdateChecks } = this.settings.get("t3Settings");
+    const { autoUpdateProviders, enableProviderUpdateChecks } = this.savedSettings();
     const { status, latestVersion } = (versionAdvisory ?? {}) as Wire;
     const known = str((compatibilityAdvisory as Wire | undefined)?.latestVersionStatus);
     if (autoUpdateProviders !== true || enableProviderUpdateChecks === false || status !== "behind_latest" || known === "broken" || known === "unsupported") return false;
