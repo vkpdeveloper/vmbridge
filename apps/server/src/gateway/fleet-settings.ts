@@ -178,6 +178,26 @@ export function hasSettings(settings: unknown, patch: Wire): boolean {
   });
 }
 
+/**
+ * A patch with the values that may be sent in part made whole from the settings clients see now, as T3 does. Clients
+ * can't read half of one, and get what was saved before any VM's T3 answers.
+ */
+export function completed(patch: Wire, shown: Wire): Wire {
+  const next = { ...patch };
+  const model = patch.textGenerationModelSelection;
+  if (isStruct(model)) {
+    const { instanceId, model: name } = (shown.textGenerationModelSelection ?? {}) as Wire;
+    next.textGenerationModelSelection = { instanceId, model: name, ...model };
+  }
+  const cleanup = patch.worktreeCleanup;
+  if (isStruct(cleanup) && cleanup.mode === "custom") {
+    const everywhere = Object.entries({ ...(shown.storageCleanup as Wire | undefined), ...(patch.storageCleanup as Wire | undefined) }).filter(([key]) => key.startsWith("worktree"));
+    const current = isStruct(shown.worktreeCleanup) ? (shown.worktreeCleanup.rules as Wire | undefined) : undefined;
+    next.worktreeCleanup = { mode: "custom", rules: { ...Object.fromEntries(everywhere), ...current, ...(cleanup.rules as Wire | undefined) } };
+  }
+  return next;
+}
+
 interface ModelChoice extends Wire {
   provider: string;
   model: string;

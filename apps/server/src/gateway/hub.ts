@@ -21,7 +21,7 @@ import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./a
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
 import { codexApprovals, revokeApprovals, sendRevokes } from "./codex-approvals.ts";
-import { applyModelEdits, hasSettings, mergeSettings, refusedSettings, reshapedKeys, settingsFor, shownSettings } from "./fleet-settings.ts";
+import { applyModelEdits, completed, hasSettings, mergeSettings, refusedSettings, reshapedKeys, settingsFor, shownSettings } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
@@ -1151,7 +1151,8 @@ export class Hub extends EventEmitter<HubEvents> {
     if (name === null) throw new Error("environmentName");
     const feedback = agentFeedback === undefined ? undefined : agentFeedbackModes.find((mode) => mode === (agentFeedback as Wire).mode);
     if (agentFeedback !== undefined && !feedback) throw new Error("agentFeedback");
-    patch = applyModelEdits(changes, this.config().settings as Wire);
+    const shown = this.config().settings as Wire;
+    patch = completed(applyModelEdits(changes, shown), shown);
     // T3 reads these older forms of `backgroundActivity` only without it.
     if (patch.backgroundActivity) for (const key of ["automaticGitFetchInterval", "providerHealthRefreshInterval", "backgroundActivityProfile"]) delete patch[key];
     const refused = refusedSettings(patch, (entry[1].settings ?? {}) as Wire);

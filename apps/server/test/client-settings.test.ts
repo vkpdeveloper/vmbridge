@@ -482,6 +482,20 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("a value sent in part is filled in as T3 does, so clients can read it before any VM answers", async () => {
+    const storageCleanup = { worktreeKeepWhen: "uncommitted-changes", worktreeAfterDays: null, worktreeSettledAfterDays: null, worktreeOnMerge: true, worktreeOnDelete: false, worktreeUnchanged: false, logsAfterDays: 7 };
+    const vm1 = settingsVm({ storageCleanup, worktreeCleanup: null, textGenerationModelSelection: { instanceId: "codex", model: "gpt-a", options: [{ id: "effort", value: "low" }] } });
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const { logsAfterDays: _, ...rules } = storageCleanup;
+    const first = await value("server.updateSettings", { patch: { worktreeCleanup: { mode: "custom", rules: { worktreeUnchanged: true } }, textGenerationModelSelection: { model: "gpt-b" } } });
+    expect(first.worktreeCleanup).toEqual({ mode: "custom", rules: { ...rules, worktreeUnchanged: true } });
+    expect(first.textGenerationModelSelection).toEqual({ instanceId: "codex", model: "gpt-b" });
+    const second = await value("server.updateSettings", { patch: { worktreeCleanup: { mode: "custom", rules: { worktreeOnMerge: false } } } });
+    expect(second.worktreeCleanup).toEqual({ mode: "custom", rules: { ...rules, worktreeUnchanged: true, worktreeOnMerge: false } });
+    hub.close();
+  });
+
   test("a setting one VM's T3 refuses does not hold back the others", async () => {
     const vm1 = settingsVm({ disabledSkills: [], branchNamePrefix: "t3/", reviewGuidesEnabled: false });
     const { hub, value } = setup({ vm1: vm1.backend });

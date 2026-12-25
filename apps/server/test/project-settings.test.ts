@@ -257,4 +257,32 @@ describe("a project's own MCP servers", () => {
     await save({ removeProjectMcpServer: { projectId: "p1", name: "notes" } });
     expect(vm1.held.p1!.mcpServers).toEqual({ docs: stdio("mine") });
   });
+
+  test("come back on a VM restored from a backup without them", async () => {
+    const vm1 = projectVm();
+    const { save, connect } = setup({ vm1: vm1.backend });
+    await connect("vm1", vm1);
+    await save({ setProjectMcpServer: { projectId: "p1", name: "docs", server: stdio("mine") } });
+    const restored = projectVm();
+    await connect("vm1", restored);
+    expect(restored.held.p1!.mcpServers).toEqual({ docs: stdio("mine") });
+  });
+
+  test("one removed on every VM leaves its name free for an agent", async () => {
+    const vm1 = projectVm({ p1: { mcpServers: { docs: stdio("old") } } });
+    const vm2 = projectVm({ p1: { mcpServers: { docs: stdio("old") } } });
+    const { ask, save, connect } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    await connect("vm1", vm1);
+    await connect("vm2", vm2);
+    await save({ removeProjectMcpServer: { projectId: "p1", name: "docs" } });
+    expect([vm1.held, vm2.held]).toEqual([{}, {}]);
+
+    vm1.held.p1 = { mcpServers: { docs: stdio("agents-own") } };
+    await vm1.backend.call("server.updateSettings", { patch: {} });
+    await connect("vm1", vm1);
+    const docs = { docs: stdio("", hidden) };
+    expect((await ask("server.getSettings")).projectSettingsOverrides).toEqual({ p1: { mcpServers: docs } });
+    await save({ projectSettingsOverrides: { p1: { defaultAutoPull: true, mcpServers: docs } } });
+    expect(vm1.held.p1).toEqual({ defaultAutoPull: true, mcpServers: { docs: stdio("agents-own") } });
+  });
 });

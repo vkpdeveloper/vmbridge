@@ -191,7 +191,9 @@ export class ProjectSettings {
       // the same name, but for the agents'. T3 leaves the thread mode out while it is unset.
       const known = ([key]: [string, unknown]) => key === "providerInstances" || key === "defaultThreadEnvMode" || key in reported;
       const entry = id in saved ? Object.fromEntries(Object.entries(withoutServers(saved[id])).filter(known)) : withoutServers(current);
-      if (!all && isDeepStrictEqual(entry, withoutServers(current)) && (!own || own.sent.includes(vmId))) continue;
+      // One missing although it was sent is on a VM restored from an earlier backup.
+      const hasServers = !own || (own.sent.includes(vmId) && Object.keys(present(own.servers)).every((name) => name in ((current?.mcpServers ?? {}) as Entries)));
+      if (!all && isDeepStrictEqual(entry, withoutServers(current)) && hasServers) continue;
       const servers = present({ ...(current?.mcpServers as Entries | undefined), ...own?.servers });
       if (Object.keys(servers).length) entry.mcpServers = servers;
       const empty = !Object.keys(entry).length;
@@ -204,7 +206,11 @@ export class ProjectSettings {
     const delivered = () => {
       // One changed meanwhile is another object, which this VM still lacks.
       const current = sent.filter(([id, own]) => this.own[id] === own && !own.sent.includes(vmId));
-      for (const [, own] of current) own.sent.push(vmId);
+      for (const [id, own] of current) {
+        own.sent.push(vmId);
+        // Removed everywhere, so an agent may set up one by that name again.
+        if (this.hub.store.vms().every((vm) => vm.state === "gone" || own.sent.includes(vm.id) || !this.holds(vm.id, id))) own.servers = present(own.servers);
+      }
       if (current.length) this.persist();
     };
     return { entries, delivered };
