@@ -260,6 +260,7 @@ export function refusedSettings(patch: Wire, current: Wire): string[] {
       const refused = key === "storageCleanup" ? refusedRules(value) : refusedCleanup(value);
       if (refused.length) return refused;
     }
+    if ((key === "favorites" && !Array.isArray(value)) || (key === "providerModelPreferences" && !isStruct(value))) return [key];
     const held = current[key];
     const fits = held === undefined || held === null || value === null || kind(held) === kind(value);
     return fleetSettingKeys.has(key) && fits ? [] : [key];

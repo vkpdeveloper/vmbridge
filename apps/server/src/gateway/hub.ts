@@ -1228,12 +1228,9 @@ export class Hub extends EventEmitter<HubEvents> {
     const reported = this.configs.get(vmId)?.settings;
     // Always sent, so a VM where something else turned it on turns it off.
     const wanted = { ...this.settings.get("t3Settings"), deleteOldToolCalls: this.deletesOldToolCalls() };
-    const fleet = settingsFor(wanted, reported);
+    const fleet = Object.entries(settingsFor(wanted, reported)).filter(([key, value]) => unsure || !hasSettings(reported, { [key]: value }));
     const projects = this.projectSettings.missing(vmId, unsure);
-    const saved: Wire = {
-      ...(unsure || !hasSettings(reported, fleet) ? fleet : {}),
-      ...(projects ? { projectSettingsOverrides: projects.entries } : {}),
-    };
+    const saved: Wire = { ...Object.fromEntries(fleet), ...(projects ? { projectSettingsOverrides: projects.entries } : {}) };
     if (Object.keys(saved).length === 0) return;
     const send = async (patch: Wire) => {
       const settings = await backend.call<Wire>("server.updateSettings", { patch }, 15_000);
@@ -1249,15 +1246,14 @@ export class Hub extends EventEmitter<HubEvents> {
       await send(saved);
       this.unsureSettings.delete(vmId);
     } catch (error) {
-      this.unsureSettings.add(vmId);
-      const entries = Object.entries(saved);
       const failed = (refused: unknown, patch: Wire, key?: string) => {
+        if (!(refused instanceof T3Rejected)) this.unsureSettings.add(vmId);
         warn(refused, key);
         if (patch.deleteOldToolCalls === false) this.retryDeletionOff(vmId, backend);
       };
-      if (!(error instanceof T3Rejected) || entries.length === 1) return failed(error, saved);
+      if (!(error instanceof T3Rejected)) return failed(error, saved);
       // T3 refuses all of a patch for one value it can't read, such as one only a newer T3 has.
-      for (const [key, value] of entries) await send({ [key]: value }).catch((refused: unknown) => failed(refused, { [key]: value }, key));
+      for (const [key, value] of Object.entries(saved)) await send({ [key]: value }).catch((refused: unknown) => failed(refused, { [key]: value }, key));
     }
   }
 

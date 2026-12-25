@@ -327,6 +327,8 @@ describe("T3 settings", () => {
     expect(vm1.config.settings).toEqual(saved);
     expect(vm2.config.settings).toEqual(saved);
     expect(failure(await call("server.updateSettings", { patch: { setModelFavorites: [{ provider: "codex" }] } })).managedSetting).toBe("setModelFavorites");
+    // T3 reports them as null until they are first saved, but takes no null.
+    expect(failure(await call("server.updateSettings", { patch: { favorites: null } })).managedSetting).toBe("favorites");
     hub.close();
   });
 
@@ -436,9 +438,12 @@ describe("T3 settings", () => {
     vm1.vm.refuses = "disabledSkills";
     await value("server.updateSettings", { patch: { disabledSkills: ["deploy"], branchNamePrefix: "me/" } });
     await settle();
+    vm1.updates.length = 0;
     await value("server.updateSettings", { patch: { reviewGuidesEnabled: true } });
     await settle();
     expect(vm1.config.settings).toEqual({ disabledSkills: [], branchNamePrefix: "me/", reviewGuidesEnabled: true });
+    // What the VM took is not sent again beside it.
+    expect(vm1.updates).toEqual([{ disabledSkills: ["deploy"], reviewGuidesEnabled: true }, { disabledSkills: ["deploy"] }, { reviewGuidesEnabled: true }]);
     // The VM's T3 was updated and takes it now.
     vm1.vm.refuses = "";
     await hub.fleet.onConnect("vm1", vm1.backend);
