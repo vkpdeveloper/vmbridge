@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import { isDeepStrictEqual } from "node:util";
 import type { AgentFeedbackMode, VmStats } from "@vmbridge/contracts";
 import { median } from "../analytics.ts";
 import type { Budget } from "../budget.ts";
@@ -19,7 +20,8 @@ import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
-import { hasSettings, mergeSettings, refusedSettings, settingsFor } from "./fleet-settings.ts";
+import { codexApprovals, revokeApprovals, sendRevokes } from "./codex-approvals.ts";
+import { applyModelEdits, hasSettings, mergeSettings, refusedSettings, settingsFor, shownSettings } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
@@ -27,6 +29,7 @@ import { ProjectIcons } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { mcpServers } from "./mcp-gateway.ts";
+import { eagerMcpServers } from "./mcp-routing.ts";
 import { PreviewProfiles } from "./preview-profiles.ts";
 import { tunnelScope } from "./preview.ts";
 import { supported as supportsInbound } from "./peer-target.ts";
@@ -363,6 +366,7 @@ export class Hub extends EventEmitter<HubEvents> {
     // Before the VM counts as awake, so the turns that woke it already use the mode.
     if (this.feedbackModes.get(vmId) !== this.settings.get("agentFeedback")) await this.applyAgentFeedback(vmId, backend);
     await this.applyFleetSettings(vmId, backend);
+    await sendRevokes(this, vmId, backend);
     await this.previewProfiles.clearPending(vmId, backend);
 
     backend.request(
@@ -622,6 +626,7 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   private forget(vmId: string) {
     this.previewProfiles.forget(vmId);
+    this.settings.set("approvalRevokes", this.settings.get("approvalRevokes").filter((entry) => entry.vmId !== vmId));
     this.reported.delete(vmId);
     this.shells.delete(vmId);
     this.clientRows.delete(vmId);
@@ -1025,7 +1030,9 @@ export class Hub extends EventEmitter<HubEvents> {
     base.providers = agents;
     base.keybindings = resolveKeybindings(this.defaultKeybindings(base), this.settings.get("keybindings"));
     if (base.settings) {
-      base.settings = mergeSettings(base.settings, this.settings.get("t3Settings"));
+      base.settings = shownSettings(base.settings, this.settings.get("t3Settings"));
+      Object.assign(base.settings, this.agentDefaults());
+      base.settings.codexMcpToolApprovals = codexApprovals(this);
       base.settings.addProjectBaseDirectory = "/projects";
       if (this.canDeleteOldToolCalls()) base.settings.deleteOldToolCalls = this.deletesOldToolCalls();
       else delete base.settings.deleteOldToolCalls;
@@ -1033,6 +1040,7 @@ export class Hub extends EventEmitter<HubEvents> {
         agents.map((agent) => [agent.instanceId, { driver: agent.driver, displayName: agent.displayName, enabled: agent.enabled }]),
       );
       base.settings.mcpServers = mcpServers(this);
+      base.settings.eagerMcpServers = eagerMcpServers(this);
       // These belong to each VM's server and can describe its credentials.
       base.settings.secretProviders = {};
       base.settings.usageLimitSources = {};
@@ -1064,6 +1072,24 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /**
+   * The theme, appearance and sidebar layout agents set for every client with T3's theme tool, each from the VM where
+   * it was set last. Clients take one up once, by when it was set.
+   */
+  private agentDefaults(): Wire {
+    const settings = this.store.vms().flatMap((vm) => {
+      const reported = this.configs.get(vm.id)?.settings;
+      return reported && vm.state !== "gone" && vm.distrustedAt === null ? [reported] : [];
+    });
+    return Object.fromEntries(
+      ["defaultTheme", "defaultAppearance", "defaultSidebarRowLayout"].flatMap((key) => {
+        const setAt = (entry: Wire) => str(entry[`${key}SetAt`]) ?? "";
+        const [newest] = settings.filter(setAt).sort((a, b) => setAt(b).localeCompare(setAt(a)));
+        return newest ? [[key, newest[key]], [`${key}SetAt`, setAt(newest)]] : [];
+      }),
+    );
+  }
+
+  /**
    * T3's default shortcuts, from the config a VM reported. T3 seeds each VM's `keybindings.json` with its defaults and
    * VMs never get the shortcuts saved here, so what a VM reports is its release's defaults.
    */
@@ -1084,7 +1110,7 @@ export class Hub extends EventEmitter<HubEvents> {
    * Saves T3 settings changed from T3's settings screen and sets them on every awake VM. Sleeping and new VMs get them
    * as they connect. Throws naming the settings it can't save, without saving any.
    */
-  updateFleetSettings(patch: Wire): Wire {
+  async updateFleetSettings(patch: Wire): Promise<Wire> {
     // Checked against a VM's own settings, which T3 checked, not ones VM Bridge saved: a saved null takes any kind.
     const [entry] = this.configs;
     if (!entry) throw new Error("VM Bridge is starting its first VM. Try again in a minute.");
@@ -1101,9 +1127,14 @@ export class Hub extends EventEmitter<HubEvents> {
       else names.delete(change.name);
       patch = { ...rest, disabledAgentMcpServers: [...names] };
     }
+    const { revokeCodexMcpToolApprovals: revoked, ...changes } = patch;
+    patch = applyModelEdits(changes, this.config().settings as Wire);
+    // T3 reads these older forms of `backgroundActivity` only without it.
+    if (patch.backgroundActivity) for (const key of ["automaticGitFetchInterval", "providerHealthRefreshInterval", "backgroundActivityProfile"]) delete patch[key];
     const refused = refusedSettings(patch, (entry[1].settings ?? {}) as Wire);
     if (patch.deleteOldToolCalls === true && !this.canDeleteOldToolCalls()) refused.push("deleteOldToolCalls");
     if (refused.length > 0) throw new Error(refused.join(", "));
+    if (Array.isArray(revoked)) await revokeApprovals(this, revoked);
     this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
     this.deletingToolCalls = this.deletesOldToolCalls();
     this.applyFleetSettingsToAll();
@@ -1186,19 +1217,38 @@ export class Hub extends EventEmitter<HubEvents> {
     if (Object.keys(saved).length === 0) return;
     // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
     if (!this.unsureSettings.has(vmId) && hasSettings(reported, saved)) return;
-    try {
-      const settings = await backend.call<Wire>("server.updateSettings", { patch: saved }, 15_000);
-      this.unsureSettings.delete(vmId);
-      const config = this.configs.get(vmId);
-      if (config && settings && typeof settings === "object") {
-        config.settings = settings;
-        this.store.saveSnapshot(vmId, "config", config);
+    const send = async (patch: Wire) => {
+      const settings = await backend.call<Wire>("server.updateSettings", { patch }, 15_000);
+      this.noteSettings(vmId, settings);
+      // T3 leaves out what the profile already has. Kept in that form, it counts as sent the next time.
+      const now = this.settings.get("t3Settings");
+      if (settings?.backgroundActivity && patch.backgroundActivity && isDeepStrictEqual(now.backgroundActivity, patch.backgroundActivity)) {
+        this.settings.set("t3Settings", { ...now, backgroundActivity: settings.backgroundActivity });
       }
+    };
+    const warn = (error: unknown, key?: string) => console.warn(`[hub] could not set ${key ? `T3's ${key}` : "T3 settings"} on VM ${vmId}: ${message(error)}`);
+    try {
+      await send(saved);
+      this.unsureSettings.delete(vmId);
     } catch (error) {
       this.unsureSettings.add(vmId);
-      console.warn(`[hub] could not set T3 settings on VM ${vmId}: ${message(error)}`);
-      if (saved.deleteOldToolCalls === false) this.retryDeletionOff(vmId, backend);
+      const entries = Object.entries(saved);
+      const failed = (refused: unknown, patch: Wire, key?: string) => {
+        warn(refused, key);
+        if (patch.deleteOldToolCalls === false) this.retryDeletionOff(vmId, backend);
+      };
+      if (!(error instanceof T3Rejected) || entries.length === 1) return failed(error, saved);
+      // T3 refuses all of a patch for one value it can't read, such as one only a newer T3 has.
+      for (const [key, value] of entries) await send({ [key]: value }).catch((refused: unknown) => failed(refused, { [key]: value }, key));
     }
+  }
+
+  /** Takes the settings a VM's T3 answered a change with as its own, ahead of its config stream. */
+  noteSettings(vmId: string, settings: unknown) {
+    const config = this.configs.get(vmId);
+    if (!config || !settings || typeof settings !== "object") return;
+    config.settings = settings as Wire;
+    this.store.saveSnapshot(vmId, "config", config);
   }
 
   /**

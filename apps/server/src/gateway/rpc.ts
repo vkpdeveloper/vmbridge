@@ -9,6 +9,7 @@ import { McpGateway } from "./mcp-gateway.ts";
 import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
+import { reportActivity } from "./client-activity.ts";
 import type { Clones } from "./clones.ts";
 import { DeviceFence, isLimited, NotAllowed } from "./device-access.ts";
 import type { FileTrees } from "./files.ts";
@@ -282,18 +283,21 @@ export class Rpc {
     const mcp = new McpGateway(hub);
     this.local = {
       "server.probe": (call) => this.reply(call, {}),
-      // A void answer is `null` in Effect's JSON; `undefined` would drop the `value` key the client requires.
-      "server.reportClientActivity": (call) => this.reply(call, null),
+      "server.reportClientActivity": (call) => {
+        reportActivity(hub, call.payload);
+        // A void answer is `null` in Effect's JSON; `undefined` would drop the `value` key the client requires.
+        this.reply(call, null);
+      },
       "server.getConfig": (call) => this.reply(call, this.config()),
       "server.getSettings": (call) => this.reply(call, this.config().settings),
       "server.discoverSourceControl": (call) => this.reply(call, this.sourceControl()),
-      "server.updateSettings": (call) => {
+      "server.updateSettings": async (call) => {
         try {
           const { providerInstanceMutation, patch } = call.payload;
-          if (!providerInstanceMutation && patch && typeof patch === "object" && ("mcpServers" in patch || "removeProjectMcpServer" in patch)) {
-            return mcp.change(call);
+          if (!providerInstanceMutation && patch && typeof patch === "object" && ("mcpServers" in patch || "setMcpServerEager" in patch || "removeProjectMcpServer" in patch)) {
+            return await mcp.change(call);
           }
-          this.reply(call, providerInstanceMutation ? hub.updateAgentPreferences(call.payload) : hub.updateFleetSettings((patch ?? {}) as Wire));
+          this.reply(call, providerInstanceMutation ? hub.updateAgentPreferences(call.payload) : await hub.updateFleetSettings((patch ?? {}) as Wire));
         } catch (error) {
           call.client.send(
             tagged(call.id, {

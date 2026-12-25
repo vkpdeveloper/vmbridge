@@ -319,3 +319,39 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     hub.close();
   });
 });
+
+describe("client activity", () => {
+  const report = { environmentId: "bridge", clientId: "web", clientKind: "web", visible: true, focused: true, recentlyInteracted: true, observedAt: "2026-12-25T00:00:00Z" };
+
+  test("each awake VM hears that someone is looking, and at which of its own folders and threads", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm(() => {
+      throw new Error("busy");
+    });
+    const { rpc, woken } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    const scopes = [
+      { type: "provider-status" },
+      { type: "vcs-status", cwd: "/projects/p1/app1" },
+      { type: "vcs-status", cwd: "/vms/vm2/workspace/wt" },
+      { type: "vcs-status", cwd: "/projects/p3/app3" },
+      { type: "thread", threadId: "t2" },
+    ];
+    await rpc.handle(rpcClient, { _tag: "Request", id: 1, tag: "server.reportClientActivity", payload: { ...report, scopes } });
+    const { environmentId: _, ...native } = report;
+    expect(sent).toEqual([{ _tag: "Exit", requestId: 1, exit: { _tag: "Success", value: null } }]);
+    expect(vm1.requests).toEqual([{ tag: "server.reportClientActivity", payload: { ...native, scopes: [scopes[0], { type: "vcs-status", cwd: "/workspace/app1" }] } }]);
+    expect(vm2.requests[0]!.payload.scopes).toEqual([scopes[0], { type: "vcs-status", cwd: "/workspace/wt" }, scopes[4]]);
+    expect(woken).toEqual([]);
+  });
+
+  test("a device for some projects says nothing about the others", async () => {
+    const vm1 = fakeVm();
+    const { rpc } = setup({ vm1: vm1.backend });
+    const { rpcClient } = client();
+    const limited = { ...rpcClient, access: { level: "full" as const, projects: ["p2"] } };
+    const scopes = [{ type: "provider-status" }, { type: "vcs-status", cwd: "/projects/p1/app1" }, { type: "thread", threadId: "t1" }];
+    await rpc.handle(limited, { _tag: "Request", id: 1, tag: "server.reportClientActivity", payload: { ...report, scopes } });
+    expect(vm1.requests[0]!.payload.scopes).toEqual([scopes[0]]);
+  });
+});

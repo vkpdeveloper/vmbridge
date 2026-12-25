@@ -8,7 +8,7 @@ import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
-import type { Backend } from "../src/vm/backend.ts";
+import { T3Rejected, type Backend } from "../src/vm/backend.ts";
 import { testEncryption } from "./key.ts";
 
 const unmeasured = { get: () => null, lastDisk: () => null };
@@ -39,7 +39,7 @@ const defaults = [
 function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchNamePrefix: "t3/" }) {
   const updates: Wire[] = [];
   const config = { environment: { orchestrationProtocolVersion: 2, capabilities: {} }, settings, keybindings: defaults, providers: [] };
-  const vm = { held: undefined as Promise<void> | undefined, report: (_event: Wire) => {} };
+  const vm = { held: undefined as Promise<void> | undefined, report: (_event: Wire) => {}, normalize: (settings: Wire) => settings, refuses: "" };
   const backend = {
     call: async (tag: string, payload: Wire) => {
       if (tag === "server.getConfig") return config;
@@ -47,8 +47,15 @@ function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchName
         const patch = payload.patch as Wire;
         updates.push(patch);
         await vm.held;
+        if (vm.refuses in patch) throw new T3Rejected(tag, "vm1");
         if ("branchNamePrefix" in patch && typeof patch.branchNamePrefix !== "string") throw new Error("Invalid settings patch");
-        config.settings = { ...config.settings, ...Object.fromEntries(Object.entries(patch).filter(([key]) => key in config.settings)) };
+        const { revokeCodexMcpToolApprovals: revoked, ...rest } = patch;
+        const known = Object.entries(rest).filter(([key]) => key in config.settings || !["mcpGatewayEnabled", "backgroundCompactionEnabled", "deleteOldToolCalls", "threadGroupsEnabled"].includes(key));
+        config.settings = vm.normalize({ ...config.settings, ...Object.fromEntries(known) });
+        if (Array.isArray(revoked)) {
+          const kept = (config.settings.codexMcpToolApprovals as Wire[]).filter((entry) => !revoked.some((other: Wire) => other.tool === entry.tool));
+          config.settings = { ...config.settings, codexMcpToolApprovals: kept };
+        }
         return config.settings;
       }
       return null;
@@ -293,6 +300,158 @@ describe("T3 settings", () => {
     expect(vm1.updates).toEqual([{ branchNamePrefix: "me/" }, { branchNamePrefix: "t3/" }]);
     expect(vm1.config.settings.branchNamePrefix).toBe("t3/");
     hub.close();
+  });
+
+  test("stars, hidden models and model order are saved from T3's edits of them, and set on every VM", async () => {
+    const native = { favorites: null, providerModelPreferences: null };
+    const vm1 = settingsVm(native);
+    const vm2 = settingsVm(native);
+    const { hub, call, value } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await hub.fleet.onConnect("vm2", vm2.backend);
+    const save = async (patch: Wire) => value("server.updateSettings", { patch });
+    // A client moves the stars it kept itself, once: an older client's must not bring back one removed since.
+    await save({ migrateModelPreferences: { favorites: [{ provider: "codex", model: "gpt-a" }] } });
+    await save({ setModelFavorites: [{ provider: "claudeAgent", model: "opus", favorite: true }, { provider: "codex", model: "gpt-a", favorite: false }] });
+    await save({ migrateModelPreferences: { favorites: [{ provider: "codex", model: "gpt-a" }] } });
+    await save({ setModelsHidden: [{ provider: "codex", model: "gpt-b", hidden: true }], setProviderModelOrder: { provider: "claudeAgent", modelOrder: ["opus", "sonnet"] } });
+    const settings = await save({ setProviderModelOrder: { provider: "codex", modelOrder: ["gpt-a"] } });
+    const saved = {
+      favorites: [{ provider: "claudeAgent", model: "opus" }],
+      providerModelPreferences: { codex: { hiddenModels: ["gpt-b"], modelOrder: ["gpt-a"] }, claudeAgent: { hiddenModels: [], modelOrder: ["opus", "sonnet"] } },
+    };
+    expect(settings).toMatchObject(saved);
+    await settle();
+    expect(vm1.config.settings).toEqual(saved);
+    expect(vm2.config.settings).toEqual(saved);
+    expect(failure(await call("server.updateSettings", { patch: { setModelFavorites: [{ provider: "codex" }] } })).managedSetting).toBe("setModelFavorites");
+    hub.close();
+  });
+
+  test("a removed price is gone for clients and removed on a VM that slept through it", async () => {
+    const prices = { a: { input: 1, output: 2 }, b: { input: 3, output: 4 } };
+    const vm1 = settingsVm({ usagePriceOverrides: prices });
+    const backends: Record<string, Backend | undefined> = {};
+    const { hub, value } = setup(backends);
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    // Replaced whole, so the old output price does not come back.
+    const settings = await value("server.updateSettings", { patch: { usagePriceOverrides: { a: { input: 9 }, b: null } } });
+    expect(settings.usagePriceOverrides).toEqual({ a: { input: 9 } });
+    backends.vm1 = vm1.backend;
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(vm1.updates).toEqual([{ usagePriceOverrides: { a: { input: 9 }, b: null } }]);
+    // T3 has removed it, which is what was asked: nothing more to send.
+    vm1.config.settings = { usagePriceOverrides: { a: { input: 9 } } };
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(vm1.updates).toHaveLength(1);
+    hub.close();
+  });
+
+  test("a model chosen without options does not keep the last model's", async () => {
+    const chosen = { instanceId: "codex", model: "gpt-a", options: [{ id: "reasoningEffort", value: "high" }] };
+    const vm1 = settingsVm({ defaultModelSelection: chosen, textGenerationModelSelection: chosen });
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const plain = { instanceId: "claudeAgent", model: "opus" };
+    const settings = await value("server.updateSettings", { patch: { defaultModelSelection: plain, textGenerationModelSelection: plain } });
+    expect(settings).toMatchObject({ defaultModelSelection: plain, textGenerationModelSelection: plain });
+    expect(settings.defaultModelSelection).toEqual(plain);
+    expect(settings.textGenerationModelSelection).toEqual(plain);
+    await settle();
+    expect(vm1.updates).toEqual([{ defaultModelSelection: plain, textGenerationModelSelection: plain }]);
+    hub.close();
+  });
+
+  test("background activity is kept in the form T3 stores it in, and is sent once", async () => {
+    const vm1 = settingsVm({ backgroundActivity: { schemaVersion: 1, profile: "balanced", overrides: {} }, automaticGitFetchInterval: 15_000 });
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const stored = { schemaVersion: 1, profile: "custom", baseProfile: "balanced", overrides: { automaticGitFetchInterval: 60_000 } };
+    vm1.vm.normalize = (settings) => ({ ...settings, backgroundActivity: stored });
+    // T3's dialog sends every interval, also those the profile already has.
+    const sent = { ...stored, overrides: { automaticGitFetchInterval: 60_000, pauseWhenHostLocked: true } };
+    const settings = await value("server.updateSettings", { patch: { backgroundActivity: sent, automaticGitFetchInterval: 30_000 } });
+    // T3 clients take this older setting over the new one while it differs from its default.
+    expect(settings.automaticGitFetchInterval).toBeUndefined();
+    await settle();
+    expect((await value("server.getSettings")).backgroundActivity).toEqual(stored);
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(vm1.updates).toEqual([{ backgroundActivity: sent }]);
+    hub.close();
+  });
+
+  test("a VM is not sent a setting its T3 does not have", async () => {
+    const vm1 = settingsVm({ disabledSkills: [], branchNamePrefix: "t3/" });
+    const older = settingsVm({ branchNamePrefix: "t3/" });
+    const { hub, value } = setup({ vm1: vm1.backend, vm2: older.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await hub.fleet.onConnect("vm2", older.backend);
+    await value("server.updateSettings", { patch: { disabledSkills: ["deploy"] } });
+    await value("server.updateSettings", { patch: { branchNamePrefix: "me/" } });
+    await settle();
+    expect(older.updates).toEqual([{ branchNamePrefix: "me/" }]);
+    expect(vm1.config.settings).toEqual({ disabledSkills: ["deploy"], branchNamePrefix: "me/" });
+    hub.close();
+  });
+
+  test("a setting one VM's T3 refuses does not hold back the others", async () => {
+    const vm1 = settingsVm({ disabledSkills: [], branchNamePrefix: "t3/", reviewGuidesEnabled: false });
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    vm1.vm.refuses = "disabledSkills";
+    await value("server.updateSettings", { patch: { disabledSkills: ["deploy"], branchNamePrefix: "me/" } });
+    await settle();
+    await value("server.updateSettings", { patch: { reviewGuidesEnabled: true } });
+    await settle();
+    expect(vm1.config.settings).toEqual({ disabledSkills: [], branchNamePrefix: "me/", reviewGuidesEnabled: true });
+    // The VM's T3 was updated and takes it now.
+    vm1.vm.refuses = "";
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(vm1.config.settings.disabledSkills).toEqual(["deploy"]);
+    hub.close();
+  });
+
+  test("clients get the sidebar layout an agent on any VM set last", async () => {
+    const layout = (setAt: string, top: string) => ({ defaultSidebarRowLayout: { top: [top] }, defaultSidebarRowLayoutSetAt: setAt });
+    const vm1 = settingsVm(layout("2026-12-01T00:00:00Z", "title"));
+    const vm2 = settingsVm(layout("2026-12-02T00:00:00Z", "branch"));
+    const { hub, value } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await hub.fleet.onConnect("vm2", vm2.backend);
+    expect(await value("server.getSettings")).toMatchObject(layout("2026-12-02T00:00:00Z", "branch"));
+    hub.close();
+  });
+});
+
+describe("Codex tool approvals", () => {
+  const approval = (tool: string) => ({ projectId: "p1", instanceId: "codex", server: "t3-code", tool });
+
+  test("those every VM remembers are listed once, and one revoked while its VM sleeps is revoked before the VM works again", async () => {
+    const native = (...tools: string[]) => settingsVm({ codexMcpToolApprovals: tools.map(approval) });
+    const vm1 = native("a", "b");
+    const vm2 = native("b");
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend, vm2: vm2.backend };
+    const { db, hub, value } = setup(backends);
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await hub.fleet.onConnect("vm2", vm2.backend);
+    expect((await value("server.getSettings")).codexMcpToolApprovals).toEqual([approval("a"), approval("b")]);
+
+    backends.vm2 = undefined;
+    const patch = { revokeCodexMcpToolApprovals: [approval("b")] };
+    expect((await value("server.updateSettings", { patch })).codexMcpToolApprovals).toEqual([approval("a")]);
+    expect(vm1.updates).toEqual([patch]);
+    expect(vm2.updates).toEqual([]);
+    hub.close();
+
+    const restarted = setup({ vm2: vm2.backend }, db);
+    await restarted.hub.fleet.onConnect("vm2", vm2.backend);
+    expect(vm2.updates).toEqual([patch]);
+    // Approved again later, it stays.
+    vm2.config.settings = { codexMcpToolApprovals: [approval("b")] };
+    await restarted.hub.fleet.onConnect("vm2", vm2.backend);
+    expect(vm2.updates).toHaveLength(1);
+    expect((await restarted.value("server.getSettings")).codexMcpToolApprovals).toContainEqual(approval("b"));
+    restarted.hub.close();
   });
 });
 

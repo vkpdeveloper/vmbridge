@@ -619,6 +619,23 @@ describe("T3 MCP gateway", () => {
     close();
   });
 
+  test("which servers start with every session is saved with their own VM, by the name it knows them by", async () => {
+    const eager = (names: string[], ...servers: string[]) => ({ ...gatewaySettings(...servers), eagerMcpServers: names });
+    const vm1 = fakeVm();
+    const vm2 = fakeVm(() => eager(["docs", "new"], "docs", "new"));
+    const { call, close } = setup({ vm1: vm1.backend, vm2: vm2.backend }, { vm1: eager(["docs"], "docs"), vm2: eager([], "docs"), vm3: gatewaySettings("old") });
+    expect(value(await call("server.getSettings", {})).eagerMcpServers).toEqual(["docs--vm1"]);
+    // T3's dialog saves a server and its start in one go.
+    const { mcpServers } = gatewaySettings("new");
+    const shown = value(await call("server.updateSettings", { patch: { mcpServers: { "docs--vm2": mcpServers.new }, setMcpServerEager: { name: "docs--vm2", eager: true } } }));
+    expect(vm2.requests.map((request) => request.payload)).toEqual([{ patch: { mcpServers: { docs: mcpServers.new }, setMcpServerEager: { name: "docs", eager: true } } }]);
+    expect(shown.eagerMcpServers).toEqual(["new", "docs--vm1", "docs--vm2"]);
+    // vm3's T3 has no such choice, so it is not asked for one it would drop.
+    expect(error(await call("server.updateSettings", { patch: { setMcpServerEager: { name: "old", eager: true } } }))._tag).toBe("ServerSettingsError");
+    expect(vm1.requests).toEqual([]);
+    close();
+  });
+
   test("aborting a streaming MCP request closes the upstream connection", async () => {
     const closed = Promise.withResolvers<void>();
     const vm = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {

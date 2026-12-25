@@ -36,6 +36,8 @@ export interface McpConfig {
 
 interface McpSettings {
   mcpServers?: Record<string, McpConfig>;
+  /** Command servers that start with every session. Absent before T3 v0.1.18, where all of them do. */
+  eagerMcpServers?: string[];
   projectSettingsOverrides?: Record<string, { mcpServers?: Record<string, Partial<McpConfig>> }>;
 }
 
@@ -86,6 +88,11 @@ export function mcpServers(hub: Hub) {
   return Object.fromEntries([...mcpRoutes(hub)].flatMap(([name, route]) => (route ? [[name, route.config]] : [])));
 }
 
+/** The servers of `mcpServers` that their own VM starts with every session. */
+export function eagerMcpServers(hub: Hub) {
+  return [...mcpRoutes(hub)].flatMap(([name, route]) => (route && (hub.nativeConfig(route.vmId)?.settings as McpSettings).eagerMcpServers?.includes(route.name) ? [name] : []));
+}
+
 /** A rename can carry references to T3's secret store in headers, env and OAuth settings.
  * Only translate storedAs.server, never user-supplied values or a reference on another VM. */
 function nativeConfig(value: unknown, routes: ReturnType<typeof mcpRoutes>, vmId: string): unknown {
@@ -103,7 +110,16 @@ function nativeConfig(value: unknown, routes: ReturnType<typeof mcpRoutes>, vmId
   );
 }
 
-export function settingsTarget(hub: Hub, patch: Wire) {
+export function settingsTarget(hub: Hub, patch: Wire): { vmId: string; patch: Wire } | undefined {
+  const { setMcpServerEager, ...rest } = patch;
+  if (setMcpServerEager) {
+    // Saved with the server it is for, or alone.
+    const { name, eager } = setMcpServerEager as { name: string; eager: boolean };
+    const route = mcpRoutes(hub).get(name);
+    const target: { vmId: string; patch: Wire } | undefined = Object.keys(rest).length ? settingsTarget(hub, rest) : route ? { vmId: route.vmId, patch: {} } : undefined;
+    if (!target || (hub.nativeConfig(target.vmId)?.settings as McpSettings | undefined)?.eagerMcpServers === undefined) return;
+    return { ...target, patch: { ...target.patch, setMcpServerEager: { name: route?.name ?? name, eager } } };
+  }
   if (Object.keys(patch).length !== 1) return;
   const removal = patch.removeProjectMcpServer as Wire | undefined;
   if (removal) {

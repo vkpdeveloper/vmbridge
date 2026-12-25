@@ -73,7 +73,11 @@ const assetTags = new Set(["workspace-file", "media-file", "draft-workspace-file
 
 /** From T3's own map of what each request needs (`RPC_REQUIRED_SCOPES`), for the requests VM Bridge serves. */
 const rules = new Map<string, Rule>([
-  ...tags("server.probe server.reportClientActivity server.discoverSourceControl pullRequests.subscribeRefreshes pullRequests.subscribeLinkedThreadRefreshes pullRequests.routingIdentity issueTrackers.list", { read: true }),
+  ...tags("server.reportClientActivity", { read: true, ask: (payload, view) => ({
+    ...payload,
+    scopes: ((payload.scopes ?? []) as Wire[]).filter((scope) => (scope.cwd === undefined || view.path(scope.cwd)) && (scope.threadId === undefined || view.thread(scope.threadId))),
+  }) }),
+  ...tags("server.probe server.discoverSourceControl pullRequests.subscribeRefreshes pullRequests.subscribeLinkedThreadRefreshes pullRequests.routingIdentity issueTrackers.list", { read: true }),
   ...tags("sourceControl.lookupRepository mcpGateway.servers mcpGateway.serverIcons", { read: true, allProjects: true }),
   ...tags("git.resolvePullRequest", { read: true, allProjects: true, names: true }),
   // Naming a folder here would start waking its VM.

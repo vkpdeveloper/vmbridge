@@ -178,6 +178,7 @@ describe("requests on a socket", () => {
       // About the fleet.
       ["server.getConfig", {}, all],
       ["server.refreshProviders", { cwd: aRoot }, all],
+      ["server.reportClientActivity", { clientId: "web", scopes: [{ type: "vcs-status", cwd: bRoot }] }, all],
       ["orchestration.subscribeShell", {}, all],
       ["server.updateSettings", { patch: {} }, ["full"]],
       ["server.upsertKeybinding", { key: "x", command: "y" }, ["full"]],

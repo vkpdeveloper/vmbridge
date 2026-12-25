@@ -88,6 +88,8 @@ export interface SettingValues {
   terminalOwners: DraftOwner[];
   peerOwners: { source: string; environmentId: string; label: string; linkId?: string }[];
   previewClears: { vmId: string; profileId: string }[];
+  /** Codex tool approvals revoked in T3 that a VM has not been told of yet (see gateway/codex-approvals.ts). */
+  approvalRevokes: { vmId: string; approval: Wire }[];
   inboundPeers: InboundPeer[];
   fleetLinks: FleetLink[];
   incomingRuns: (Pin & { launchProjectId?: string; requestedGrant?: string; manager: string; expiresAt: number; environmentId: string })[];
@@ -146,6 +148,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   previewPorts: () => [],
   terminalOwners: () => [],
   previewClears: () => [],
+  approvalRevokes: () => [],
   inboundPeers: () => [],
   fleetLinks: () => [],
   incomingRuns: () => [],
