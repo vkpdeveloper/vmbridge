@@ -468,6 +468,29 @@ describe("workflow files", () => {
     expect(t3s.vm2.files.size).toBe(0);
   });
 
+  test("renaming or deleting a VM has clients read the files again, as a name can now mean another VM's", async () => {
+    const t3s = { vm1: fakeT3("vm1"), vm2: fakeT3("vm2") };
+    for (const [id, t3] of Object.entries(t3s)) t3.files.set("release.ts", id);
+    const { store, start } = setup(t3s);
+    const { ask, connect, fleet } = start();
+    await connect("vm1");
+    await connect("vm2");
+    await settle();
+    const live = await ask("workflows.subscribe", { changes: true });
+    const revision = () => (live.values().at(-1)!.definition as { revision: number }).revision;
+    const changed = (vmId: string, update: Parameters<typeof store.updateVm>[1]) => {
+      const before = revision();
+      store.updateVm(vmId, update);
+      fleet.emit("changed");
+      return revision() > before;
+    };
+    // An editor open on `box-1/release.ts` would now save to the other VM.
+    expect(changed("vm1", { name: "old" })).toBeTrue();
+    expect(changed("vm2", { name: "box-1" })).toBeTrue();
+    expect(changed("vm2", { lastActivityAt: 1 })).toBeFalse();
+    expect(changed("vm1", { state: "gone" })).toBeTrue();
+  });
+
   test("a new file never replaces one on a VM whose files were not read yet", async () => {
     const vm1 = fakeT3("vm1");
     vm1.files.set("triage.ts", "written before VM Bridge read workflows");
@@ -686,6 +709,40 @@ describe("a VM with workflows", () => {
     expect(woken).toEqual(["vm1", "vm1"]);
   });
 
+  test("is looked at within the hour when VM Bridge stopped while it was awake", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.state.list.workflows = scheduled;
+    vm1.state.needs = { ...idle, times: [{ trigger: "tick/every:10800000", at: Date.now() + 5 * hour }] };
+    const bridge = setup({ vm1 });
+    const first = bridge.start();
+    await first.connect("vm1");
+    await settle();
+    first.hub.close();
+    const { hub } = bridge.start();
+    bridge.store.updateVm("vm1", { state: "sleeping" });
+    pass(59 * minute);
+    await hub.sweep();
+    expect(bridge.woken).toEqual(["vm1"]);
+  });
+
+  test("a copy saved before wakes were counted has the same limit", async () => {
+    const vm1 = fakeT3("vm1");
+    vm1.state.unreadable = true;
+    vm1.state.list.workflows = scheduled;
+    vm1.files.set("tick.ts", "");
+    const { store, start, woken } = setup({ vm1 });
+    const files = { files: [{ name: "tick.ts", source: "", problems: [] }], problems: [] };
+    store.saveWorkflowCopy("vm1", "state", "", { list: { workflows: scheduled, runs: [], questions: [] }, counts: { needsYou: 0, active: 0, total: 0 }, files, nextAt: Date.now(), hooks: [] });
+    const { hub } = start();
+    for (let i = 0; i < 12; i++) {
+      await hub.sweep();
+      await settle();
+      if (hub.fleet.backend("vm1")) await hub.sleepNow("vm1");
+      pass(hour);
+    }
+    expect(woken).toHaveLength(3);
+  });
+
   test("is woken three times at most while its database cannot be read, and again once it can", async () => {
     const vm1 = fakeT3("vm1");
     vm1.state.list.workflows = scheduled;
@@ -854,7 +911,8 @@ describe("what T3's database says of its workflows", () => {
         ('local', 's', 'agent', 'running', NULL, 't2', NULL, '2026-12-25T01:00:00.000Z', NULL), ('naps', 's', 'sleep', 'running', '2026-12-26T10:00:00.000Z', NULL, NULL, '2026-12-25T01:00:00.000Z', NULL),
         ('naps', 'before', 'sleep', 'completed', '2026-12-24T10:00:00.000Z', NULL, NULL, '2026-12-24T01:00:00.000Z', '2026-12-24T10:00:00.000Z'), ('paused', 's', 'step', 'running', NULL, NULL, NULL, '2026-12-25T01:00:00.000Z', NULL);
       INSERT INTO workflow_waits VALUES ('asks', '2026-12-27T10:00:00.000Z', '2026-12-25T01:00:00.000Z', NULL, NULL), ('asks', '2026-12-25T10:00:00.000Z', '2026-12-25T01:00:00.000Z', '2026-12-25T09:00:00.000Z', NULL),
-        ('pr', NULL, '2026-12-20T01:00:00.000Z', NULL, '{"pullRequest":{},"until":"merged"}'), ('local', NULL, '2026-12-25T01:00:00.000Z', NULL, '{"agent":{}}');
+        ('pr', NULL, '2026-12-20T01:00:00.000Z', NULL, '{"pullRequest":{},"until":"merged"}'), ('local', NULL, '2026-12-25T01:00:00.000Z', NULL, '{"agent":{"turn":{"thread":"t2"}}}'),
+        ('linked', NULL, '2026-12-25T00:30:00.000Z', NULL, '{"agent":{"turn":{"thread":"t1","environment":"env-2"}}}');
       INSERT INTO workflow_triggers VALUES ('a/b/every:3600000', '2026-12-25T11:00:00.000Z'), ('a/daily:09:00:1,2', '2026-12-28T09:00:00.000Z'), ('a/["issues","p1",["every:1"],""]', '2026-12-25T00:00:00.000Z');
       INSERT INTO workflow_hooks VALUES ('wf-a.push', 'token');
     `);
@@ -868,7 +926,8 @@ describe("what T3's database says of its workflows", () => {
         { run: "asks", at: Date.parse("2026-12-27T10:00:00.000Z") },
         { run: "naps", at: Date.parse("2026-12-26T10:00:00.000Z") },
       ],
-      polls: [{ trigger: 'a/["issues","p1",["every:1"],""]' }, { run: "pr", since: Date.parse("2026-12-20T01:00:00.000Z") }],
+      // T3 asks the other machine how its agent is doing. One on this VM has a thread that keeps the VM awake.
+      polls: [{ trigger: 'a/["issues","p1",["every:1"],""]' }, { run: "pr", since: Date.parse("2026-12-20T01:00:00.000Z") }, { run: "linked", since: Date.parse("2026-12-25T00:30:00.000Z") }],
       hooks: [{ id: "wf-a.push", token: "token" }],
     });
     db.close();

@@ -526,7 +526,8 @@ npm install -g --prefix ~/.local vercel`}</Block>
               <p>
                 A working run of T3 Code&apos;s Workflows keeps its VM awake, until nothing in the run has changed for 6 hours. A VM with a schedule
                 sleeps in between and wakes shortly before the next run, so one with a schedule every few minutes hardly sleeps. For new issues and
-                pull requests, a sleeping VM wakes once an hour to look, and once a day for a run that has waited over a week for a pull request.
+                pull requests, and for an agent on a linked machine, a sleeping VM wakes once an hour to look, and once a day for a run that has
+                waited over a week. It does not look once the month&apos;s budget is used up.
               </p>
               <Table
                 head={["Provider", "Sleep", "Wake", "Measured wake"]}

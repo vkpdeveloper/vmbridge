@@ -155,12 +155,15 @@ export class Workflows {
   private readonly saves = new Map<string, ReturnType<typeof setTimeout>>();
   /** Goes up whenever a VM's files changed, which has clients read them again. From the clock, so a restart never repeats one. */
   private revision = Date.now();
+  /** Which VM each file name stood for when clients last read them. */
+  private owners = "";
 
   constructor(private readonly hub: Hub) {
     this.events.setMaxListeners(0);
     for (const vm of hub.store.vms()) {
-      const saved = hub.store.workflowCopy<Copy>(vm.id, "state");
-      if (!saved) continue;
+      const kept = hub.store.workflowCopy<Copy>(vm.id, "state");
+      if (!kept) continue;
+      const saved = { ...emptyCopy(), ...kept };
       this.copies.set(vm.id, saved);
       // VM Bridge stopped while it was awake, so what came up since is not known.
       if (vm.state !== "sleeping") this.guess(saved, Date.now());
@@ -174,7 +177,16 @@ export class Workflows {
       if (!hub.store.vm(vmId)) this.copies.delete(vmId);
       if (hub.store.vmState(vmId) === "gone" || !this.copies.has(vmId)) this.events.emit("change");
     });
+    this.owners = this.fileOwners();
+    // A VM's name is part of its files' names. Renamed or deleted, it can leave an open editor on another VM's file.
+    const renamed = () => {
+      if (this.owners === this.fileOwners()) return;
+      this.filesChanged();
+      this.events.emit("change");
+    };
+    hub.fleet.on("changed", renamed);
     hub.on("close", () => {
+      hub.fleet.off("changed", renamed);
       for (const timer of this.saves.values()) clearTimeout(timer);
     });
   }
@@ -216,7 +228,7 @@ export class Workflows {
     const read = await backend.call<Copy["files"]>("workflows.getDefinition", {}).catch(() => null);
     if (!copy || !read) return false;
     copy.files = { files: read.files, problems: read.problems };
-    this.revision++;
+    this.filesChanged();
     this.saveSoon(vmId);
     this.events.emit("change");
     void this.running(vmId);
@@ -581,6 +593,15 @@ export class Workflows {
         return [alone ? name : `${label(entry.vmId)}/${name}`, entry];
       }),
     );
+  }
+
+  private fileOwners() {
+    return JSON.stringify([...this.files()].map(([name, { vmId }]) => [name, vmId]));
+  }
+
+  private filesChanged() {
+    this.revision++;
+    this.owners = this.fileOwners();
   }
 
   definitions() {

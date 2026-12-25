@@ -10,7 +10,7 @@ export interface WorkflowNeeds {
   running: { run: string; changedAt: number }[];
   /** When T3 goes on by itself, in milliseconds: a schedule by its trigger's ID, a run's sleep or timeout by the run's. */
   times: { trigger?: string; run?: string; at: number }[];
-  /** What T3 only learns by asking its host every minute: new issues and pull requests, and one a run waits on `since`. */
+  /** What T3 only learns by asking: new issues and pull requests, and one, or an agent on a linked machine, a run waits on `since`. */
   polls: { trigger?: string; run?: string; since?: number }[];
   /** The secret half of each webhook's address, by the webhook's ID. */
   hooks: { id: string; token: string }[];
@@ -39,7 +39,7 @@ if (fs.existsSync(file)) {
     }
     for (const row of all("SELECT run_id AS id, deadline AS at FROM workflow_waits WHERE deadline IS NOT NULL AND signalled_at IS NULL AND " + open)) time("run", row.id, row.at);
     for (const row of all("SELECT run_id AS id, detail AS at FROM workflow_steps WHERE kind = 'sleep' AND status = 'running' AND " + open)) time("run", row.id, row.at);
-    for (const row of all("SELECT run_id AS id, opened_at AS at FROM workflow_waits WHERE watch_json IS NOT NULL AND json_extract(watch_json, '$.agent') IS NULL AND signalled_at IS NULL AND " + open)) needs.polls.push({ run: row.id, since: Date.parse(row.at) });
+    for (const row of all("SELECT run_id AS id, opened_at AS at FROM workflow_waits WHERE watch_json IS NOT NULL AND (json_extract(watch_json, '$.agent') IS NULL OR json_extract(watch_json, '$.agent.turn.environment') IS NOT NULL) AND signalled_at IS NULL AND " + open)) needs.polls.push({ run: row.id, since: Date.parse(row.at) });
     needs.hooks = all("SELECT hook_id AS id, token FROM workflow_hooks");
   }
   db.close();
