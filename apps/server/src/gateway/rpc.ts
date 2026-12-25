@@ -12,6 +12,7 @@ import { refusal } from "./capabilities.ts";
 import { reportActivity } from "./client-activity.ts";
 import type { Clones } from "./clones.ts";
 import { DeviceFence, isLimited, NotAllowed } from "./device-access.ts";
+import { Diagnostics } from "./diagnostics.ts";
 import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
@@ -467,6 +468,7 @@ export class Rpc {
       ...mcp.handlers(),
       ...new AgentTools(hub, traffic).handlers(),
       ...workflowHandlers(hub),
+      ...new Diagnostics(hub, (clientId) => this.visitedThreads.get(clientId)).handlers(),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
     this.localServers = new LocalServers(hub);

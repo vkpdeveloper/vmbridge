@@ -92,6 +92,9 @@ export const bridgeScopes = [
   // VM Bridge answers both on the thread's VM, see `Terminals`.
   "terminal:read",
   "terminal:operate",
+  // T3's diagnostics page, and stopping a process it lists. See `Diagnostics`.
+  "diagnostics:read",
+  "environment:maintain",
 ];
 
 export const bridgeAuth = {

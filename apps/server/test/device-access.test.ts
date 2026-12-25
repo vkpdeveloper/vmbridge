@@ -182,6 +182,8 @@ describe("requests on a socket", () => {
       ["orchestration.subscribeShell", {}, all],
       ["server.updateSettings", { patch: {} }, ["full"]],
       ["server.runStorageCleanup", {}, ["full"]],
+      ["server.getProcessDiagnostics", {}, ["full"]],
+      ["server.signalProcess", { pid: 1, startTimeMs: 1, signal: "SIGKILL" }, ["full"]],
       ["server.getStorageCleanupReport", {}, ["full"]],
       ["server.upsertKeybinding", { key: "x", command: "y" }, ["full"]],
       ["server.updateProvider", { provider: "codex" }, ["full"]],

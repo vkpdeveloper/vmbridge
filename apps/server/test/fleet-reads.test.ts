@@ -60,7 +60,7 @@ function fakeVm(answer: (tag: string, payload: Wire) => unknown = (tag) => ({ fr
   const backend = {
     request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
       requests.push({ tag, payload });
-      if (tag.includes("subscribe") || tag === "server.getStorageCleanupReport") {
+      if (/subscribe/i.test(tag) || tag === "server.getStorageCleanupReport") {
         const push = (values: unknown[]) => handler({ _tag: "Chunk", values });
         streams.add(push);
         return () => streams.delete(push);
@@ -398,6 +398,59 @@ describe("storage cleanup", () => {
     const asleep = client();
     await setup({}).rpc.handle(asleep.rpcClient, request(1, "server.getStorageCleanupReport"));
     expect(asleep.sent).toEqual([{ _tag: "Chunk", requestId: 1, values: [null] }]);
+    hub.close();
+  });
+});
+
+describe("diagnostics", () => {
+  const processes = (pid: number) => ({
+    serverPid: 1, processCount: 2,
+    processes: [{ pid, startTimeMs: 5, depth: 0, command: "/usr/bin/codex app-server", name: "codex" }, { pid: pid + 1, startTimeMs: 6, depth: 1, command: "bash" }],
+  });
+  const names = (value: Wire) => (value.processes as Wire[]).map(({ name, command }) => [name, command]);
+  const vm = (pid: number) => fakeVm((tag) => (tag === "server.signalProcess" ? { pid, signaled: true } : processes(pid)));
+
+  test("the page describes the VM of the thread this device last opened, and says so", async () => {
+    const [vm1, vm2] = [vm(10), vm(20)];
+    const { rpc, hub } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    hub.store.updateVm("vm1", { lastActivityAt: 1 });
+    hub.store.updateVm("vm2", { lastActivityAt: 2 });
+    const { sent, rpcClient } = client();
+    const ask = async (id: number, tag: string, payload: Wire = {}) => {
+      await rpc.handle(rpcClient, request(id, tag, payload));
+      return valueOf(sent, id);
+    };
+    // No thread opened yet: the VM used last, and still that one when another is used while the page is open.
+    expect(names(await ask(1, "server.getProcessDiagnostics"))).toEqual([["vm2: codex", "vm2: /usr/bin/codex app-server"], [undefined, "bash"]]);
+    hub.store.updateVm("vm1", { lastActivityAt: 3 });
+    expect(names(await ask(2, "server.getProcessDiagnostics"))[0]).toEqual(["vm2: codex", "vm2: /usr/bin/codex app-server"]);
+    await rpc.handle(rpcClient, request(3, "subscribeResourceTelemetry"));
+
+    await rpc.handle(rpcClient, request(4, "orchestration.dispatchCommand", { type: "thread.visit", commandId: "v1", threadId: "t1", visitedAt: "2026-12-25T00:00:00Z" }));
+    expect(names(await ask(5, "server.getProcessDiagnostics"))[0]).toEqual(["vm1: codex", "vm1: /usr/bin/codex app-server"]);
+    // The live part of the page moves with it, rather than showing two VMs at once.
+    vm2.push([processes(20)]);
+    vm1.push([processes(10)]);
+    const live = sent.filter((frame) => frame.requestId === 3).map((frame) => names((frame.values as Wire[])[0]!)[0]);
+    expect(live).toEqual([["vm1: codex", "vm1: /usr/bin/codex app-server"]]);
+
+    await ask(6, "server.signalProcess", { pid: 10, startTimeMs: 5, signal: "SIGINT" });
+    expect(vm1.requests.at(-1)).toEqual({ tag: "server.signalProcess", payload: { pid: 10, startTimeMs: 5, signal: "SIGINT" } });
+    expect(vm2.requests.some(({ tag }) => tag === "server.signalProcess")).toBe(false);
+    hub.close();
+  });
+
+  test("wakes no VM, and never signals a process nobody was shown", async () => {
+    const vm1 = vm(10);
+    const { rpc, woken, hub } = setup({ vm1: vm1.backend });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "server.signalProcess", { pid: 10, startTimeMs: 5, signal: "SIGKILL" }));
+    expect(exitOf(sent, 1)._tag).toBe("Failure");
+    expect(vm1.requests).toEqual([]);
+    const asleep = setup({});
+    await asleep.rpc.handle(rpcClient, request(2, "server.getProcessDiagnostics"));
+    expect(JSON.stringify(exitOf(sent, 2))).toContain("No VM is awake");
+    expect([...woken, ...asleep.woken]).toEqual([]);
     hub.close();
   });
 });

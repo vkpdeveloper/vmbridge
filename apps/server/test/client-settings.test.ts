@@ -105,6 +105,8 @@ const failure = (exit: Wire) => ((exit.cause as Wire[])[0]!.error as Wire);
 
 test("paired clients may change settings", () => {
   expect(bridgeScopes).toContain("settings:write");
+  // T3 shows its diagnostics page with the first, and lets it stop a process with the second.
+  expect(bridgeScopes).toEqual(expect.arrayContaining(["diagnostics:read", "environment:maintain"]));
 });
 
 describe("keyboard shortcuts", () => {
