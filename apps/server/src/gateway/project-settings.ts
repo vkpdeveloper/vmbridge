@@ -225,7 +225,8 @@ export class ProjectSettings {
 
   /** Drops what was saved for a project that was removed. */
   forget(projectId: string) {
-    const { [projectId]: _, ...rest } = this.hub.settings.get("projectOverrides");
+    const { [projectId]: saved, ...rest } = this.hub.settings.get("projectOverrides");
+    if (saved === undefined && !this.own[projectId]) return;
     this.hub.settings.set("projectOverrides", rest);
     delete this.own[projectId];
     this.persist();

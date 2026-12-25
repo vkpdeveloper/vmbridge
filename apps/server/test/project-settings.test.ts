@@ -229,6 +229,29 @@ describe("settings of one project", () => {
     expect([vm1.held, vm2.held]).toEqual([{ p1: { ...off, defaultAutoPull: true } }, { p1: { ...off, defaultAutoPull: true } }]);
   });
 
+  test("those of a project without a remote go with it, with their secrets", async () => {
+    const vm1 = projectVm();
+    const { db, hub, ask, save, connect } = setup({ vm1: vm1.backend });
+    await connect("vm1", vm1);
+    vm1.list("p1", "notes", "other");
+    for (const projectId of ["notes", "other"]) await save({ projectSettingsOverrides: { [projectId]: { defaultAutoPull: true } }, setProjectMcpServer: { projectId, name: "docs", server: stdio("a-secret") } });
+    expect(Object.keys(vm1.held)).toEqual(["notes", "other"]);
+    await ask("projects.mutate", { type: "project.delete", commandId: "d1", projectId: "notes" });
+    expect(Object.keys((await ask("server.getSettings")).projectSettingsOverrides as Wire)).toEqual(["other"]);
+    const again = setup({}, db);
+    expect(Object.keys((await again.ask("server.getSettings")).projectSettingsOverrides as Wire)).toEqual(["other"]);
+    // A repository's stay while VM Bridge has it, whatever one VM lists.
+    await save({ projectSettingsOverrides: { p1: { defaultAutoPull: true } } });
+    vm1.list("notes");
+    expect(Object.keys(hub.settings.get("projectOverrides"))).toEqual(["p1"]);
+    // Gone with its VM.
+    await save({ projectSettingsOverrides: { notes: { defaultAutoPull: true } } });
+    hub.store.deleteVm("vm1");
+    hub.fleet.emit("offline", "vm1");
+    expect(Object.keys(hub.settings.get("projectOverrides"))).toEqual(["p1"]);
+    expect(db.all("SELECT name FROM secrets")).toEqual([]);
+  });
+
   test("a device for some projects sees only theirs", async () => {
     const vm1 = projectVm({ p1: { defaultAutoPull: true } });
     const vm2 = projectVm({ p2: { defaultAutoPull: true } });

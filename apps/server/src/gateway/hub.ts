@@ -443,6 +443,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const last = this.reported.get(vmId);
     // Taken now: an update changes the shell in place.
     const before = last && new Map(threadsOf(last).map((row) => [row.id, row]));
+    const projects = last?.projects ?? [];
     if (item.kind === "snapshot" && item.snapshot && !enrichment) this.reported.set(vmId, item.snapshot);
     else {
       const shell = this.reported.get(vmId);
@@ -471,6 +472,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.reported.set(vmId, reported);
     this.store.saveSnapshot(vmId, "shell", reported);
     this.dropShown(vmId);
+    this.forgetProjects(projects.filter(({ id }) => !reported.projects?.some((project) => project.id === id)));
     const shell = this.overlay(vmId)!;
     const updated = item.kind === "thread.updated" && item.thread && this.store.threadVm(item.thread.id) === vmId ? item.thread : undefined;
     if (updated) this.recordTurn(vmId, updated);
@@ -582,6 +584,17 @@ export class Hub extends EventEmitter<HubEvents> {
     return removed ?? { ...this.catalogProject(project), deletedAt: new Date().toISOString() };
   }
 
+  /**
+   * Drops the settings and secrets saved for projects a VM no longer has, which nothing else would. A repository's stay
+   * until it is removed from VM Bridge, as another VM can have it or get it.
+   */
+  private forgetProjects(projects: Row[]) {
+    for (const { id } of projects) {
+      const elsewhere = [...this.reported.values()].some((shell) => shell.projects?.some((project) => project.id === id));
+      if (!elsewhere && !this.store.project(id)) this.projectSettings.forget(id);
+    }
+  }
+
   /** The icon picked for a project in T3, from the shell a VM holding it last reported. */
   pickedIcon(projectId: string): unknown {
     for (const shell of this.shells.values()) {
@@ -640,7 +653,9 @@ export class Hub extends EventEmitter<HubEvents> {
   private forget(vmId: string) {
     this.previewProfiles.forget(vmId);
     this.settings.set("approvalRevokes", this.settings.get("approvalRevokes").filter((entry) => entry.vmId !== vmId));
+    const projects = this.reported.get(vmId)?.projects ?? [];
     this.reported.delete(vmId);
+    this.forgetProjects(projects);
     this.shells.delete(vmId);
     this.clientRows.delete(vmId);
     this.threadIndex.delete(vmId);
