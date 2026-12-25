@@ -1304,7 +1304,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const wanted = { ...this.savedSettings(), deleteOldToolCalls: this.deletesOldToolCalls() };
     const fleet = Object.entries(settingsFor(wanted, reported)).filter(([key, value]) => unsure.has(key) || !hasSettings(reported, { [key]: value }));
     const projects = this.projectSettings.missing(vmId, unsure);
-    const saved = withRulesOff({ ...Object.fromEntries(fleet), ...(projects ? { projectSettingsOverrides: projects.entries } : {}) }, reported);
+    const lacking: Wire = { ...Object.fromEntries(fleet), ...(projects ? { projectSettingsOverrides: projects.entries } : {}) };
+    const saved = withRulesOff(lacking, reported);
     if (Object.keys(saved).length === 0) return;
     const names = ({ projectSettingsOverrides, ...patch }: Wire) => [...Object.keys(patch), ...Object.keys((projectSettingsOverrides ?? {}) as Wire)];
     const send = async (patch: Wire) => {
@@ -1318,7 +1319,8 @@ export class Hub extends EventEmitter<HubEvents> {
       if (reshaped.length) this.settings.set("t3Settings", { ...now, ...Object.fromEntries(reshaped.map((key) => [key, settings[key]])) });
     };
     const failed = (error: unknown, patch: Wire) => {
-      if (!(error instanceof T3Rejected)) for (const name of names(patch)) unsure.add(name);
+      // Not the rules `withRulesOff` added by itself: with nothing of their own to send, they would stay unsure for good.
+      if (!(error instanceof T3Rejected)) for (const name of names(patch)) if (name !== "storageCleanup" || name in lacking) unsure.add(name);
       console.warn(`[hub] could not set T3's ${Object.keys(patch).join(", ")} on VM ${vmId}: ${message(error)}`);
       if (patch.deleteOldToolCalls === false) this.retryDeletionOff(vmId, backend);
     };

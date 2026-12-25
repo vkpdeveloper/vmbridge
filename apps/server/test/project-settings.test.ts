@@ -26,8 +26,10 @@ function projectVm(overrides: Overrides = {}, known = ["defaultModelSelection", 
     const transport = server.transport as Wire | undefined;
     return transport?.env ? { ...server, transport: { ...transport, env: (transport.env as Wire[]).map(change) } } : server;
   };
+  const vm = { refuses: "", hangs: false, storage: undefined as Wire | undefined };
   const report = () => ({
     ...Object.fromEntries(known.map((key) => [key, null])),
+    ...(vm.storage ? { storageCleanup: vm.storage } : {}),
     projectSettingsOverrides: Object.fromEntries(
       Object.entries(held).map(([id, entry]) => {
         if (!entry.mcpServers) return [id, entry];
@@ -37,7 +39,6 @@ function projectVm(overrides: Overrides = {}, known = ["defaultModelSelection", 
     ),
   });
   const config = { environment: { orchestrationProtocolVersion: 2, capabilities: { projectSettingsOverrides: true } }, settings: report() as Wire, keybindings: [], providers: [] };
-  const vm = { refuses: "" };
   let shell: (frame: Wire) => void = () => {};
   let settings: (frame: Wire) => void = () => {};
   const backend = {
@@ -46,6 +47,7 @@ function projectVm(overrides: Overrides = {}, known = ["defaultModelSelection", 
       if (tag !== "server.updateSettings") return {};
       const patch = payload.patch as Wire;
       updates.push(structuredClone(patch));
+      if (vm.hangs) throw new Error("timed out");
       if (vm.refuses && vm.refuses in ((patch.projectSettingsOverrides ?? {}) as Wire)) throw new T3Rejected(tag, "vm1");
       for (const [id, entry] of Object.entries((patch.projectSettingsOverrides ?? {}) as Record<string, Wire | null>)) {
         const before = held[id];
@@ -263,6 +265,35 @@ describe("settings of one project", () => {
     hub.fleet.emit("offline", "vm1");
     expect(Object.keys(hub.settings.get("projectOverrides"))).toEqual(["p1"]);
     expect(db.all("SELECT name FROM secrets")).toEqual([]);
+  });
+
+  test("those of a project without a remote stay while another VM has it", async () => {
+    const vm1 = projectVm();
+    const vm2 = projectVm();
+    const { hub, save, connect } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    await connect("vm1", vm1);
+    await connect("vm2", vm2);
+    vm1.list("notes");
+    vm2.list("notes");
+    await save({ projectSettingsOverrides: { notes: { defaultAutoPull: true } } });
+    vm1.list();
+    expect(Object.keys(hub.settings.get("projectOverrides"))).toEqual(["notes"]);
+    vm2.list();
+    expect(Object.keys(hub.settings.get("projectOverrides"))).toEqual([]);
+  });
+
+  test("a save that was cut off does not stop Delete now on that VM once its project is gone", async () => {
+    const vm1 = projectVm();
+    vm1.vm.storage = { worktreeOnDelete: false, worktreeAfterDays: null, worktreeSettledAfterDays: null, worktreeKeepWhen: "uncommitted-changes" };
+    vm1.config.settings = { ...vm1.config.settings, storageCleanup: vm1.vm.storage };
+    const { hub, save, connect } = setup({ vm1: vm1.backend });
+    await connect("vm1", vm1);
+    vm1.list("notes");
+    vm1.vm.hangs = true;
+    await save({ projectSettingsOverrides: { notes: { defaultAutoPull: true } } });
+    vm1.vm.hangs = false;
+    vm1.list();
+    expect(await hub.hasCleanupRules("vm1", vm1.backend)).toBeTrue();
   });
 
   test("a device for some projects sees only theirs", async () => {
