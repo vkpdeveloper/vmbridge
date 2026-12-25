@@ -58,14 +58,22 @@ export function Settings({ overview, traffic, onLoggedOut }: { overview: Overvie
 
 function VmSettings({ overview }: { overview: Overview }) {
   const [form, setForm] = useState<BridgeSettings>(overview.settings);
+  const [shownAccess, setShownAccess] = useState(form.fleetAccess);
   const action = useAction();
+  const save = async () => {
+    // Sent only when changed here, so a save from a tab left open cannot turn it back on.
+    const fleetAccess = form.fleetAccess === shownAccess ? undefined : form.fleetAccess;
+    const saved = await api<BridgeSettings>("/settings", { method: "PUT", body: { ...form, fleetAccess } });
+    setForm(saved);
+    setShownAccess(saved.fleetAccess);
+  };
   return (
     <Section title="VMs">
       <form
         className="flex flex-col gap-6"
         onSubmit={(event) => {
           event.preventDefault();
-          void action.run(async () => setForm(await api<BridgeSettings>("/settings", { method: "PUT", body: form }))).then((ok) => ok && toast.success("Settings saved."));
+          void action.run(save).then((ok) => ok && toast.success("Settings saved."));
         }}
       >
         <FieldGroup>
