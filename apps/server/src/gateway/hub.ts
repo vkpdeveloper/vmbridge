@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
-import type { AgentFeedbackMode, VmStats } from "@vmbridge/contracts";
+import { agentFeedbackModes, type AgentFeedbackMode, type VmStats } from "@vmbridge/contracts";
 import { median } from "../analytics.ts";
 import type { Budget } from "../budget.ts";
 import { providers, sizeOf } from "../providers/index.ts";
@@ -29,6 +29,7 @@ import { ProjectIcons } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { mcpServers } from "./mcp-gateway.ts";
+import { managedPolicy } from "./managed-policy.ts";
 import { eagerMcpServers } from "./mcp-routing.ts";
 import { PreviewProfiles } from "./preview-profiles.ts";
 import { ProjectSettings } from "./project-settings.ts";
@@ -1029,6 +1030,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const configs = this.activeConfigs();
     base.environment = this.descriptor(configs);
     base.auth = bridgeAuth;
+    base.managedPolicy = { ...(base.managedPolicy as Wire | undefined), ...managedPolicy(configs) };
     // Scratch threads and new projects go to the home VM, so clients get its folders for them. A project counts as
     // scratch to clients when its root is `scratchWorkspaceRoot`.
     const home = this.homeVm();
@@ -1046,6 +1048,7 @@ export class Hub extends EventEmitter<HubEvents> {
       base.settings = shownSettings(base.settings, this.settings.get("t3Settings"));
       Object.assign(base.settings, this.agentDefaults(), this.projectSettings.view());
       base.settings.codexMcpToolApprovals = codexApprovals(this);
+      base.settings.agentFeedback = { mode: this.settings.get("agentFeedback") };
       const name = this.settings.get("machineName");
       base.settings.environmentName = name === machineName("") ? "" : name;
       base.settings.addProjectBaseDirectory = "/projects";
@@ -1143,9 +1146,11 @@ export class Hub extends EventEmitter<HubEvents> {
       patch = { ...rest, disabledAgentMcpServers: [...names] };
     }
     const { projects, rest } = this.projectSettings.split(patch);
-    const { revokeCodexMcpToolApprovals: revoked, environmentName, ...changes } = rest;
+    const { revokeCodexMcpToolApprovals: revoked, environmentName, agentFeedback, ...changes } = rest;
     const name = environmentName === undefined ? undefined : machineName(String(environmentName));
     if (name === null) throw new Error("environmentName");
+    const feedback = agentFeedback === undefined ? undefined : agentFeedbackModes.find((mode) => mode === (agentFeedback as Wire).mode);
+    if (agentFeedback !== undefined && !feedback) throw new Error("agentFeedback");
     patch = applyModelEdits(changes, this.config().settings as Wire);
     // T3 reads these older forms of `backgroundActivity` only without it.
     if (patch.backgroundActivity) for (const key of ["automaticGitFetchInterval", "providerHealthRefreshInterval", "backgroundActivityProfile"]) delete patch[key];
@@ -1154,6 +1159,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (refused.length > 0) throw new Error(refused.join(", "));
     this.projectSettings.save(projects);
     if (name !== undefined) this.settings.set("machineName", name);
+    if (feedback) this.setAgentFeedback(feedback);
     if (Array.isArray(revoked)) await revokeApprovals(this, revoked);
     this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
     this.deletingToolCalls = this.deletesOldToolCalls();
@@ -1513,6 +1519,7 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   setAgentFeedback(mode: AgentFeedbackMode) {
     this.settings.set("agentFeedback", mode);
+    this.emit("config");
     for (const vmId of this.fleet.connected()) {
       const backend = this.fleet.backend(vmId);
       if (backend) void this.applyAgentFeedback(vmId, backend);

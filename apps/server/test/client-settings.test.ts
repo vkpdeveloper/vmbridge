@@ -448,6 +448,40 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("agent feedback is the choice VM Bridge's own settings have", async () => {
+    const vm1 = settingsVm({ agentFeedback: { mode: "off" } });
+    Object.assign(vm1.config.environment.capabilities, { agentFeedback: true });
+    const { hub, call, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    expect(hub.descriptor()).toMatchObject({ capabilities: { agentFeedback: true } });
+    expect((await value("server.updateSettings", { patch: { agentFeedback: { mode: "auto" } } })).agentFeedback).toEqual({ mode: "auto" });
+    expect(hub.settings.get("agentFeedback")).toBe("auto");
+    await settle();
+    expect(vm1.updates).toEqual([{ agentFeedback: { mode: "auto" } }]);
+    expect(failure(await call("server.updateSettings", { patch: { agentFeedback: { mode: "loud" } } })).managedSetting).toBe("agentFeedback");
+    hub.close();
+  });
+
+  test("T3 shows the settings VM Bridge refuses as managed by it, and no other", async () => {
+    const native = {
+      branchNamePrefix: "t3/", worktreesDirectory: "", ghqCloneLayout: false, keepAwakeWhileAgentsWork: true, guestSharingEnabled: false,
+      storageCleanup: { worktreeOnDelete: false, worktreeOnMerge: false }, providerInstances: {}, mcpServers: {}, eagerMcpServers: [], environmentName: "", compactIdleThreads: false,
+    };
+    const vm1 = settingsVm(native);
+    const { hub, call, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const policy = async () => (await value("server.getConfig")).managedPolicy as { organization: string; lockedSettings: string[] };
+    const { organization, lockedSettings } = await policy();
+    expect(organization).toBe("VM Bridge");
+    const refused = ["worktreesDirectory", "ghqCloneLayout", "keepAwakeWhileAgentsWork", "guestSharingEnabled"];
+    expect(lockedSettings.toSorted()).toEqual([...refused, "storageCleanup.worktreeOnDelete", "storageCleanup.worktreeAfterDays", "storageCleanup.worktreeSettledAfterDays"].toSorted());
+    for (const key of refused) expect((await call("server.updateSettings", { patch: { [key]: native[key as keyof typeof native] } }))._tag).toBe("Failure");
+    // T3 only offers to pick which servers start with a session where every VM can.
+    await hub.fleet.onConnect("vm2", settingsVm().backend);
+    expect((await policy()).lockedSettings).toContain("eagerMcpServers");
+    hub.close();
+  });
+
   test("a setting one VM's T3 refuses does not hold back the others", async () => {
     const vm1 = settingsVm({ disabledSkills: [], branchNamePrefix: "t3/", reviewGuidesEnabled: false });
     const { hub, value } = setup({ vm1: vm1.backend });
