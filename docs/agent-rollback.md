@@ -27,7 +27,7 @@ try {
   const exists = path => !!fs.lstatSync(path, { throwIfNoEntry: false });
   const read = path => fs.readFileSync(path, 'utf8');
   const settings = 't3/userdata/settings.json';
-  for (const path of ['pi/auth.json', 'enabled-agents', 'enabled-agents.pending', settings + '.vmbridge-next']) {
+  for (const path of ['pi-auth/auth.json', 'enabled-agents', 'enabled-agents.pending', settings + '.vmbridge-next']) {
     if (exists(path)) throw Error();
   }
   const env = read('env');

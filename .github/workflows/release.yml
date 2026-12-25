@@ -1,15 +1,24 @@
-# Builds VM Bridge for macOS and Linux and attaches the files to a GitHub release.
-# install.sh downloads from the latest release and checks it against SHA256SUMS.
+# Builds VM Bridge for macOS and Linux, and its menu bar app for macOS, and attaches the files to a GitHub release.
+# install.sh, `vmbridge update` and `vmbridge menubar` download from it and check against SHA256SUMS.
 #
 # Every merge to main is released: once checks pass, the patch version in
 # package.json goes up by one (1.1.14 -> 1.1.15), a "chore: release X.Y.Z"
 # commit and a vX.Y.Z tag are pushed to main, and that tag is built and published
-# in this same run. Pushing a v* tag by hand still releases that tag as is.
+# in this same run. Pushing a v* tag by hand still releases that tag as is, but
+# `vmbridge update` refuses it: it only installs what this workflow built on main
+# (see apps/cli/src/provenance.ts, which also names this file).
 #
 # Repository setup:
 # - Secret VMBRIDGE_BOAT_CLIENT_ID: baked into release builds (may be empty).
-# - Branch protection on main must let GitHub Actions push (add it to the
-#   bypass list), or the release commit is rejected.
+# - The "Protect main" ruleset only takes changes through pull requests. GitHub
+#   Actions cannot bypass rules on a personal repository, so the release commit is
+#   pushed with a deploy key: the one actor on the ruleset's bypass list.
+# - Environment "release", open to main and v* tags only, holds that key's private
+#   half as RELEASE_DEPLOY_KEY, so a workflow on another branch cannot read it.
+#   Without the secret the Actions token is used, which the ruleset refuses.
+# - Instabox's GitHub App connected to this repository, on a paid Instabox plan:
+#   every job runs on Instabox, and its Free plan refuses macOS jobs. A refused
+#   job stays queued on GitHub and holds up every later release.
 name: Release
 
 on:
@@ -28,14 +37,13 @@ concurrency:
 
 jobs:
   # A release must pass the same checks as CI before anything is built or published.
-  # Release commits are skipped so they don't release again (pushes made with the
-  # Actions token don't start workflows anyway).
+  # Release commits are skipped so they don't release again.
   check:
     if: >-
       github.ref_type == 'tag' ||
       (github.actor != 'github-actions[bot]' &&
       !startsWith(github.event.head_commit.message, 'chore: release '))
-    runs-on: ubuntu-latest
+    runs-on: instabox-large
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,7 +59,8 @@ jobs:
   # run started, the push is rejected and the newer merge's run releases instead.
   version:
     needs: check
-    runs-on: ubuntu-latest
+    runs-on: instabox-medium
+    environment: release
     permissions:
       contents: write
     outputs:
@@ -59,6 +68,8 @@ jobs:
     steps:
       - if: github.ref_type == 'branch'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
       - id: tag
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -76,7 +87,8 @@ jobs:
           test "$(jq -r .version package.json)" = "$new"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "chore: release $new"
+          # Unlike the Actions token's, a deploy key's push starts workflows: this commit and its tag would release twice.
+          git commit -am "chore: release $new" -m "[skip actions]"
           git tag "v$new"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$new"
           echo "tag=v$new" >> "$GITHUB_OUTPUT"
@@ -86,11 +98,9 @@ jobs:
     strategy:
       matrix:
         include:
-          # macOS builds run on macOS so the binaries get signed.
-          - { os: macos-latest, target: bun-darwin-arm64 }
-          - { os: macos-latest, target: bun-darwin-x64 }
-          - { os: ubuntu-latest, target: bun-linux-x64 }
-          - { os: ubuntu-latest, target: bun-linux-arm64 }
+          # macOS builds run on macOS so the binaries get signed. Both in one job, since a Mac is billed by the whole minute.
+          - { os: instabox-macos, name: macos, targets: bun-darwin-arm64 bun-darwin-x64 }
+          - { os: instabox-medium, name: linux, targets: bun-linux-x64 bun-linux-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,20 +111,85 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - run: bun run compile ${{ matrix.target }}
+      - run: for target in $TARGETS; do bun run compile "$target"; done
         env:
+          TARGETS: ${{ matrix.targets }}
           VMBRIDGE_BOAT_CLIENT_ID: ${{ secrets.VMBRIDGE_BOAT_CLIENT_ID }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name }}
           path: dist/vmbridge-*
+
+  # Most releases leave the menu bar app as it was, and building it takes a Mac 4 minutes. So this takes the latest
+  # release's app when it was built from the same source, and the menubar job builds it otherwise.
+  reuse-menubar:
+    needs: version
+    runs-on: instabox-small
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      reused: ${{ steps.reuse.outputs.reused }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+          persist-credentials: false
+      - id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build() { echo "$1, so the app gets built."; exit 0; }
+          zip=vmbridge-menubar-darwin.zip
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern "$zip" || build "The latest release has no app to take"
+          # The release job signs what it gets from here, so a file someone swapped in the release must not pass. Asks for
+          # the same signer as apps/cli/src/provenance.ts.
+          gh attestation verify "$zip" --repo "$GITHUB_REPOSITORY" \
+            --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" ||
+            build "The latest release's app did not verify"
+          # The same sum as in apps/menubar/bundle.sh, which writes it into the app.
+          trees="$(git rev-parse HEAD:apps/menubar HEAD:apps/web/src/assets)"
+          source="$(printf '%s' "$trees" | git hash-object --stdin)"
+          unzip -p "$zip" 'VM Bridge.app/Contents/Info.plist' | grep -qF "<key>VMBridgeSource</key><string>$source</string>" ||
+            build "The app's source changed"
+          echo "reused=true" >> "$GITHUB_OUTPUT"
+      - if: steps.reuse.outputs.reused
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: menubar
+          path: vmbridge-menubar-darwin.zip
+
+  # The menu bar app, one build for both kinds of Mac. Runs unless reuse-menubar delivered it.
+  menubar:
+    needs: [version, reuse-menubar]
+    if: >-
+      !cancelled() && needs.version.result == 'success' &&
+      !(needs.reuse-menubar.result == 'success' && needs.reuse-menubar.outputs.reused)
+    runs-on: instabox-macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+          persist-credentials: false
+      - run: |
+          command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: apps/menubar/bundle.sh --release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: menubar
+          path: apps/menubar/target/vmbridge-menubar-darwin.zip
 
   # The only job with write access to releases. It never checks out the repo or
   # runs package code: it downloads the built files, signs their provenance and
   # publishes them.
   release:
-    needs: [version, build]
-    runs-on: ubuntu-latest
+    needs: [version, build, menubar]
+    # Also runs when menubar was skipped, which with a finished build means reuse-menubar delivered the app.
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.menubar.result == 'success' || needs.menubar.result == 'skipped')
+    runs-on: instabox-medium
     permissions:
       contents: write
       id-token: write
