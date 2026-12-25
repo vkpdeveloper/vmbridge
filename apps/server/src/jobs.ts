@@ -95,6 +95,7 @@ export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; fleet: Fl
     { name: "OpenCode sessions", everyMs: 15_000, run: () => openCodeSessions.refreshAll().catch(() => {}) },
     // A changed setting, and what is left of the budget, reach agents within a minute.
     { name: "VM facts", everyMs: 60_000, run: () => facts.refresh() },
+    { name: "agents' links to the other VMs", everyMs: 60_000, run: async () => hub.fleetLinks?.refresh() },
     {
       name: "usage heartbeat",
       everyMs: heartbeatMs,

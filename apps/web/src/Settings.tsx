@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
 import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Notification01Icon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
+import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -160,6 +160,24 @@ function VmSettings({ overview }: { overview: Overview }) {
             </Select>
             <FieldDescription>{feedbackDescriptions[form.agentFeedback]}</FieldDescription>
           </Field>
+          {form.fleetAccess !== null && (
+            <Field>
+              <FieldLabel htmlFor="fleet-access">Agent access to other VMs</FieldLabel>
+              <Select value={form.fleetAccess} onValueChange={(value) => setForm({ ...form, fleetAccess: value as FleetAccess })}>
+                <SelectTrigger id="fleet-access" className="w-full data-[size=default]:h-9">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {fleetAccessLevels.map((level) => (
+                    <SelectItem key={level} value={level}>
+                      {fleetAccessLabels[level]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <FieldDescription>{fleetAccessDescriptions[form.fleetAccess]}</FieldDescription>
+            </Field>
+          )}
         </FieldGroup>
         {action.error && <FieldError>{action.error}</FieldError>}
         <div>
@@ -187,6 +205,27 @@ const feedbackDescriptions: Record<AgentFeedbackMode, string> = {
   off: "Agents never offer to send a report to the T3 team.",
   "on-request": "When you ask, an agent shows a report card. It goes to the T3 team only if you press Send.",
   auto: "Agents also offer a report on their own when T3 Code fails them.",
+};
+
+/** T3's own names for its access levels. */
+const fleetAccessLabels: Record<FleetAccess, string> = {
+  off: "Off",
+  "read-only": "Read only",
+  "approval-required": "Supervised",
+  "auto-accept-edits": "Auto-accept edits",
+  auto: "Auto",
+  "full-access": "Full access",
+};
+
+const startThere = "Agents can read the threads on your other VMs and start new ones there, so a harmful instruction in one repository could reach the others.";
+
+const fleetAccessDescriptions: Record<FleetAccess, string> = {
+  off: "Agents see only the projects and threads on their own VM.",
+  "read-only": "Agents can read the threads on your other VMs, so a harmful instruction in one repository could see the others.",
+  "approval-required": startThere,
+  "auto-accept-edits": startThere,
+  auto: startThere,
+  "full-access": "Agents can read, start, message and change threads on your other VMs, so a harmful instruction in one repository could reach the others.",
 };
 
 /**

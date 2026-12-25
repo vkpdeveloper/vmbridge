@@ -36,6 +36,10 @@ export const envUndoMs = 10_000;
 export const agentFeedbackModes = ["off", "on-request", "auto"] as const;
 export type AgentFeedbackMode = (typeof agentFeedbackModes)[number];
 
+/** What agents may do on the user's other VMs: nothing, or one of T3's access levels for a linked environment. */
+export const fleetAccessLevels = ["off", "read-only", "approval-required", "auto-accept-edits", "auto", "full-access"] as const;
+export type FleetAccess = (typeof fleetAccessLevels)[number];
+
 export interface ProviderField {
   key: string;
   label: string;
@@ -902,6 +906,8 @@ export interface BridgeSettings {
   t3Version: string | null;
   /** Set in T3 on every VM. */
   agentFeedback: AgentFeedbackMode;
+  /** What agents on one VM may do on the others. Null where VM Bridge cannot link VMs, as on Cloudflare. */
+  fleetAccess: FleetAccess | null;
 }
 
 /** A newer VM Bridge release. Only the release binary and a Worker check, so it is null when run from source. */

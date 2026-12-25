@@ -1,5 +1,6 @@
 import { hashToken } from "../auth/tokens.ts";
 import { maxUploadBytes } from "../gateway/attachments.ts";
+import { fleetTarget } from "../gateway/fleet-links.ts";
 import type { Hub } from "../gateway/hub.ts";
 import type { PeerRoutes } from "../gateway/peer-links.ts";
 import { decode } from "../gateway/peer-mcp.ts";
@@ -144,7 +145,8 @@ export class PrivatePeers implements PeerRoutes {
     const route = this.linked(source, environmentId);
     if (!route) return false;
     if (route.target !== "local") {
-      const thread = this.hub.vmThreads(route.target).find((row) => row.id === threadId);
+      const target = route.target === fleetTarget ? this.hub.store.threadVm(threadId) : route.target;
+      const thread = target && this.hub.vmThreads(target).find((row) => row.id === threadId);
       return !thread || isSettled(thread);
     }
     const peer = await this.local();
@@ -292,7 +294,13 @@ export class PrivatePeers implements PeerRoutes {
     else source.signal.addEventListener("abort", stop, { once: true });
   }
 
-  private async destination(route: Route, signal: AbortSignal) {
+  private async destination(route: Route, signal: AbortSignal): Promise<{ origin: string; send: PeerFetch } | undefined> {
+    if (route.target === fleetTarget) {
+      const { fleetLinks } = this.hub;
+      const send: PeerFetch = async (path, method, headers, body, signal) =>
+        fleetLinks!.receive(route.source, method, path, headers, typeof body === "string" ? body : new TextDecoder().decode(body), signal);
+      return fleetLinks && { origin: "http://127.0.0.1:" + route.port, send };
+    }
     if (route.target === "local") {
       const peer = await this.local();
       if (peer?.environmentId === route.environmentId) return { origin: peer.url, send: direct(peer.url) };
@@ -351,7 +359,7 @@ export class PrivatePeers implements PeerRoutes {
     if (bytes && bytes.byteLength > limit) return new Response(null, { status: 413 });
     signal.throwIfAborted();
     // Listing links should not start the target VM.
-    if (route.target !== "local" && !this.hub.fleet.backend(route.target)) {
+    if (route.target !== "local" && route.target !== fleetTarget && !this.hub.fleet.backend(route.target)) {
       if (path === descriptor) {
         const saved = this.hub.nativeConfig(route.target)?.environment;
         return saved?.environmentId === route.environmentId ? Response.json(saved) : denied();

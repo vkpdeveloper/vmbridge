@@ -11,6 +11,7 @@ import { Clones } from "./gateway/clones.ts";
 import { CodexGateway } from "./gateway/codex.ts";
 import { Commands } from "./gateway/exec.ts";
 import { FileTrees } from "./gateway/files.ts";
+import { FleetLinks } from "./gateway/fleet-links.ts";
 import { T3Gateway } from "./gateway/http.ts";
 import { openCodeLauncher } from "./gateway/opencode-launch.ts";
 import { OpenCodeGateway } from "./gateway/opencode.ts";
@@ -84,8 +85,8 @@ export function openBridge(runtime: BridgeRuntime) {
   fleet.paths = (project) => files.paths(project);
   const budget = new Budget(settings, usage);
   fleet.refusal = (provider) => (isFree(provider) ? null : budget.refusal());
-  const facts = new VmFacts(store, budget, fleet);
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);
+  const facts = new VmFacts(store, budget, fleet, (vmId) => hub.fleetLinks?.reach(vmId));
   agents.onChange = () => {
     fleet.emit("changed");
     void hub.credentialsChanged().catch(() => {});
@@ -100,6 +101,7 @@ export function openBridge(runtime: BridgeRuntime) {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
   const peers = runtime.peers?.(hub);
+  if (peers) hub.fleetLinks = new FleetLinks(hub, peers);
   const linkedTasks = new LinkedTasks(hub, peers);
   hub.awaitsLinked = (vmId, threads) => linkedTasks.holds(vmId, threads);
   const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active, files, new Terminals(hub), peers);

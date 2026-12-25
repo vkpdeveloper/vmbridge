@@ -13,6 +13,8 @@ export class VmFacts {
     private readonly store: Store,
     private readonly budget: Pick<Budget, "status">,
     private readonly fleet: Fleet,
+    /** The environment ID agents on a VM reach the other VMs with, while the user lets them (see gateway/fleet-links.ts). */
+    private readonly reach: (vmId: string) => string | undefined = () => undefined,
   ) {
     fleet.on("awake", (vmId) => void this.write(vmId));
     // It may wake from an older disk, so its file is written again then.
@@ -27,6 +29,7 @@ export class VmFacts {
   private facts(vm: VmRow) {
     const { monthlyUsd, spent } = this.budget.status();
     const { label, features, staysOn } = providers[vm.provider];
+    const otherVms = this.reach(vm.id);
     return {
       name: vm.name,
       provider: label,
@@ -34,6 +37,7 @@ export class VmFacts {
       sleepsAfterIdleMinutes: this.fleet.idleMinutes(vm.provider),
       memorySurvivesSleep: features.keepsMemory,
       ...(staysOn && { usersOwnMachine: true }),
+      ...(otherVms && { otherVms }),
       // Whole dollars, so an awake VM's own cost does not change the file every minute.
       budget: monthlyUsd === null ? null : { monthlyUsd, leftUsd: Math.max(0, Math.floor(monthlyUsd - spent.amount)) },
     };

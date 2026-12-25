@@ -1,5 +1,6 @@
 import {
   agentFeedbackModes,
+  fleetAccessLevels,
   agentKinds,
   envUndoMs,
   hostPattern,
@@ -796,6 +797,13 @@ export class Admin {
         if (!mode) throw new BadRequest("Pick off, on-request or auto.");
         if (mode !== settings.get("agentFeedback")) hub.setAgentFeedback(mode);
       }
+      // The form sends back what it was shown, which is null where VMs cannot be linked.
+      if (input.fleetAccess !== undefined && input.fleetAccess !== null) {
+        const level = fleetAccessLevels.find((entry) => entry === input.fleetAccess);
+        if (!level) throw new BadRequest("Pick what agents may do on your other VMs.");
+        if (!hub.fleetLinks) throw new BadRequest("VM Bridge cannot link VMs here.");
+        hub.fleetLinks.set(level);
+      }
       if (input.machineName !== undefined) {
         const name = machineName(text(input.machineName, "The machine name"));
         if (!name) throw new BadRequest(`Keep the machine name to ${machineNameMaxLength} characters.`);
@@ -1301,6 +1309,7 @@ export class Admin {
         pickVms: settings.get("pickVms"),
         t3Version: settings.get("t3Version"),
         agentFeedback: settings.get("agentFeedback"),
+        fleetAccess: hub.fleetLinks ? settings.get("fleetAccess") : null,
       },
       clients: clients.list(gateway.connected()),
       connectTrouble: gateway.connectTrouble(),

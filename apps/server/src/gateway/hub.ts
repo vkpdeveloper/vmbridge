@@ -21,6 +21,7 @@ import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
 import { hasSettings, mergeSettings, refusedSettings, settingsFor } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
+import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
@@ -146,6 +147,8 @@ function launchBranch(strategy: unknown): string | undefined {
 export class Hub extends EventEmitter<HubEvents> {
   /** Whether an awake VM waits for a task on a linked machine that only it can follow (see `LinkedTasks`). */
   awaitsLinked: (vmId: string, threads: Row[]) => boolean = () => false;
+  /** Agents' access to the other VMs. Absent where VM Bridge cannot link VMs. */
+  fleetLinks?: FleetLinks;
   inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("../bun/peer-channel.ts").PeerFetch>;
   /** Each VM's shell as it last reported it. */
   private readonly reported: Map<string, Shell>;
@@ -330,6 +333,7 @@ export class Hub extends EventEmitter<HubEvents> {
         const owner = this.store.threadVm(threadId);
         return !!owner && this.configs.get(owner)?.environment?.environmentId === environmentId && this.store.vmState(owner) !== "gone";
       },
+      elsewhere: (threadId) => (this.store.threadVm(threadId) ?? vmId) !== vmId,
     };
   }
 
@@ -903,7 +907,7 @@ export class Hub extends EventEmitter<HubEvents> {
     return { schemaVersion: 1, snapshotSequence: this.sequence, projects, threads, archivedThreads };
   }
 
-  private catalogProject(project: ProjectRow): Row {
+  catalogProject(project: ProjectRow): Row {
     const root = projectRoot(project);
     const at = new Date(project.createdAt).toISOString();
     return {
