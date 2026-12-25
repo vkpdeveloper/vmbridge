@@ -203,7 +203,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly agentUpdates = new Map<string, Wire>();
   /** VMs an agent update woke, so they go back to sleep after it, even when updates overlap. */
   private readonly wokenForUpdate = new Set<string>();
-  /** The release `updateForModels` last installed or tried to, by VM and agent instance, so each is tried once. */
+  /** The release `updateIdleAgents` last installed or tried to, by VM and agent instance, so each is tried once. */
   private readonly triedReleases = new Map<string, string>();
   /** Connected VMs that did not answer the last idle check. */
   private readonly unanswered = new Set<string>();
@@ -1324,12 +1324,14 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * Updates the agents on an idle awake VM that are too old for a model T3 now offers, such as a new Claude model that
-   * needs a newer Claude Code. T3 lists the model once it is done. Other agent releases wait for someone to ask.
+   * needs a newer Claude Code. T3 lists the model once it is done. Other agent releases wait for someone to ask, or for
+   * a day with automatic updates on.
    */
-  private updateForModels(vmId: string) {
+  private updateIdleAgents(vmId: string) {
     const preferences = this.settings.get("agentPreferences");
-    for (const { instanceId, driver, enabled, updateRequiredModels, versionAdvisory } of this.configs.get(vmId)?.providers ?? []) {
-      if (!enabled || preferences[instanceId]?.enabled === false || !Array.isArray(updateRequiredModels) || !updateRequiredModels.length) continue;
+    for (const entry of this.configs.get(vmId)?.providers ?? []) {
+      const { instanceId, driver, enabled, updateRequiredModels, versionAdvisory } = entry;
+      if (!enabled || preferences[instanceId]?.enabled === false || (!(Array.isArray(updateRequiredModels) && updateRequiredModels.length) && !this.settledUpdate(entry))) continue;
       if (!this.outdated(instanceId).some((outdated) => outdated.vmId === vmId) || this.agentUpdates.get(instanceId)?.status === "running") continue;
       const key = `${vmId} ${instanceId}`;
       const release = str((versionAdvisory as Wire).latestVersion);
@@ -1337,6 +1339,25 @@ export class Hub extends EventEmitter<HubEvents> {
       this.triedReleases.set(key, release);
       void this.updateAgent({ provider: driver, instanceId }, vmId).catch(() => {});
     }
+  }
+
+  /**
+   * Whether T3's automatic agent updates would install the release an agent is behind: they are on, T3 does not know it
+   * as broken, and it has been out for a day, by when a bad one is usually pulled.
+   */
+  private settledUpdate({ instanceId, versionAdvisory, compatibilityAdvisory }: ProviderEntry) {
+    const { autoUpdateProviders, enableProviderUpdateChecks } = this.settings.get("t3Settings");
+    const { status, latestVersion } = (versionAdvisory ?? {}) as Wire;
+    const known = str((compatibilityAdvisory as Wire | undefined)?.latestVersionStatus);
+    if (autoUpdateProviders !== true || enableProviderUpdateChecks === false || status !== "behind_latest" || known === "broken" || known === "unsupported") return false;
+    const releases = this.settings.get("agentReleases");
+    const release = `${instanceId} ${String(latestVersion)}`;
+    const day = 24 * 60 * 60_000;
+    if (!releases[release]) {
+      const recent = Object.entries(releases).filter(([, seenAt]) => Date.now() - seenAt < 90 * day);
+      this.settings.set("agentReleases", { ...Object.fromEntries(recent), [release]: Date.now() });
+    }
+    return Date.now() - (releases[release] ?? Date.now()) >= day;
   }
 
   /**
@@ -2332,7 +2353,7 @@ export class Hub extends EventEmitter<HubEvents> {
       return;
     }
     this.setBusy(vmId, false);
-    this.updateForModels(vmId);
+    this.updateIdleAgents(vmId);
     // An update holds the VM awake until it is done. The user may have taken a sleep back while the VM was asked what runs.
     const wanted = () => idle || (done && this.store.vm(vmId)?.sleepWhenDone);
     // One that is moving neither sleeps nor updates here: its move takes it out of use, and gives it the newer T3.

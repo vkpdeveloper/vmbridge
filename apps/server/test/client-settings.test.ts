@@ -394,6 +394,18 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("automatic agent updates are saved but left to VM Bridge, as T3 would install one while its VM goes to sleep", async () => {
+    const vm1 = settingsVm({ autoUpdateProviders: false, enableProviderUpdateChecks: true });
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    const settings = await value("server.updateSettings", { patch: { autoUpdateProviders: true } });
+    expect(settings.autoUpdateProviders).toBe(true);
+    await value("server.updateSettings", { patch: { enableProviderUpdateChecks: false } });
+    await settle();
+    expect(vm1.updates).toEqual([{ enableProviderUpdateChecks: false }]);
+    hub.close();
+  });
+
   test("a setting one VM's T3 refuses does not hold back the others", async () => {
     const vm1 = settingsVm({ disabledSkills: [], branchNamePrefix: "t3/", reviewGuidesEnabled: false });
     const { hub, value } = setup({ vm1: vm1.backend });

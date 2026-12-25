@@ -41,6 +41,9 @@ export const fleetSettingKeys = new Set([
   "disabledSkills",
   "favorites",
   "providerModelPreferences",
+  // Agent updates. VM Bridge installs them itself: see `ownSettings`.
+  "enableProviderUpdateChecks",
+  "autoUpdateProviders",
   // Background work on each VM, and the usage page.
   "backgroundActivity",
   "usagePriceOverrides",
@@ -96,14 +99,21 @@ const unevenSettings = new Set([
   "usagePriceOverrides",
   "usageModelAliases",
   "githubStarPromptDismissed",
+  "enableProviderUpdateChecks",
 ]);
+
+/**
+ * Saved settings VM Bridge acts on itself, so no VM gets them. T3 installs agent updates while no agent works, which is
+ * when VM Bridge puts the VM to sleep and would cut the install off: see `Hub.updateIdleAgents`.
+ */
+const ownSettings = new Set(["autoUpdateProviders"]);
 
 /**
  * The saved settings to send a VM whose T3 reports `reported`. T3 always reports the uneven ones it has. One without
  * them would drop them, never match what is saved, and be sent them again each time it wakes.
  */
 export function settingsFor(saved: Wire, reported: Wire = {}): Wire {
-  return Object.fromEntries(Object.entries(saved).filter(([key]) => !unevenSettings.has(key) || key in reported));
+  return Object.fromEntries(Object.entries(saved).filter(([key]) => !ownSettings.has(key) && (!unevenSettings.has(key) || key in reported)));
 }
 
 const isStruct = (value: unknown): value is Wire => typeof value === "object" && value !== null && !Array.isArray(value);

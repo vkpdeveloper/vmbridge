@@ -88,6 +88,8 @@ export interface SettingValues {
   terminalOwners: DraftOwner[];
   peerOwners: { source: string; environmentId: string; label: string; linkId?: string }[];
   previewClears: { vmId: string; profileId: string }[];
+  /** When VM Bridge first saw each agent release it may install by itself, by agent instance and version. */
+  agentReleases: Record<string, number>;
   /** Codex tool approvals revoked in T3 that a VM has not been told of yet (see gateway/codex-approvals.ts). */
   approvalRevokes: { vmId: string; approval: Wire }[];
   inboundPeers: InboundPeer[];
@@ -149,6 +151,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   terminalOwners: () => [],
   previewClears: () => [],
   approvalRevokes: () => [],
+  agentReleases: () => ({}),
   inboundPeers: () => [],
   fleetLinks: () => [],
   incomingRuns: () => [],
