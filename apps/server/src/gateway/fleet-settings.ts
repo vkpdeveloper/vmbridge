@@ -56,7 +56,7 @@ export const fleetSettingKeys = new Set([
 
 /**
  * Saved settings that not every T3 release a VM may run has: T3 can be set to an older version, and T3 after v0.1.17
- * has no `mcpGatewayEnabled`.
+ * has no `mcpGatewayEnabled`. All are on or off.
  */
 const unevenSettings = new Set(["mcpGatewayEnabled", "backgroundCompactionEnabled"]);
 
@@ -113,9 +113,8 @@ const kind = (value: unknown) => (value === null ? "null" : Array.isArray(value)
 export function refusedSettings(patch: Wire, current: Wire): string[] {
   return Object.entries(patch).flatMap(([key, value]) => {
     if (value === undefined) return [];
-    if (key === "mcpGatewayEnabled") return typeof value === "boolean" ? [] : [key];
-    // The VM `current` is from can have an older T3 without it, which would let any value through.
-    if (key === "backgroundCompactionEnabled") return typeof value === "boolean" ? [] : [key];
+    // The VM `current` is from can have a T3 without them, which would let any value through.
+    if (unevenSettings.has(key) && typeof value !== "boolean") return [key];
     if (key === "disabledAgentMcpServers" || key === "dismissedMcpSignIns") {
       return Array.isArray(value) && value.every((name) => typeof name === "string") ? [] : [key];
     }
