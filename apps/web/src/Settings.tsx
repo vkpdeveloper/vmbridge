@@ -225,7 +225,7 @@ const fleetAccessLabels: Record<FleetAccess, string> = {
   "full-access": "Full access",
 };
 
-const startThere = (asks: string) => `Agents can read the threads on your other VMs, start their own there and message those, which ${asks}. A harmful instruction in one repository could reach the others.`;
+const startThere = (asks: string) => `Agents can read the threads on your other VMs, and start and message their own there. Those ${asks}. A harmful instruction in one repository could reach the others.`;
 
 const fleetAccessDescriptions: Record<FleetAccess, string> = {
   off: "Agents see only the projects and threads on their own VM.",
