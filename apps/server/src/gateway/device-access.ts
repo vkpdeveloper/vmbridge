@@ -139,7 +139,9 @@ const rules = new Map<string, Rule>([
     pullRequests.requestReviewers pullRequests.setLabels pullRequests.generateReviewGuide pullRequests.reportState
     preview.open preview.resize preview.adjust preview.close preview.reportStatus`,
   { names: true }),
-  ...tags("secrets.answerRequest secrets.storePasted agentFeedback.answerRequest mcpApps.callTool", { names: ["threadId"] }),
+  // A draft's key stays in VM Bridge until a message the device may send names it.
+  ...tags("secrets.storePasted", { names: ["threadId"], draft: true }),
+  ...tags("secrets.answerRequest agentFeedback.answerRequest mcpApps.callTool", { names: ["threadId"] }),
   ...tags("mcpApps.updateModelContext", { names: ["threadId", "conversationThreadId"] }),
   // An upload's ID is a random one only whoever made it knows.
   ...tags("attachments.createUploadUrl attachments.delete preview.reportProfiles", {}),

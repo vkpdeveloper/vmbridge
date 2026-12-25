@@ -3,6 +3,7 @@ import { vmSandbox } from "../security-headers.ts";
 import type { Sql } from "../sql.ts";
 import type { Backend } from "../vm/backend.ts";
 import { ChatAttachments, storedId } from "./chat-attachments.ts";
+import { DraftKeys, draftKeyPath } from "./draft-keys.ts";
 import { str, type Wire } from "./types.ts";
 
 /** Where T3 clients send an upload's bytes, on VM Bridge and on each VM's T3 server alike. */
@@ -59,6 +60,8 @@ const columns =
 export class Attachments {
   /** Images sent inline rather than uploaded, held the same way. */
   readonly chat: ChatAttachments;
+  /** Keys pasted into a thread before its first message, given to its VM with that message. */
+  readonly draftKeys = new DraftKeys();
 
   constructor(private readonly db: Sql) {
     this.chat = new ChatAttachments(db);
@@ -152,6 +155,7 @@ export class Attachments {
   sweep() {
     this.db.run("DELETE FROM attachment_uploads WHERE expires_at <= ?", Date.now());
     this.chat.sweep();
+    this.draftKeys.sweep();
   }
 
   /** A handoff declares its destination project only at import. Keep its upload scoped
@@ -215,15 +219,18 @@ export class Attachments {
   }
 
   /**
-   * Gives the VM every upload and held image `payload` names, and returns the payload with each one's ID replaced by
-   * the ID the VM gave it. One already given to this VM keeps its ID there, so a retried message does not send it again.
+   * Gives the VM every upload, held image and draft's key `payload` names, and returns the payload with each one's ID or
+   * path replaced by the one the VM gave it. One already given to this VM keeps its ID there, so a retried message does
+   * not send it again.
    */
   async handOver<T>(payload: T, vmId: string, backend: Backend, signal?: AbortSignal): Promise<T> {
     const ids = new Set<string>();
     const images = new Set<string>();
+    const keys = new Set<string>();
     const collect = (value: unknown) => {
       if (typeof value === "string" && pendingId.test(value)) ids.add(value);
       else if (typeof value === "string" && storedId.test(value)) images.add(value);
+      else if (typeof value === "string") for (const [path] of value.matchAll(draftKeyPath)) keys.add(path);
       else if (Array.isArray(value)) value.forEach(collect);
       else if (value && typeof value === "object") Object.values(value).forEach(collect);
     };
@@ -240,9 +247,10 @@ export class Attachments {
     if (threadId && images.size) {
       for (const [id, vmAttachmentId] of await this.chat.handOver(threadId, images, vmId, backend, signal)) replaced.set(id, vmAttachmentId);
     }
+    for (const path of keys) replaced.set(path, await this.draftKeys.handOver(path, threadId, vmId, backend, signal));
     if (!replaced.size) return payload;
     const replace = (value: unknown): unknown => {
-      if (typeof value === "string") return replaced.get(value) ?? value;
+      if (typeof value === "string") return replaced.get(value) ?? value.replace(draftKeyPath, (path) => replaced.get(path) ?? path);
       if (Array.isArray(value)) return value.map(replace);
       if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replace(item)]));
       return value;

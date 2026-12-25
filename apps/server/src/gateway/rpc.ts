@@ -15,6 +15,7 @@ import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
 import { shellChanges } from "./shell-changes.ts";
+import { draftKeyFolder } from "./draft-keys.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
 import type { Terminals } from "./terminals.ts";
@@ -442,7 +443,7 @@ export class Rpc {
         const { threadId, value } = call.payload;
         if (typeof value !== "string") throw new Error("VM Bridge cannot read keys from a secret provider. Paste the key instead.");
         // A draft's first message chooses its VM, and the file has to be on that one.
-        if (!hub.store.threadVm(String(threadId))) throw new Error("This thread is not on a VM yet. Send its first message, then add the key.");
+        if (!hub.store.threadVm(String(threadId))) return this.reply(call, { file: hub.attachments.draftKeys.hold(String(threadId), value) });
         // Only what T3 reads: another key could choose the VM, and a `commandId` would save a hash of the request.
         call.payload = { threadId, value };
         return this.forward(call);
@@ -1723,10 +1724,10 @@ export class Rpc {
   /**
    * A message to a sleeping VM is held for it (see `Hub.holdsMessage`), unless the T3 the VM last ran cannot serve it,
    * such as one asking for a fresh context: that one waits for the wake, which may bring a T3 that can, and is refused
-   * if it does not.
+   * if it does not. So does one with a key pasted into a draft, which only this process has: held, it could outlive it.
    */
   private holdsMessage(payload: Wire) {
-    if (!this.hub.holdsMessage(payload)) return false;
+    if (!this.hub.holdsMessage(payload) || String(payload.text).includes(draftKeyFolder)) return false;
     const vmId = this.hub.store.threadVm(String(payload.threadId));
     return !vmId || !refusal("orchestration.dispatchCommand", payload, this.hub.nativeConfig(vmId));
   }
