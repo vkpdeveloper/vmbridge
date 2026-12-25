@@ -675,8 +675,6 @@ export const removeOldT3 = `node -e ${quote(removeOldT3Script)} ${t3Versions} ${
 /** Frees what only VM Bridge put on the VM and can download again. It writes nothing, so it works on a full disk. */
 export const clearCaches = `rm -rf ${npmCache} ${openCodeDir}/npm-cache; [ ! -r ${root}/env ] || . ${root}/env; ${removeOldT3}`;
 
-// Sets only VMBRIDGE_ variables, which the dashboard cannot: assigning a name the env file exported would change it for T3
-// and its agents, and a value set in the dashboard would change the script.
 /**
  * Turns off, in T3's settings file, the cleanup rules VM Bridge turns off on every VM (see `refusedRules`). T3 cleans up
  * as soon as it starts, before VM Bridge can connect, so one left on in the file would already have deleted work.
@@ -703,6 +701,8 @@ if (changed) {
   fs.renameSync(temp, path);
 }`;
 
+// Sets only VMBRIDGE_ variables, which the dashboard cannot: assigning a name the env file exported would change it for T3
+// and its agents, and a value set in the dashboard would change the script.
 const startScript = `#!/bin/bash
 set -euo pipefail
 . ${root}/env
