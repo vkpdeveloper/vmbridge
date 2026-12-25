@@ -20,13 +20,15 @@ afterEach(() => {
 
 const redirect = "http://127.0.0.1/t3code-peer-link";
 const resource = "https://bridge.test/mcp";
+// Behind a proxy that rewrites Host, T3 expects this instead of its preview address. It accepts a missing one.
+const vmResource = "https://localhost:3773/mcp";
 const verifier = "v".repeat(43);
 const access = "approval-required";
 const mode = "approval-required/plan";
 const sender = "mac/parent/Task";
 const pin = { projectId: "shared", vmId: "two", senderEnvironmentId: "mac", senderThreadId: "parent" };
 
-function setup(options: { advertisedResource?: string; expectFallbackResource?: boolean; stallMetadata?: "headers" | "body" } = {}) {
+function setup() {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
   const settings = new Settings(db);
@@ -61,34 +63,19 @@ function setup(options: { advertisedResource?: string; expectFallbackResource?: 
         const body = await request.text();
         calls.push({ vm, path, auth, body, limit: request.headers.get("t3-mode-limit"), sender: request.headers.get("t3-sender-thread") });
         if (path === "/.well-known/t3/environment") return Response.json({ ...environment, environmentId: identities.get(vm) });
-        if (path === "/.well-known/oauth-protected-resource/mcp" && options.stallMetadata) {
-          if (options.stallMetadata === "headers") return new Promise<Response>(() => {});
-          return new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode("{")) }));
-        }
-        if (path === "/.well-known/oauth-protected-resource/mcp" && options.advertisedResource) {
-          return Response.json({ resource: options.advertisedResource });
-        }
         if (path === "/api/auth/pairing-token" && auth === "Bearer admin-" + vm) {
           return Response.json({ purpose: "peer-link", credential: "code-" + vm, access, expiresAt: new Date(Date.now() + 120_000).toISOString() });
         }
         if (path === "/oauth/mcp/register") return Response.json({ client_id: vm }, { status: 201 });
         if (path === "/oauth/mcp/decision") {
           const { authorization, decision } = JSON.parse(body);
-          const expectedResource =
-            options.advertisedResource && !options.expectFallbackResource
-              ? options.advertisedResource
-              : new URL(request.url).origin + "/mcp";
-          if (decision.code !== "code-" + vm || decision.access !== access || authorization.resource !== expectedResource)
+          if (decision.code !== "code-" + vm || decision.access !== access || (authorization.resource ?? vmResource) !== vmResource)
             return new Response(null, { status: 400 });
           return Response.json({ redirectTo: redirect + "?code=approved&state=" + authorization.state });
         }
         if (path === "/oauth/mcp/token") {
           await pauseToken.get(vm)?.();
-          const expectedResource =
-            options.advertisedResource && !options.expectFallbackResource
-              ? options.advertisedResource
-              : new URL(request.url).origin + "/mcp";
-          if (new URLSearchParams(body).get("resource") !== expectedResource) return new Response(null, { status: 400 });
+          if ((new URLSearchParams(body).get("resource") ?? vmResource) !== vmResource) return new Response(null, { status: 400 });
           return Response.json({ access_token: "peer-" + vm, token_type: "Bearer", expires_in: 600 });
         }
         if (path === "/oauth/mcp/revoke") return new Response(null);
@@ -598,29 +585,3 @@ test("a prepared VM needs explicit approval for the exact link that tried to use
   expect((await value(await call("t3_thread_launch", { projectId: "shared", clientRequestId: "ordinary" }))).vm).toBe("one");
   expect((await value(await launch())).vm).toBe("two");
 });
-
-test("uses the VM's advertised OAuth resource when a provider proxy rewrites Host", async () => {
-  const t = setup({ advertisedResource: "https://localhost:3773/mcp" });
-  const { call } = await t.link();
-  const projects = await value(await call("t3_project_list", {}));
-  expect((projects.projects as Wire[]).map((row) => row.id)).toContain("shared");
-});
-
-test("ignores malformed advertised OAuth resources with trailing query or fragment delimiters", async () => {
-  for (const invalid of ["https://localhost:3773/mcp#", "https://localhost:3773/mcp?"]) {
-    const t = setup({ advertisedResource: invalid, expectFallbackResource: true });
-    const { call } = await t.link();
-    const projects = await value(await call("t3_project_list", {}));
-    expect((projects.projects as Wire[]).map((row) => row.id)).toContain("shared");
-  }
-});
-
-test("a stalled OAuth resource lookup falls back and still links", async () => {
-  await Promise.all(
-    (["headers", "body"] as const).map(async (stallMetadata) => {
-      const { call } = await setup({ stallMetadata }).link();
-      const projects = await value(await call("t3_project_list", {}));
-      expect((projects.projects as Wire[]).map((row) => row.id)).toContain("shared");
-    }),
-  );
-}, 20_000);

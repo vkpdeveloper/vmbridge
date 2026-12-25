@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { newToken } from "../auth/tokens.ts";
-import { isBundleUpload, peerRequestBytes, targetOrigin } from "../vm/peer-agent.ts";
+import { isBundleUpload, peerRequestBytes } from "../vm/peer-agent.ts";
 import { previewTarget } from "../vm/backend.ts";
 import { maxUploadBytes } from "./attachments.ts";
 import type { Hub } from "./hub.ts";
@@ -25,7 +25,6 @@ export function supported(environment: Wire | undefined) {
   return caps?.mcpModeLimitHeader === true && caps.linkFence === true && caps.peerLinkPairingCodes === true && caps.linkThreadStream === true;
 }
 
-const metadataTimeoutMs = 5_000;
 const context = (id: string, target: Identity) => JSON.stringify(["inbound", id, target.vmId, target.environmentId]);
 
 /** Verify the live preview before sending a credential, even when the VM's cached config matches. */
@@ -46,7 +45,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
     signal.throwIfAborted();
     if (hub.fleet.backend(vmId) !== backend || hub.nativeConfig(vmId)?.environment?.environmentId !== environmentId) throw new Error();
   };
-  const send = (path: string, body?: string | URLSearchParams | ArrayBuffer, extra?: Headers, deadline = signal) => {
+  const send = (path: string, body?: string | URLSearchParams | ArrayBuffer, extra?: Headers) => {
     check();
     const requestHeaders = new Headers(channel ? undefined : headers);
     extra?.forEach((value, key) => requestHeaders.set(key, value));
@@ -62,7 +61,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
       body,
       headers: requestHeaders,
       redirect: "error",
-      signal: deadline,
+      signal,
     });
   };
   const response = await send("/.well-known/t3/environment");
@@ -70,7 +69,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
   const environment = (await response.json()) as Wire;
   check();
   if (environment.environmentId !== environmentId || !supported(environment)) throw new Error();
-  return { backend, send, resource: (channel ? targetOrigin : new URL(preview.url).origin) + "/mcp", tunneled: Boolean(channel) };
+  return { backend, send };
 }
 
 /** Mint only for the identity the manager approved, even if the VM has since restarted. */
@@ -92,25 +91,7 @@ export async function prepareTarget(hub: Hub, id: string, target: Approval, acce
 
 /** Each VM registers a separate peer. Neither the outside bearer nor its PKCE verifier goes to a VM. */
 export async function redeemTarget(hub: Hub, id: string, target: Credential, access: string, label: string, signal: AbortSignal, check?: () => void) {
-  const { send, resource: fallbackResource, tunneled } = await destination(hub, target, signal, false);
-  // Providers whose preview proxy rewrites Host (such as Daytona) make T3 advertise a different
-  // resource URL than the external preview origin. Prefer the VM's advertised OAuth resource.
-  let resource = fallbackResource;
-  if (!tunneled) {
-    check?.();
-    // A stalled lookup, headers or body, falls back while redemption still has time to finish.
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(metadataTimeoutMs)]);
-    const meta = await send("/.well-known/oauth-protected-resource/mcp", undefined, undefined, deadline).catch(() => null);
-    if (meta?.ok) {
-      const advertised = str(((await meta.json().catch(() => null)) as Wire | null)?.resource);
-      const parsed = advertised && !advertised.includes("#") && !advertised.includes("?") ? URL.parse(advertised) : null;
-      if (parsed && (parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.search && !parsed.hash && !parsed.username && !parsed.password) {
-        resource = advertised!;
-      }
-    } else {
-      await meta?.body?.cancel();
-    }
-  }
+  const { send } = await destination(hub, target, signal, false);
   const post = async (path: string, body: Wire | URLSearchParams) => {
     check?.();
     const response = await send("/oauth/mcp/" + path, body instanceof URLSearchParams ? body : JSON.stringify(body));
@@ -123,12 +104,12 @@ export async function redeemTarget(hub: Hub, id: string, target: Credential, acc
   const verifier = newToken();
   const state = newToken();
   const { encryption } = hub.store;
+  // No `resource`: a preview proxy can change the one T3 expects, and T3 binds the code to its own when it is missing.
   const decision = await post("decision", {
     authorization: {
       response_type: "code",
       client_id: clientId,
       redirect_uri: redirectUri,
-      resource,
       state,
       code_challenge: challenge(verifier),
       code_challenge_method: "S256",
@@ -146,7 +127,6 @@ export async function redeemTarget(hub: Hub, id: string, target: Credential, acc
       redirect_uri: redirectUri,
       client_id: clientId,
       code_verifier: verifier,
-      resource,
     }),
   );
   const bearer = str(issued.access_token);

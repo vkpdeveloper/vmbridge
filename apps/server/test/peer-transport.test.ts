@@ -8,7 +8,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { mcpUpstream } from "../src/gateway/mcp-upstream.ts";
-import { destination } from "../src/gateway/peer-target.ts";
+import { destination, redeemTarget, targetBearer } from "../src/gateway/peer-target.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import type { Box } from "../src/providers/types.ts";
 import { Settings } from "../src/settings.ts";
@@ -230,12 +230,40 @@ test("inbound calls through an Authorization preview send only the native peer b
   using t = setup(server.url.origin);
   const target = { vmId: environmentId, environmentId, sealed: "" };
   for (let i = 0; i < 2; i++) {
-    const { send, resource } = await destination(t.hub, target, AbortSignal.timeout(5000));
-    expect(resource).toBe(targetOrigin + "/mcp");
+    const { send } = await destination(t.hub, target, AbortSignal.timeout(5000));
     const result = await send("/mcp", "{}", new Headers({ authorization: "Bearer scoped-peer" }));
     expect(await result.json()).toEqual(["Bearer scoped-peer", null]);
   }
   expect(t.calls.filter((call) => call.path === "/api/preview/tunnel")).toHaveLength(1);
+});
+
+test("an approved VM behind an Authorization preview redeems its code through the private channel", async () => {
+  const caps = { mcpModeLimitHeader: true, linkFence: true, peerLinkPairingCodes: true, linkThreadStream: true };
+  const environmentId = "superserve";
+  const own = targetOrigin + "/mcp";
+  using server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === descriptor) return Response.json({ environmentId, capabilities: caps });
+      const body = await request.text();
+      if (path === "/oauth/mcp/register") return Response.json({ client_id: "client" }, { status: 201 });
+      if (path === "/oauth/mcp/decision") {
+        const { authorization, decision } = JSON.parse(body);
+        if (decision.code !== "pairing-code" || (authorization.resource ?? own) !== own) return new Response(null, { status: 400 });
+        return Response.json({ redirectTo: authorization.redirect_uri + "?code=approved&state=" + authorization.state });
+      }
+      const form = new URLSearchParams(body);
+      if (path !== "/oauth/mcp/token" || form.get("code") !== "approved" || (form.get("resource") ?? own) !== own) return new Response(null, { status: 400 });
+      return Response.json({ access_token: "scoped-peer", token_type: "Bearer", expires_in: 600 });
+    },
+  });
+  using t = setup(server.url.origin);
+  const sealed = t.hub.store.encryption.seal("pairing-code", JSON.stringify(["inbound", "link", environmentId, environmentId]));
+  const { target, seconds } = await redeemTarget(t.hub, "link", { vmId: environmentId, environmentId, sealed }, "approval-required", "Mac", AbortSignal.timeout(5000));
+  expect(targetBearer(t.hub, "link", target)).toBe("scoped-peer");
+  expect(seconds).toBe(600);
+  expect(t.calls.some((call) => call.path.startsWith("/oauth/"))).toBe(false);
 });
 
 test("signed bundles cross both helpers in one POST up to 50 MiB, other requests stop at 16 MiB", async () => {
