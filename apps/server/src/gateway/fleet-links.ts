@@ -532,7 +532,7 @@ export class FleetLinks {
   private async launch(call: Call, args: Wire) {
     this.mayWrite(call);
     const { link, signal } = call;
-    const { fleet, settings, store } = this.hub;
+    const { fleet, store } = this.hub;
     const vmId = await this.place(call, args);
     if (vmId === link.source) throw new Refusal(ownVmText);
     // Placement can have just made the VM.
@@ -545,8 +545,10 @@ export class FleetLinks {
       signal.throwIfAborted();
       const answer = await this.forward({ ...call, vms }, vmId, "t3_thread_launch", args);
       const threadId = str((answer.result as { structuredContent?: Wire } | undefined)?.structuredContent?.threadId);
-      if (threadId && store.claimThread(threadId, vmId)) this.session(link).launched.add(threadId);
-      this.hub.traffic.record({ kind: "system", operation: `Thread started by an agent on ${store.vm(link.source)?.name ?? settings.get("machineName")}`, vmId });
+      if (threadId && store.claimThread(threadId, vmId)) {
+        this.session(link).launched.add(threadId);
+        this.hub.traffic.record({ kind: "system", operation: `Thread started by an agent on ${store.vm(link.source)?.name ?? "another VM"}`, vmId });
+      }
       return answer;
     } finally {
       release();

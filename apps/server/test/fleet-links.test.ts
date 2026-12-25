@@ -41,6 +41,7 @@ function setup(access: FleetAccess = "full-access") {
   const rpcs: string[] = [];
   const wakes: string[] = [];
   const placed: string[] = [];
+  const logged: string[] = [];
   const awake = new Set(["a", "b", "c"]);
   const backends = new Map<string, Backend>();
   /** The port on this computer behind each port of a VM, and what each VM's T3 holds of its link. */
@@ -102,6 +103,7 @@ function setup(access: FleetAccess = "full-access") {
         calls.push({ vm, tool: params.name, args: params.arguments, limit: request.headers.get("t3-mode-limit") });
         await hold;
         const threadId = params.arguments.threadId ?? "new-" + vm;
+        if (params.arguments.title === "refused") return Response.json({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "{}" }] } });
         const value = params.name === "t3_thread_search"
           ? { matches: [{ threadId: "t-" + vm, projectId: "repo-" + vm, title: "x", source: "user", snippet: "live " + vm, messageCreatedAt: at }, { threadId: "t-c", source: "title" }] }
           : { threadId, runId: "run", link: `<t3-thread://v2/env-${vm}/${threadId}>` };
@@ -145,7 +147,7 @@ function setup(access: FleetAccess = "full-access") {
     placeThread: async (projectId: string) => ({ vmId: await place(projectId), notice: null }),
     driver: () => ({ reverse: async (_id: string, remote: number, local: number) => (ports.set(remote, local), () => ports.delete(remote)) }),
   }) as unknown as Fleet;
-  const hub = new Hub(store, settings, fleet, { record() {}, refused() {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
+  const hub = new Hub(store, settings, fleet, { record: ({ operation }: { operation: string }) => logged.push(operation), refused() {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
   const routes = new PrivatePeers(hub, async () => undefined);
   const links = new FleetLinks(hub, routes);
   hub.fleetLinks = links;
@@ -175,7 +177,7 @@ function setup(access: FleetAccess = "full-access") {
     await links.refresh();
   };
   return {
-    store, settings, hub, fleet, links, routes, calls, rpcs, wakes, placed, held, ports, sleep, call, titles, projects, start, db, awake,
+    store, settings, hub, fleet, links, routes, logged, calls, rpcs, wakes, placed, held, ports, sleep, call, titles, projects, start, db, awake,
     own: (vm: string, own: Wire | null) => db.run("UPDATE vms SET own = ? WHERE id = ?", own && JSON.stringify(own), vm),
     holding: (until?: Promise<void>) => void (hold = until),
     spent: () => void (budget = true),
@@ -228,6 +230,9 @@ test("a launch goes to the repository's VM once, and a message wakes a sleeping 
   expect(t.store.threadVm("new-b")).toBe("b");
   await t.call("a", "t3_thread_launch", launch);
   expect([t.wakes, t.placed]).toEqual([["b"], ["repo-b"]]);
+  // One the VM's T3 refuses is not noted as started.
+  expect((await t.call("a", "t3_thread_launch", { projectId: "repo-c", title: "refused" })).refused).toBeTrue();
+  expect(t.logged).toEqual(["Thread started by an agent on VM a", "Thread started by an agent on VM a"]);
   // It can be followed before its VM lists it.
   expect((await t.call("a", "t3_thread_wait", { threadId: "new-b" })).status).toBe(200);
   t.sleep("c");
