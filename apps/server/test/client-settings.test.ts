@@ -39,7 +39,7 @@ const defaults = [
 function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchNamePrefix: "t3/" }) {
   const updates: Wire[] = [];
   const config = { environment: { orchestrationProtocolVersion: 2, capabilities: {} }, settings, keybindings: defaults, providers: [] };
-  const vm = { held: undefined as Promise<void> | undefined };
+  const vm = { held: undefined as Promise<void> | undefined, report: (_event: Wire) => {} };
   const backend = {
     call: async (tag: string, payload: Wire) => {
       if (tag === "server.getConfig") return config;
@@ -53,7 +53,10 @@ function settingsVm(settings: Wire = { sidebarAutoSettleAfterDays: 7, branchName
       }
       return null;
     },
-    request: () => () => {},
+    request: (tag: string, _payload: Wire, handler: (frame: Wire) => void) => {
+      if (tag === "subscribeServerConfig") vm.report = (event) => handler({ _tag: "Chunk", values: [event] });
+      return () => {};
+    },
   } as unknown as Backend;
   return { backend, updates, config, vm };
 }
@@ -384,6 +387,81 @@ describe("T3's Delete old tool calls", () => {
     await settle();
     expect(shown(hub)).toBe(true);
     expect(vm1.config.settings.deleteOldToolCalls).toBe(true);
+    hub.close();
+  });
+
+  test("a VM that did not take the off is told again until it does", async () => {
+    const vm1 = nightlyVm();
+    const { hub, value } = setup({ vm1: vm1.backend });
+    hub.deletionRetryMs = 5;
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: true, branchNamePrefix: "me/" } });
+    await settle();
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(true);
+
+    vm1.vm.held = Promise.reject(new Error("timed out"));
+    vm1.vm.held.catch(() => {});
+    vm1.updates.length = 0;
+    expect(await value("server.updateSettings", { patch: { deleteOldToolCalls: false } })).toMatchObject({ deleteOldToolCalls: false });
+    await Bun.sleep(40);
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(true);
+    expect(vm1.updates.length).toBeGreaterThan(2);
+    // Alone, so a setting T3 refuses in the same patch cannot keep it on.
+    expect(vm1.updates.slice(1)).toEqual(vm1.updates.slice(1).map(() => ({ deleteOldToolCalls: false })));
+
+    vm1.vm.held = undefined;
+    await Bun.sleep(40);
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(false);
+    const sent = vm1.updates.length;
+    await Bun.sleep(30);
+    expect(vm1.updates).toHaveLength(sent);
+    hub.close();
+  });
+
+  test("turned back on while a VM is still being told off, it stays on", async () => {
+    const vm1 = nightlyVm();
+    const { hub, value } = setup({ vm1: vm1.backend });
+    hub.deletionRetryMs = 5;
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    vm1.vm.held = Promise.reject(new Error("timed out"));
+    vm1.vm.held.catch(() => {});
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: false, branchNamePrefix: "me/" } });
+    await settle();
+    vm1.vm.held = undefined;
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: true } });
+    await Bun.sleep(30);
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(true);
+    hub.close();
+  });
+
+  test("turned on inside a VM, it is turned off there again", async () => {
+    const vm1 = nightlyVm();
+    const { hub } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    vm1.config.settings = { ...vm1.config.settings, deleteOldToolCalls: true };
+    vm1.vm.report({ type: "settingsUpdated", payload: { settings: vm1.config.settings } });
+    await settle();
+    expect(vm1.updates).toEqual([{ deleteOldToolCalls: false }]);
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(false);
+    hub.close();
+  });
+
+  test("the choice is forgotten once no VM's T3 has it, so it does not start again months later", async () => {
+    const backends: Record<string, Backend | undefined> = {};
+    const { hub, value } = setup(backends);
+    const connect = async (vm: ReturnType<typeof settingsVm>) => {
+      backends.vm1 = vm.backend;
+      await hub.fleet.onConnect("vm1", vm.backend);
+      await settle();
+    };
+    await connect(nightlyVm());
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: true } });
+    await connect(settingsVm());
+    const later = nightlyVm();
+    await connect(later);
+    expect(shown(hub)).toBe(true);
+    expect((await value("server.getConfig")).settings).toMatchObject({ deleteOldToolCalls: false });
+    expect(later.config.settings.deleteOldToolCalls).toBe(false);
     hub.close();
   });
 

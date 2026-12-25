@@ -178,7 +178,9 @@ export class Hub extends EventEmitter<HubEvents> {
   /** VMs whose latest T3 settings send failed, which the next sends to again whatever they report. */
   private readonly unsureSettings = new Set<string>();
   /** What `deletesOldToolCalls` said when the VMs were last sent their settings. */
-  private deletingToolCalls: boolean;
+  private deletingToolCalls = false;
+  /** VMs to tell once more to stop deleting old tool calls (see `retryDeletionOff`). */
+  private readonly deletionRetries = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * Per device and thread, the VM and the newest sequence VM Bridge passed the device from that VM while it was awake.
@@ -188,6 +190,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly liveThreads = new Map<string, { vmId: string; sequence: number }>();
   /** The most saving a VM's changed threads may add to putting it to sleep. What is not saved by then keeps its last copy. */
   sleepSaveMs = 15_000;
+  /** How long after a VM failed to take it `retryDeletionOff` tells it again. Tests shorten it. */
+  deletionRetryMs = 10_000;
   /** Fleet-wide agent updates T3 started, by agent instance. */
   private readonly agentUpdates = new Map<string, Wire>();
   /** VMs an agent update woke, so they go back to sleep after it, even when updates overlap. */
@@ -273,7 +277,6 @@ export class Hub extends EventEmitter<HubEvents> {
       this.emit("offline", vmId);
       this.emit("config");
     });
-    this.deletingToolCalls = this.deletesOldToolCalls();
   }
 
   projects(): readonly ProjectRow[] {
@@ -369,6 +372,8 @@ export class Hub extends EventEmitter<HubEvents> {
             this.learnModels(current.providers);
           } else if (event.type === "settingsUpdated" && current) {
             current.settings = (event.payload as { settings: Wire }).settings;
+            // Turned on inside the VM, where nobody sees it.
+            if (current.settings.deleteOldToolCalls === true && !this.deletesOldToolCalls()) void this.applyFleetSettings(vmId, backend);
           }
           const latest = this.configs.get(vmId);
           if (latest) this.store.saveSnapshot(vmId, "config", latest);
@@ -1109,9 +1114,31 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** A VM that joins, leaves or changes its T3 can turn the deletion on or off for the others. */
   private followToolCallDeletion() {
+    const { deleteOldToolCalls, ...rest } = this.settings.get("t3Settings");
+    // Once no VM has the setting, the choice is dropped, as a T3 without it does: it is not to start again much later.
+    if (deleteOldToolCalls !== undefined && !this.activeConfigs().some((config) => config.settings?.deleteOldToolCalls !== undefined)) {
+      this.settings.set("t3Settings", rest);
+    }
     if (this.deletingToolCalls === this.deletesOldToolCalls()) return;
     this.deletingToolCalls = !this.deletingToolCalls;
     this.applyFleetSettingsToAll();
+  }
+
+  /**
+   * Tells a VM to stop deleting old tool calls until it answers: it may have missed that, and deletes for good while
+   * clients show the switch off or none. Alone, so that no other setting T3 refuses can keep the deletion on.
+   */
+  private retryDeletionOff(vmId: string, backend: Backend) {
+    clearTimeout(this.deletionRetries.get(vmId));
+    const retry = setTimeout(async () => {
+      this.deletionRetries.delete(vmId);
+      if (this.fleet.backend(vmId) !== backend || this.deletesOldToolCalls()) return;
+      const settings = await backend.call<Wire>("server.updateSettings", { patch: { deleteOldToolCalls: false } }, 15_000).catch(() => null);
+      if (!settings) return this.retryDeletionOff(vmId, backend);
+      const config = this.configs.get(vmId);
+      if (config) config.settings = settings;
+    }, this.deletionRetryMs);
+    this.deletionRetries.set(vmId, retry);
   }
 
   private applyFleetSettingsToAll() {
@@ -1153,6 +1180,7 @@ export class Hub extends EventEmitter<HubEvents> {
     } catch (error) {
       this.unsureSettings.add(vmId);
       console.warn(`[hub] could not set T3 settings on VM ${vmId}: ${message(error)}`);
+      if (saved.deleteOldToolCalls === false) this.retryDeletionOff(vmId, backend);
     }
   }
 
@@ -2559,7 +2587,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   close() {
     this.emit("close");
-    for (const timer of this.projectionRefreshes.values()) clearTimeout(timer);
+    for (const timer of [...this.projectionRefreshes.values(), ...this.deletionRetries.values()]) clearTimeout(timer);
   }
 }
 
