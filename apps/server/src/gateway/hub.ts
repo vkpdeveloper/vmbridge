@@ -177,6 +177,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly settingsSends = new Map<string, Promise<void>>();
   /** VMs whose latest T3 settings send failed, which the next sends to again whatever they report. */
   private readonly unsureSettings = new Set<string>();
+  /** What `deletesOldToolCalls` said when the VMs were last sent their settings. */
+  private deletingToolCalls: boolean;
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * Per device and thread, the VM and the newest sequence VM Bridge passed the device from that VM while it was awake.
@@ -267,19 +269,11 @@ export class Hub extends EventEmitter<HubEvents> {
     fleet.on("offline", (vmId) => {
       this.unanswered.delete(vmId);
       if (!store.vm(vmId)) this.forget(vmId);
+      this.followToolCallDeletion();
       this.emit("offline", vmId);
       this.emit("config");
     });
-    // A VM that joins, leaves or changes its T3 can turn this on or off for the others.
-    let deletes = this.deletesOldToolCalls();
-    this.on("config", () => {
-      if (deletes === this.deletesOldToolCalls()) return;
-      deletes = !deletes;
-      for (const vmId of fleet.connected()) {
-        const backend = fleet.backend(vmId);
-        if (backend) void this.applyFleetSettings(vmId, backend);
-      }
-    });
+    this.deletingToolCalls = this.deletesOldToolCalls();
   }
 
   projects(): readonly ProjectRow[] {
@@ -351,6 +345,7 @@ export class Hub extends EventEmitter<HubEvents> {
       this.settings.set("fallbackConfig", null);
     }
     this.configs.set(vmId, config);
+    this.followToolCallDeletion();
     this.learnModels(config.providers);
     this.store.saveSnapshot(vmId, "config", config);
     this.feedbackModes.set(vmId, (config.settings?.agentFeedback as Wire | undefined)?.mode);
@@ -1093,10 +1088,8 @@ export class Hub extends EventEmitter<HubEvents> {
     if (patch.deleteOldToolCalls === true && !this.canDeleteOldToolCalls()) refused.push("deleteOldToolCalls");
     if (refused.length > 0) throw new Error(refused.join(", "));
     this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
-    for (const vmId of this.fleet.connected()) {
-      const backend = this.fleet.backend(vmId);
-      if (backend) void this.applyFleetSettings(vmId, backend);
-    }
+    this.deletingToolCalls = this.deletesOldToolCalls();
+    this.applyFleetSettingsToAll();
     this.emit("config");
     return this.config().settings as Wire;
   }
@@ -1112,6 +1105,20 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   private deletesOldToolCalls() {
     return this.settings.get("t3Settings").deleteOldToolCalls === true && this.canDeleteOldToolCalls();
+  }
+
+  /** A VM that joins, leaves or changes its T3 can turn the deletion on or off for the others. */
+  private followToolCallDeletion() {
+    if (this.deletingToolCalls === this.deletesOldToolCalls()) return;
+    this.deletingToolCalls = !this.deletingToolCalls;
+    this.applyFleetSettingsToAll();
+  }
+
+  private applyFleetSettingsToAll() {
+    for (const vmId of this.fleet.connected()) {
+      const backend = this.fleet.backend(vmId);
+      if (backend) void this.applyFleetSettings(vmId, backend);
+    }
   }
 
   /**
