@@ -229,6 +229,19 @@ describe("settings of one project", () => {
     expect([vm1.held, vm2.held]).toEqual([{ p1: { ...off, defaultAutoPull: true } }, { p1: { ...off, defaultAutoPull: true } }]);
   });
 
+  test("an entry T3 refuses for one project does not hold back another's", async () => {
+    const vm2 = projectVm();
+    const { save, connect } = setup({ vm2: vm2.backend });
+    await connect("vm2", vm2);
+    vm2.vm.refuses = "p1";
+    await save({ projectSettingsOverrides: { p1: { defaultRuntimeMode: "from-a-newer-T3" }, p2: { defaultAutoPull: true } } });
+    expect(vm2.held).toEqual({ p2: { defaultAutoPull: true } });
+    vm2.updates.length = 0;
+    await save({ projectSettingsOverrides: { p2: { defaultAutoPull: false } } });
+    expect(vm2.held).toEqual({ p2: { defaultAutoPull: false } });
+    expect(vm2.updates).toHaveLength(3);
+  });
+
   test("those of a project without a remote go with it, with their secrets", async () => {
     const vm1 = projectVm();
     const { db, hub, ask, save, connect } = setup({ vm1: vm1.backend });

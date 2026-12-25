@@ -189,7 +189,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Each VM's latest T3 settings send, which the next waits for. */
   private readonly settingsSends = new Map<string, Promise<void>>();
   /** VMs whose latest T3 settings send failed, which the next sends to again whatever they report. */
-  private readonly unsureSettings = new Set<string>();
+  private readonly unsureSettings = new Map<string, Set<string>>();
   /** What `deletesOldToolCalls` said when the VMs were last sent their settings. */
   private deletingToolCalls = false;
   /** VMs to tell once more to stop deleting old tool calls (see `retryDeletionOff`). */
@@ -1290,43 +1290,43 @@ export class Hub extends EventEmitter<HubEvents> {
     const reported = this.configs.get(vmId)?.settings;
     const { storageCleanup, worktreeCleanup } = this.settings.get("t3Settings");
     const saved = Object.fromEntries(Object.entries({ storageCleanup, worktreeCleanup }).filter(([, value]) => value !== undefined));
-    return !this.unsureSettings.has(vmId) && !cleanupOff(reported) && hasSettings(reported ?? {}, settingsFor(saved, reported)) && !this.projectSettings.lacksCleanup(vmId);
+    const unsure = this.unsureSettings.get(vmId);
+    return !unsure?.has("storageCleanup") && !unsure?.has("worktreeCleanup") && !cleanupOff(reported) && hasSettings(reported ?? {}, settingsFor(saved, reported)) && !this.projectSettings.lacksCleanup(vmId);
   }
 
   private async sendFleetSettings(vmId: string, backend: Backend) {
     await this.turnCleanupOff(vmId, backend);
-    // After a send failed, as one that timed out may still have changed the VM, its settings are not known.
-    const unsure = this.unsureSettings.has(vmId);
+    // By setting, or project: one whose send timed out may have changed on the VM all the same, whatever it reports.
+    const unsure = this.unsureSettings.get(vmId) ?? new Set<string>();
+    this.unsureSettings.set(vmId, unsure);
     const reported = this.configs.get(vmId)?.settings;
     // Always sent, so a VM where something else turned it on turns it off.
     const wanted = { ...this.savedSettings(), deleteOldToolCalls: this.deletesOldToolCalls() };
-    const fleet = Object.entries(settingsFor(wanted, reported)).filter(([key, value]) => unsure || !hasSettings(reported, { [key]: value }));
+    const fleet = Object.entries(settingsFor(wanted, reported)).filter(([key, value]) => unsure.has(key) || !hasSettings(reported, { [key]: value }));
     const projects = this.projectSettings.missing(vmId, unsure);
     const saved: Wire = { ...Object.fromEntries(fleet), ...(projects ? { projectSettingsOverrides: projects.entries } : {}) };
     if (Object.keys(saved).length === 0) return;
+    const names = ({ projectSettingsOverrides, ...patch }: Wire) => [...Object.keys(patch), ...Object.keys((projectSettingsOverrides ?? {}) as Wire)];
     const send = async (patch: Wire) => {
       const settings = await backend.call<Wire>("server.updateSettings", { patch }, 15_000);
+      for (const name of names(patch)) unsure.delete(name);
       this.noteSettings(vmId, settings);
-      if (patch.projectSettingsOverrides) projects?.delivered();
+      projects?.delivered(Object.keys((patch.projectSettingsOverrides ?? {}) as Wire));
       // Kept in the form T3 gives them, these count as sent the next time.
       const now = this.settings.get("t3Settings");
       const reshaped = reshapedKeys.filter((key) => settings?.[key] && patch[key] && isDeepStrictEqual(now[key], patch[key]) && !isDeepStrictEqual(now[key], settings[key]));
       if (reshaped.length) this.settings.set("t3Settings", { ...now, ...Object.fromEntries(reshaped.map((key) => [key, settings[key]])) });
     };
-    const warn = (error: unknown, key?: string) => console.warn(`[hub] could not set ${key ? `T3's ${key}` : "T3 settings"} on VM ${vmId}: ${message(error)}`);
-    try {
-      await send(saved);
-      this.unsureSettings.delete(vmId);
-    } catch (error) {
-      const failed = (refused: unknown, patch: Wire, key?: string) => {
-        if (!(refused instanceof T3Rejected)) this.unsureSettings.add(vmId);
-        warn(refused, key);
-        if (patch.deleteOldToolCalls === false) this.retryDeletionOff(vmId, backend);
-      };
+    const failed = (error: unknown, patch: Wire) => {
+      if (!(error instanceof T3Rejected)) for (const name of names(patch)) unsure.add(name);
+      console.warn(`[hub] could not set T3's ${Object.keys(patch).join(", ")} on VM ${vmId}: ${message(error)}`);
+      if (patch.deleteOldToolCalls === false) this.retryDeletionOff(vmId, backend);
+    };
+    await send(saved).catch(async (error: unknown) => {
       if (!(error instanceof T3Rejected)) return failed(error, saved);
       // T3 refuses all of a patch for one value it can't read, such as one only a newer T3 has.
-      for (const [key, value] of Object.entries(saved)) await send({ [key]: value }).catch((refused: unknown) => failed(refused, { [key]: value }, key));
-    }
+      for (const part of settingParts(saved)) await send(part).catch((refused: unknown) => failed(refused, part));
+    });
   }
 
   /** Takes the settings a VM's T3 answered a change with as its own, ahead of its config stream. */

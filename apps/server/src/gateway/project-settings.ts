@@ -175,10 +175,10 @@ export class ProjectSettings {
   }
 
   /**
-   * The entries a VM lacks, for the projects it holds: T3 removes those of any other project as it starts. With `all`,
-   * every one, as what the VM has is not known. Call `delivered` once the VM took them.
+   * The entries a VM lacks, for the projects it holds: T3 removes those of any other project as it starts. Those of
+   * `unsure` projects are among them whatever the VM reports. Call `delivered` with the projects whose entry it took.
    */
-  missing(vmId: string, all = false): { entries: Record<string, Wire | null>; delivered: () => void } | undefined {
+  missing(vmId: string, unsure?: Set<string>): { entries: Record<string, Wire | null>; delivered: (projectIds: string[]) => void } | undefined {
     const reported = this.hub.nativeConfig(vmId)?.settings;
     if (!reported || !("projectSettingsOverrides" in reported)) return;
     const saved = this.hub.settings.get("projectOverrides");
@@ -194,7 +194,7 @@ export class ProjectSettings {
       const entry = safeCleanup(id in saved ? Object.fromEntries(Object.entries(withoutServers(saved[id])).filter(known)) : withoutServers(current));
       // One missing although it was sent is on a VM restored from an earlier backup.
       const hasServers = !own || (own.sent.includes(vmId) && Object.keys(present(own.servers)).every((name) => name in ((current?.mcpServers ?? {}) as Entries)));
-      if (!all && isDeepStrictEqual(entry, withoutServers(current)) && hasServers) continue;
+      if (!unsure?.has(id) && isDeepStrictEqual(entry, withoutServers(current)) && hasServers) continue;
       const servers = present({ ...(current?.mcpServers as Entries | undefined), ...own?.servers });
       if (Object.keys(servers).length) entry.mcpServers = servers;
       const empty = !Object.keys(entry).length;
@@ -204,9 +204,9 @@ export class ProjectSettings {
       if (own) sent.push([id, own]);
     }
     if (!Object.keys(entries).length) return;
-    const delivered = () => {
+    const delivered = (projectIds: string[]) => {
       // One changed meanwhile is another object, which this VM still lacks.
-      const current = sent.filter(([id, own]) => this.own[id] === own && !own.sent.includes(vmId));
+      const current = sent.filter(([id, own]) => projectIds.includes(id) && this.own[id] === own && !own.sent.includes(vmId));
       for (const [id, own] of current) {
         own.sent.push(vmId);
         // Removed everywhere, so an agent may set up one by that name again.

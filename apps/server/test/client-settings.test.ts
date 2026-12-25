@@ -293,6 +293,33 @@ describe("T3 settings", () => {
     hub.close();
   });
 
+  test("after one timeout, a value T3 refuses does not make every setting go out again for good", async () => {
+    const vm1 = settingsVm({ disabledSkills: [], branchNamePrefix: "t3/", reviewGuidesEnabled: false, hideTaggedThreads: false });
+    const { hub, value } = setup({ vm1: vm1.backend });
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    vm1.vm.refuses = "disabledSkills";
+    vm1.vm.held = Promise.reject(new Error("timed out"));
+    vm1.vm.held.catch(() => {});
+    await value("server.updateSettings", { patch: { disabledSkills: ["deploy"], branchNamePrefix: "me/" } });
+    await settle();
+    vm1.vm.held = undefined;
+    // Sent one by one here, as T3 refuses the first. This one times out.
+    vm1.vm.fails = (patch) => ("reviewGuidesEnabled" in patch ? new Error("timed out") : undefined);
+    await value("server.updateSettings", { patch: { reviewGuidesEnabled: true } });
+    await settle();
+    vm1.vm.fails = () => undefined;
+    vm1.updates.length = 0;
+    // Back to what the VM reports. The one that timed out may have been taken all the same, so it goes out.
+    await value("server.updateSettings", { patch: { reviewGuidesEnabled: false } });
+    await settle();
+    expect(vm1.updates).toEqual([{ disabledSkills: ["deploy"], reviewGuidesEnabled: false }, { disabledSkills: ["deploy"] }, { reviewGuidesEnabled: false }]);
+    vm1.updates.length = 0;
+    await value("server.updateSettings", { patch: { hideTaggedThreads: true } });
+    await settle();
+    expect(vm1.updates).toEqual([{ disabledSkills: ["deploy"], hideTaggedThreads: true }, { disabledSkills: ["deploy"] }, { hideTaggedThreads: true }]);
+    hub.close();
+  });
+
   test("a change made while an earlier one is still on its way to a VM reaches it", async () => {
     const vm1 = settingsVm();
     const { hub, value } = setup({ vm1: vm1.backend });
@@ -793,6 +820,23 @@ describe("T3's Delete old tool calls", () => {
     const sent = vm1.updates.length;
     await Bun.sleep(30);
     expect(vm1.updates).toHaveLength(sent);
+    hub.close();
+  });
+
+  test("told off one setting at a time, because T3 refuses another, it is still told again", async () => {
+    const vm1 = nightlyVm();
+    vm1.config.settings.disabledSkills = [];
+    const { hub, value } = setup({ vm1: vm1.backend });
+    hub.deletionRetryMs = 5;
+    await hub.fleet.onConnect("vm1", vm1.backend);
+    await value("server.updateSettings", { patch: { deleteOldToolCalls: true } });
+    await settle();
+    vm1.vm.refuses = "disabledSkills";
+    let missed = 0;
+    vm1.vm.fails = (patch) => (patch.deleteOldToolCalls === false && ++missed <= 2 ? new T3Rejected("server.updateSettings", "vm1") : undefined);
+    await value("server.updateSettings", { patch: { disabledSkills: ["deploy"], deleteOldToolCalls: false } });
+    await Bun.sleep(40);
+    expect(vm1.config.settings.deleteOldToolCalls).toBe(false);
     hub.close();
   });
 
