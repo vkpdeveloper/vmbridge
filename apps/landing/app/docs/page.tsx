@@ -717,6 +717,7 @@ npm install -g --prefix ~/.local vercel`}</Block>
                 head={["Sign-in", "Set on the VM as"]}
                 rows={[
                   ["Codex, signed in with ChatGPT", "auth.json in a private CODEX_HOME"],
+                  ["Codex API key", "auth.json, with the base URL passed to Codex"],
                   ["Claude account", <Code key="c">CLAUDE_CODE_OAUTH_TOKEN</Code>],
                   ["Claude auth token", <Code key="a">ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL</Code>],
                   ["OpenCode API key", <Code key="o">OPENCODE_API_KEY</Code>],

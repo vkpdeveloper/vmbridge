@@ -756,9 +756,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const repo = choice.thread && choice.url ? githubName(choice.url)?.toLowerCase() : undefined;
     const own: OwnVm | null = repo ? { repo, ...kept, thread: true } : kept;
     if (own?.internet && !choice.own) {
-      // Claude's own service may be the user's, at any address.
-      const claude = URL.parse((await this.agents.vmSecrets()).anthropicBaseUrl ?? "")?.hostname;
-      if (claude && hostPattern.test(claude)) own.internet.hosts = [...new Set([...own.internet.hosts, claude])];
+      // Claude's and Codex's service may be the user's, at any address.
+      const { anthropicBaseUrl, codexBaseUrl } = await this.agents.vmSecrets();
+      const services = [anthropicBaseUrl, codexBaseUrl].flatMap((url) => URL.parse(url ?? "")?.hostname ?? []);
+      own.internet.hosts = [...new Set([...own.internet.hosts, ...services.filter((host) => hostPattern.test(host))])];
     }
     const arch = choice.arch ?? (project && !choice.init ? await this.cpuFor(provider, size, project) : undefined);
     // Nothing may wait between this and putting the VM on record: a region changed meanwhile would leave it in the old one.
@@ -4300,6 +4301,8 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
         // One still being prepared gets it there, once VM Bridge has looked at the file it holds.
         const vm = this.store.vm(vmId);
         if (!vm || !this.getsCodex(vm) || !this.prepared.has(vmId) || this.codexGiven.get(box) === codexAuthJson) return;
+        // One that has yet to get the current sign-ins gets this with them: its Codex may still go to a key's address.
+        if (this.installed.get(box) !== this.latest.get(this.credentialsKind(vm))) return;
         try {
           await writeCodexAuth(box, codexAuthJson);
           this.codexGiven.set(box, codexAuthJson);

@@ -767,6 +767,9 @@ export class Admin {
       else if (input.agent === "claude" && input.method === "auth-token") {
         const baseUrl = input.baseUrl == null ? "" : text(input.baseUrl, "The base URL");
         profile = { agent: "claude", method: "auth-token", name, token, baseUrl: baseUrl || null };
+      } else if (input.agent === "codex" && input.method === "api-key") {
+        const baseUrl = input.baseUrl == null ? "" : text(input.baseUrl, "The base URL");
+        profile = { agent: "codex", method: "api-key", name, token, baseUrl: baseUrl || null };
       } else if (input.agent === "opencode" && input.method === "api-key") profile = { agent: "opencode", method: "api-key", name, token };
       else throw new BadRequest("Unknown sign-in method.");
       const added = await agents.addToken(profile, null, replaces);

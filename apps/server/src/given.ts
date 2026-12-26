@@ -14,6 +14,7 @@ export function givenBy(credentials: VmCredentials, encryption: Encryption): Giv
   return [
     ...saved.flatMap(({ owner, token }) => (owner === "*" ? entry("github", github?.login ?? "", type(token), token) : entry("github-owner", owner, type(token), token))),
     ...entry("codex", "", "chatgpt", credentials.codexSignIn),
+    ...entry("codex", "", "api-key", credentials.codexApiKey),
     ...entry("claude", "", "setup-token", credentials.claudeOAuthToken),
     ...entry("claude", "", "auth-token", credentials.anthropicAuthToken),
     ...entry("opencode", "", "api-key", credentials.opencodeApiKey),
@@ -27,7 +28,7 @@ export interface SavedCredentials {
   /** By owner. */
   githubOwners: Record<string, string>;
   env: Record<string, string>;
-  /** Every saved sign-in, in use or not. `value` is what VMs get, or for Codex which sign-in it is. */
+  /** Every saved sign-in, in use or not. `value` is what VMs get, or for ChatGPT which sign-in it is. */
   agents: { id: string; agent: AgentKind; method: AgentAuthMethod; name: string; value: string }[];
 }
 

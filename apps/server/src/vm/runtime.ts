@@ -119,6 +119,24 @@ fi`;
 
 const codexAuthPath = `${root}/codex/auth.json`;
 
+/**
+ * Sends Codex to the address its key is for. Each Codex reads this and auth.json together as it starts. In config.toml a
+ * running Codex would take the address for its next thread, but keep the sign-in it has, and send that there. It is not a
+ * provider of its own there either: threads belong to one, so those from before a switch would not go on after it.
+ */
+const codexWrapperPath = `${root}/github-bin/codex`;
+const codexWrapper = (baseUrl: string) => `#!/bin/bash
+real="$(PATH=":$PATH:"; own=:${root}/github-bin:; PATH="\${PATH//$own/:}"; command -v codex)" || { echo "codex is not installed." >&2; exit 127; }
+exec "$real" -c ${quote(`openai_base_url=${JSON.stringify(baseUrl)}`)} "$@"
+`;
+
+/**
+ * Shell lines around the ones that write auth.json: the old address goes before a new sign-in is there, and the new one
+ * comes after it, so a ChatGPT sign-in never goes to the address of a key.
+ */
+const withCodexAddress = (baseUrl: string | undefined, lines: string[]) =>
+  baseUrl ? [...lines, writes({ [codexWrapperPath]: codexWrapper(baseUrl) })] : [`rm -f ${codexWrapperPath}`, ...lines];
+
 const gitConfigPath = `${root}/gitconfig`;
 const gitCredentialsPath = `${root}/git-credentials`;
 /** The fingerprint of the sign-ins the running T3 server read from the env file when it started. */
@@ -723,11 +741,16 @@ fi
 cd ${checkoutRoot}
 # T3 takes its agents' PATH from the login shell, where a version manager may put a Node first that does not run, such
 # as Node 26 on an image without libatomic. Codex starts with that Node, so the profile then puts this script's first.
+for VMBRIDGE_PROFILE in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do [ ! -f "$VMBRIDGE_PROFILE" ] || break; done
 if ! setsid -w timeout -k 1 10 bash -ilc 'node --version' < /dev/null > /dev/null 2>&1; then
-  for VMBRIDGE_PROFILE in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do [ ! -f "$VMBRIDGE_PROFILE" ] || break; done
   VMBRIDGE_NODE="$(command -v node)"
   VMBRIDGE_LINE="node --version >/dev/null 2>&1 || PATH=\\"\${VMBRIDGE_NODE%/*}:\\$PATH\\" # Added by VM Bridge: agents need a Node that runs"
   # Last, as installers add their own lines at the end.
+  [ "$(tail -n 1 "$VMBRIDGE_PROFILE" 2>/dev/null)" = "$VMBRIDGE_LINE" ] || printf '\\n%s\\n' "$VMBRIDGE_LINE" >> "$VMBRIDGE_PROFILE"
+fi
+# The same for an image's own Codex, which would skip the address VM Bridge's sends it to.
+if [ -f ${codexWrapperPath} ] && [ "$(setsid -w timeout -k 1 10 bash -ilc 'command -v codex' < /dev/null 2> /dev/null | tail -n 1)" != ${codexWrapperPath} ]; then
+  VMBRIDGE_LINE='PATH="${root}/github-bin:$PATH" # Added by VM Bridge: its codex comes first'
   [ "$(tail -n 1 "$VMBRIDGE_PROFILE" 2>/dev/null)" = "$VMBRIDGE_LINE" ] || printf '\\n%s\\n' "$VMBRIDGE_LINE" >> "$VMBRIDGE_PROFILE"
 fi
 # In the background, once T3 is up and the server it replaced has ended. Whatever happens to it, T3 starts.
@@ -939,7 +962,7 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
 export async function writeCredentials(box: Box, credentials: VmCredentials, fingerprint: string) {
   const { files, cleanup } = signIns(credentials, fingerprint);
   if (credentials.codexAuthJson) files[codexAuthPath] = credentials.codexAuthJson;
-  await runProgram(box, ["umask 077", put, writes(files), cleanup].join("\n"), "Writing sign-ins");
+  await runProgram(box, ["umask 077", put, ...withCodexAddress(credentials.codexBaseUrl, [writes(files), cleanup])].join("\n"), "Writing sign-ins");
 }
 
 /** Replaces the GitHub App tokens on a VM. Git and gh read them on their next command. */
@@ -1015,8 +1038,9 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     `. ${root}/env`,
     ...(credentials.opencodeApiKey ? [`node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`] : []),
   ];
+  const codexLines: string[] = [];
   if (credentials.codexAuthJson) {
-    lines.push(
+    codexLines.push(
       writes({ [incoming]: credentials.codexAuthJson }),
       // Codex on the VM may have refreshed its tokens while VM Bridge could not reach it, retiring the refresh token VM
       // Bridge holds. Then the VM keeps its file and VM Bridge adopts it. Only that is printed, never the file: a
@@ -1025,6 +1049,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     );
   }
   lines.push(
+    ...withCodexAddress(credentials.codexBaseUrl, codexLines),
     `[ ! -f ${root}/skills.json ] || echo "skills $(base64 < ${root}/skills.json | tr -d '\\n')"`,
     `partial="$(cd ${checkoutRoot} && ls -d */${partialClone} 2>/dev/null | base64 | tr -d '\\n' || true)"; [ -z "$partial" ] || echo "partial $partial"`,
     ...t3Report,
