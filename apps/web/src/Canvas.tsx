@@ -917,7 +917,7 @@ export function NewVm({ overview }: { overview: Overview }) {
           )}
           {create.error && <p className="text-xs text-destructive">{create.error}</p>}
           <div className="flex gap-2">
-            <Button size="sm" disabled={create.busy} onClick={() => make({ provider: chosen.id, size: chosen.autoSize ? undefined : size })}>
+            <Button size="sm" disabled={create.busy} onClick={() => make({ provider: chosen.id, size: hasSizes(chosen) ? size : undefined })}>
               {chosen.existingMachines ? "Start" : "Create"}
             </Button>
             <Button variant="ghost" size="sm" onClick={() => setPicking(false)}>

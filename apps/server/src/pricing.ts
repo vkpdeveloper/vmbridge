@@ -246,8 +246,8 @@ export function asleepDiskOnly(provider: ProviderId) {
 }
 
 /** The provider's sizes, smallest first, with their prices. */
-export const pricedSizes = (provider: ProviderId): PricedSize[] =>
-  providers[provider].sizes.map((size) => ({
+export const pricedSizes = (provider: ProviderId, sizes = providers[provider].sizes): PricedSize[] =>
+  sizes.map((size) => ({
     ...size,
     runningHourly: runningHourly(provider, size),
     asleepHourly: asleepHourly(provider, size),

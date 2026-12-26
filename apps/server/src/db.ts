@@ -717,6 +717,12 @@ export const migrations = [
     WHERE provider = 'aws' AND (reason IS NULL OR reason = 'You asked for this machine.');
   UPDATE OR REPLACE base_snapshots SET size = '2x8' WHERE provider = 'aws' AND size = '4x16';
   `,
+  // Older Instabox bases predate the T3OS default. Keep builders for cleanup and leave Capy's images alone.
+  `
+  INSERT OR IGNORE INTO retired_snapshots (provider, snapshot)
+    SELECT provider, snapshot FROM base_snapshots WHERE provider = 'instabox' AND snapshot IS NOT NULL;
+  UPDATE base_snapshots SET snapshot = NULL, stamp = NULL, created_at = NULL WHERE provider = 'instabox';
+  `,
 ];
 
 /**

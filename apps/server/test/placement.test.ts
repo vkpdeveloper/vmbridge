@@ -56,6 +56,20 @@ describe("where a new VM goes", () => {
     expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "2x4" });
   });
 
+  test("Mini overrides saved and repository sizes only while selected", () => {
+    const { settings, fleet } = setup();
+    settings.set("providers", ["instabox"]);
+    settings.set("defaultProvider", "instabox");
+    settings.set("vmSizes", { instabox: "8x16" });
+    settings.set("repoRules", [{ repo: "acme/api", provider: "instabox", size: "2x4" }]);
+    settings.set("providerOptions", { instabox: { template: "mini" } });
+    expect(fleet.checkCreate("instabox")).toBe("1x2");
+    expect(fleet.placement("https://github.com/acme/api.git").size).toBe("1x2");
+    settings.set("providerOptions", {});
+    expect(fleet.checkCreate("instabox")).toBe("8x16");
+    expect(fleet.placement("https://github.com/acme/api.git").size).toBe("2x4");
+  });
+
   test("a size the provider does not offer is refused", async () => {
     const { fleet } = setup();
     await expect(fleet.create({ provider: "boxd", size: "3x7" })).rejects.toThrow("boxd has no 3x7 size.");

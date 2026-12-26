@@ -597,7 +597,7 @@ npm install -g --prefix ~/.local vercel`}</Block>
               <List
                 items={[
                   <>
-                    <strong>Instabox</strong> is the one we recommend. It uses the agent-browser template.
+                    <strong>Instabox</strong> is the one we recommend. New VMs use T3OS by default. Choose another template in Accounts. Capy keeps the Instabox default.
                   </>,
                   <>
                     <strong>ComputeSDK</strong> reaches 34 providers with one key and one balance. Under ComputeSDK options in Accounts, pick

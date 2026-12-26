@@ -18,7 +18,7 @@ import {
   type VmStart,
   type VmState,
 } from "@vmbridge/contracts";
-import { defaultIdleMinutes, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
+import { defaultIdleMinutes, instaboxMini, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { failureText, isNoCapacity, isTakenBack, type CpuArch, type CreateVm, type SignIn } from "./providers/types.ts";
 import { median } from "./analytics.ts";
 import { repoRunsOnArm } from "./arm.ts";
@@ -616,14 +616,27 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return { vmbridge: this.settings.get("bridgeId").slice(0, 12) };
   }
 
+  /** Mini fixes the machine size. Keep the user's usual size for when they switch back. */
+  machineSizes(provider: ProviderId) {
+    if (provider === "instabox" && this.settings.get("providerOptions").instabox?.template === "mini") {
+      return { sizes: [instaboxMini], defaultSize: instaboxMini.id };
+    }
+    return providers[provider];
+  }
+
+  private hasSize(provider: ProviderId, size: VmSize) {
+    return this.machineSizes(provider).sizes.some((entry) => entry.id === size);
+  }
+
   /** The size new VMs on a provider get unless a repository rule picks another. */
   private defaultSize(provider: ProviderId): VmSize {
-    return (!providers[provider].autoSize && this.settings.get("vmSizes")[provider]) || providers[provider].defaultSize;
+    const { sizes, defaultSize } = this.machineSizes(provider);
+    return (sizes.length > 1 && !providers[provider].autoSize && this.settings.get("vmSizes")[provider]) || defaultSize;
   }
 
   /** The size a repository's rule asks for, where the provider has it and leaves it to the user, else the default. */
   private ruledSize(provider: ProviderId, size: VmSize | null | undefined): VmSize {
-    return size && !providers[provider].autoSize && hasSize(provider, size) ? size : this.defaultSize(provider);
+    return size && !providers[provider].autoSize && this.hasSize(provider, size) ? size : this.defaultSize(provider);
   }
 
   /**
@@ -714,7 +727,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     this.refuse(provider);
     if (!this.settings.get("providers").includes(provider)) throw new Error(`Add ${providers[provider].label} in Accounts first.`);
     if (this.settingUp(provider)) throw new SettingUp(provider);
-    if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
+    if (!this.hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
     const problem = this.cannotKeep(provider, kept);
     if (problem) throw new Error(problem);
     return size;
@@ -2900,7 +2913,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       (provider) =>
         !providers[provider].existingMachines && !this.settingUp(provider) && (!like || isFree(provider) === isFree(like)) && !this.cannotKeep(provider, kept),
     );
-    const ruled = !wish.memoryGb && allowed.some((provider) => hasSize(provider, rule.size ?? "")) ? rule.size : undefined;
+    const ruled = !wish.memoryGb && allowed.some((provider) => this.hasSize(provider, rule.size ?? "")) ? rule.size : undefined;
     if (!wish.at && like && allowed.includes(like) && providers[like].autoSize) return this.exactly({ provider: like, ...this.autoSize(like, project, wish.memoryGb) });
     // Its size as a last choice, below. None that big leaves it out.
     const spare = wish.at ? undefined : allowed.find((provider) => providers[provider].autoSize);
@@ -2920,7 +2933,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     let builds = buildSeconds;
     let router: ProviderId | undefined;
     for (const provider of allowed) {
-      const { sizes } = providers[provider];
+      const { sizes } = this.machineSizes(provider);
       const driver = this.driver(provider);
       if (!driver.market) {
         const size = wanted(provider, sizes);
@@ -2967,7 +2980,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       shares: (vm) => {
         if (!allowed.includes(vm.provider) || (wish.at && vm.machine !== wish.at)) return false;
         if (ruled && !providers[vm.provider].autoSize) return vm.size === ruled;
-        const least = wanted(vm.provider, providers[vm.provider].sizes);
+        const least = wanted(vm.provider, this.machineSizes(vm.provider).sizes);
         return Boolean(least && this.memoryGb(vm) >= Math.max(least.memoryGb, neededGb));
       },
     };

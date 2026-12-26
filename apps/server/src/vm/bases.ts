@@ -210,8 +210,8 @@ export class Bases {
   }
 
   /**
-   * The provider's region changed. Snapshots stay in the region they were made in, so none is used again, and a build
-   * under way in the old one is abandoned: it stops at its next step and deletes whatever it made.
+   * A region or template changed. Snapshots keep the old region and OS, so none is used again. A build
+   * under way stops at its next step and deletes whatever it made.
    */
   move(provider: ProviderId) {
     const own = (key: string) => key.startsWith(`${provider}:`);

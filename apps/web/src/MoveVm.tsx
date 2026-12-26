@@ -107,7 +107,7 @@ function MoveForm({ vm, overview, onClose }: { vm: VmInfo; overview: Overview; o
         <Button variant="outline" onClick={onClose}>
           Cancel
         </Button>
-        <Button disabled={!chosen || action.busy} onClick={() => chosen && void action.run(() => api(`/vms/${vm.id}/move`, { body: { provider: chosen.id, size: chosen.autoSize ? undefined : size } })).then((ok) => ok && onClose())}>
+        <Button disabled={!chosen || action.busy} onClick={() => chosen && void action.run(() => api(`/vms/${vm.id}/move`, { body: { provider: chosen.id, size: hasSizes(chosen) ? size : undefined } })).then((ok) => ok && onClose())}>
           Move
         </Button>
       </DialogFooter>
