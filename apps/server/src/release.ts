@@ -6,7 +6,7 @@ import type { Settings } from "./settings.ts";
 
 export const releaseRepo = "vkpdeveloper/vmbridge";
 
-/** Checked at most this often for the dashboard, since GitHub limits requests without a token to 60 an hour. */
+/** Checked at most this often in the background, since GitHub limits requests without a token to 60 an hour. */
 export const releaseCheckMs = 6 * 60 * 60_000;
 
 type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
@@ -48,25 +48,53 @@ export function checksumFor(sums: string, file: string): string | null {
   return null;
 }
 
-/**
- * The dashboard's update notice: a job that asks GitHub for the latest release at most every releaseCheckMs and saves
- * the answer, and the newer release it found, if any.
- */
-export function releaseCheck(settings: Settings, current: string, fetcher: Fetcher = fetch) {
+/** The public release link redirects to the tag. Checking just the redirect leaves GitHub's API quota for other work. */
+async function dashboardVersion(fetcher: Fetcher) {
+  const releases = `https://github.com/${releaseRepo}/releases/`;
+  const response = await fetcher(releases + "latest", { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(10_000) });
+  const location = response.headers.get("location");
+  if (response.status < 300 || response.status >= 400 || !location) return null;
+  const url = new URL(location, releases).href;
+  const prefix = releases + "tag/";
+  if (!url.startsWith(prefix)) return null;
+  const tag = url.slice(prefix.length);
+  return parse(tag) ? tag.replace(/^v/, "") : null;
+}
+
+export function releaseCheck(settings: Settings, current: string, changed: () => void, fetcher: Fetcher = fetch) {
+  const available = () => {
+    const latest = settings.get("latestRelease")?.version;
+    return latest && isNewer(latest, current) ? latest : null;
+  };
+  const save = (version: string, checkedAt: number) => {
+    const before = available();
+    settings.set("latestRelease", { version, checkedAt });
+    if (available() !== before) changed();
+  };
+  // Tabs can open or regain focus together. Share the check, including when GitHub is unreachable.
+  let nextCheck = 0;
+  const refresh = async () => {
+    if (Date.now() < nextCheck) return;
+    nextCheck = Date.now() + 10_000;
+    const latest = await dashboardVersion(fetcher).catch(() => null);
+    // A redirect can announce a newer release. Only the API can withdraw one or advance its check time.
+    const saved = settings.get("latestRelease");
+    if (latest && isNewer(latest, saved?.version ?? current)) save(latest, saved?.checkedAt ?? 0);
+  };
+  // Keep the menu bar app up to date even when the dashboard is closed.
   const job: Job = {
     name: "release check",
     everyMs: 60 * 60_000,
     run: async () => {
       const saved = settings.get("latestRelease");
       if (saved && Date.now() - saved.checkedAt < releaseCheckMs) return;
-      // Offline or limited by GitHub: the next hourly run tries again.
       const latest = await latestVersion(fetcher).catch(() => null);
-      if (latest) settings.set("latestRelease", { version: latest, checkedAt: Date.now() });
+      if (!latest) return;
+      // Keep a newer version that the dashboard found while this request was in flight.
+      const now = settings.get("latestRelease")?.version;
+      if (now && now !== saved?.version && isNewer(now, latest)) return;
+      save(latest, Date.now());
     },
   };
-  const available = () => {
-    const latest = settings.get("latestRelease")?.version;
-    return latest && isNewer(latest, current) ? latest : null;
-  };
-  return { job, available };
+  return { job, available, refresh };
 }

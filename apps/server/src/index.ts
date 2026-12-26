@@ -264,9 +264,10 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const served = () => ({ hosts: listeners.hosts(), port: listeners.port, fixed: host !== undefined, localNetwork: settings.get("localNetwork"), publicUrl });
   network = new BunNetwork({ served, applyAddresses: () => listeners.apply(), settings, secrets, tunnel: () => tunnel });
   // Only the release binary checks (below): from source, `git pull` updates.
-  const release = releaseCheck(settings, version);
+  const release = releaseCheck(settings, version, () => fleet.emit("changed"));
   const update = {
     available: release.available,
+    check: compiled ? release.refresh : null,
     how: options.installUpdate ? ("dashboard" as const) : ("command" as const),
     install: options.installUpdate ?? null,
   };

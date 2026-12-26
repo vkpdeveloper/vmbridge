@@ -23,9 +23,9 @@ nothing until you set it under the Worker's **Settings**, **Variables and Secret
 ## Updating
 
 Your Worker runs whatever is in your copy of the repository, so a new VM Bridge release reaches it
-only when you put the release there. The dashboard checks for releases every few hours and shows
-**VM Bridge X is available** with a **How to update** button, which gives these commands for that
-version (1.2.0 here):
+only when you put the release there. The dashboard checks when you open it, when you return to it,
+and every 30 seconds while it stays visible. It shows **VM Bridge X is available** with a
+**How to update** button, which gives these commands for that version (1.2.0 here):
 
 ```sh
 git clone https://github.com/YOUR-NAME/YOUR-REPOSITORY.git vmbridge-worker

@@ -17,7 +17,7 @@ afterEach(() => {
   quiet.mockRestore();
 });
 
-function bridge() {
+function bridge(changed = () => {}) {
   const traffic = new Traffic();
   const clients = new Clients(openDatabase(":memory:"));
   const managers = new Set<string>();
@@ -27,7 +27,7 @@ function bridge() {
     managesLinks: (id: string) => managers.has(id),
     descriptor: () => ({ environmentId: "env" }),
     store: { vm: () => undefined },
-    fleet: { emit: () => {} },
+    fleet: { emit: changed },
     attachments: { receive: async () => ({ status: 404 }) },
   } as unknown as Hub;
   const gateway = new T3Gateway(hub, {} as Rpc, clients);
@@ -210,6 +210,35 @@ describe("clients that reach VM Bridge but cannot connect", () => {
 
     gateway.opened(socket(pair("Desk").id));
     expect(gateway.connectTrouble()).toBeNull();
+  });
+
+  test("the dashboard hears when a warning expires even if no more requests arrive", async () => {
+    let changes = 0;
+    const { gateway, get } = bridge(() => changes++);
+    for (let i = 0; i < 5; i++) await get("/.well-known/t3/environment");
+    jest.advanceTimersByTime(31_000);
+    expect(gateway.connectTrouble()).toMatchObject({ reads: 5 });
+    const shown = changes;
+    jest.advanceTimersByTime(10 * 60_000);
+    expect(gateway.connectTrouble()).toBeNull();
+    expect(changes).toBeGreaterThan(shown);
+    gateway.close();
+  });
+
+  test("a continuous failure keeps its start across the rolling window, but a new failure gets a new start", async () => {
+    const { gateway, get } = bridge();
+    const start = Date.now();
+    const read = async (minute: number) => {
+      jest.setSystemTime(start + minute * 60_000);
+      await get("/.well-known/t3/environment");
+    };
+    for (let minute = 0; minute < 15; minute++) await read(minute);
+    expect(gateway.connectTrouble(start + 15 * 60_000)).toEqual({ since: start, reads: 15 });
+
+    // No dashboard needs to be open to see the first warning expire.
+    for (let minute = 25; minute < 30; minute++) await read(minute);
+    expect(gateway.connectTrouble(start + 30 * 60_000)).toEqual({ since: start + 25 * 60_000, reads: 5 });
+    gateway.close();
   });
 
   test("a read followed by a connection, or the dashboard's own test, is not trouble", async () => {

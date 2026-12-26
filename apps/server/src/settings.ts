@@ -79,7 +79,7 @@ export interface SettingValues {
   budget: { monthlyUsd: number | null; stopAtLimit: boolean };
   /** The start of the month T3 last got a budget notice in, so it gets one a month. */
   budgetNoticeMonth: number | null;
-  /** The latest VM Bridge release seen on GitHub, for the dashboard's update notice. Checked every few hours. */
+  /** The latest VM Bridge release seen on GitHub, for the dashboard's update notice. */
   latestRelease: { version: string; checkedAt: number } | null;
   /**
    * The version that last took requests with this database, how many migrations the database had, and when it stopped:
