@@ -100,6 +100,41 @@ describe("agent sign-in profiles", () => {
     expect(auth.list().map((profile) => [profile.id, profile.inUse])).toEqual([[subscription.id, true]]);
   });
 
+  test("a Codex key goes to its proxy, and takes turns with a ChatGPT sign-in", async () => {
+    const { auth } = setup();
+    await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
+    const calls = fakeFetch(() => Response.json({ data: [] }));
+    const proxy = await auth.addToken({ agent: "codex", method: "api-key", name: "Proxy", token: "sk-proxy", baseUrl: "https://proxy.example.com/v1/" });
+    expect(calls.map(({ url, init }) => [url, new Headers(init?.headers).get("authorization")])).toEqual([["https://proxy.example.com/v1/models", "Bearer sk-proxy"]]);
+    expect(proxy).toMatchObject({ method: "api-key", detail: "https://proxy.example.com/v1", inUse: false });
+    expect(JSON.stringify(auth.list())).not.toContain("sk-proxy");
+
+    auth.use(proxy.id);
+    const { codexAuthJson, ...rest } = await auth.vmSecrets();
+    expect(JSON.parse(codexAuthJson!)).toEqual({ auth_mode: "apikey", OPENAI_API_KEY: "sk-proxy" });
+    expect(rest).toEqual({ codexApiKey: "sk-proxy", codexBaseUrl: "https://proxy.example.com/v1" });
+    // The ChatGPT sign-in is due, but not in use: nothing refreshes it, and no VM's file replaces it.
+    expect(auth.codexDue()).toBe(false);
+    expect(await auth.adoptCodex(JSON.stringify(codexFile("acct-1", "from-vm", 10 * day)), "vm-1")).toBe(false);
+    expect(calls).toHaveLength(1);
+
+    auth.remove(proxy.id);
+    fakeFetch(() => Response.json(codexFile("acct-1", "refresh-2", 10 * day).tokens));
+    const back = await auth.vmSecrets();
+    expect(JSON.parse(back.codexAuthJson!).auth_mode).toBe("chatgpt");
+    expect(back).not.toHaveProperty("codexBaseUrl");
+  });
+
+  test("a Codex base URL that VMs cannot reach or that lacks its path is refused", async () => {
+    const { auth } = setup();
+    const add = (baseUrl: string) => auth.addToken({ agent: "codex", method: "api-key", name: "", token: "key", baseUrl });
+    const calls = fakeFetch(() => new Response(null, { status: 404 }));
+    for (const host of ["localhost", "127.0.0.1", "[::1]"]) await expect(add(`http://${host}:8317/v1`)).rejects.toThrow("VMs cannot reach");
+    expect(calls).toEqual([]);
+    await expect(add("https://proxy.example.com")).rejects.toThrow("/v1");
+    expect(auth.list()).toEqual([]);
+  });
+
   test("works with numeric setTimeout handles without unref (Workers)", async () => {
     const { auth } = setup();
     const delays: number[] = [];

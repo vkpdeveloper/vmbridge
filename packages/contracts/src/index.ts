@@ -890,7 +890,8 @@ export type LaunchKind = (typeof launchKinds)[number];
 
 /**
  * How a profile signs its agent in. `chatgpt`: Codex device sign-in. `setup-token`: `claude setup-token`.
- * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL. `api-key`: OpenCode key.
+ * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL. `api-key`: OpenCode key, or
+ * one for Codex, optionally sent to an OpenAI-compatible base URL.
  */
 export type AgentAuthMethod = "chatgpt" | "setup-token" | "auth-token" | "api-key";
 
@@ -900,7 +901,7 @@ export interface AgentProfile {
   agent: AgentKind;
   method: AgentAuthMethod;
   name: string;
-  /** The ChatGPT account email, or the base URL an Anthropic token goes to. */
+  /** The ChatGPT account email, or the base URL a Claude token or Codex key goes to. */
   detail: string | null;
   createdAt: number;
   inUse: boolean;

@@ -3940,12 +3940,13 @@ describe("limited internet access", () => {
     return { ...context, asked, provider };
   }
 
-  test("its VMs are made with the usual hosts, its own and the Claude service in use, and belong to it alone", async () => {
+  test("its VMs are made with the usual hosts, its own and the Claude and Codex services in use, and belong to it alone", async () => {
     const { store, fleet, asked, signIns } = limited();
     signIns.anthropicBaseUrl = "https://claude.internal.example.org/v1";
+    signIns.codexBaseUrl = "https://codex.internal.example.org/v1";
     const own = await fleet.place("p1");
     expect(asked).toHaveLength(1);
-    for (const host of ["github.com", "registry.npmjs.org", "*.anthropic.com", "*.openai.com", "opencode.ai", "api.example.com", "claude.internal.example.org"]) {
+    for (const host of ["github.com", "registry.npmjs.org", "*.anthropic.com", "*.openai.com", "opencode.ai", "api.example.com", "claude.internal.example.org", "codex.internal.example.org"]) {
       expect(asked[0]).toContain(host);
     }
     expect(store.vm(own)?.own).toEqual({ repo: "acme/app", internet: { hosts: asked[0]!, added: ["api.example.com"] } });
@@ -5858,6 +5859,28 @@ describe("sign-in changes", () => {
     expect(files[codexPath]).toBe("renewed");
     await fleet.syncCodexAuth();
     expect(writes()).toBe(1);
+  });
+
+  test("a ChatGPT sign-in is not written alone to a VM whose Codex still goes to a key's address", async () => {
+    const { fleet, hub, files, signIns, box } = idleFleet();
+    const codexPath = "/workspace/.vmbridge/codex/auth.json";
+    const wrapper = "/workspace/.vmbridge/github-bin/codex";
+    Object.assign(signIns, { codexAuthJson: "key", codexApiKey: "key", codexBaseUrl: "https://proxy.example/v1" });
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    expect(files[wrapper]).toContain("https://proxy.example/v1");
+
+    // The provider does not answer as the user switches.
+    const run = box.run;
+    box.run = (() => Promise.reject(new Error("The provider did not answer."))) as unknown as Box["run"];
+    Object.assign(signIns, { codexAuthJson: "chatgpt", codexSignIn: "a", codexApiKey: undefined, codexBaseUrl: undefined });
+    await hub.credentialsChanged();
+    box.run = run;
+    await fleet.syncCodexAuth();
+    expect(files[codexPath]).toBe("key");
+
+    await fleet.shareCredentials(true);
+    expect([files[codexPath], files[wrapper]]).toEqual(["chatgpt", undefined]);
   });
 
   test("after VM Bridge restarts, an idle VM with older sign-ins restarts T3 before it is used", async () => {

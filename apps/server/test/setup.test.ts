@@ -645,6 +645,30 @@ exec /bin/mv "$@"
     expect(readdirSync(vmFile("codex"))).toEqual(["auth.json"]);
   });
 
+  test("Codex goes to the address of its key, and the address is gone before a ChatGPT sign-in is there", async () => {
+    // Codex as a program starts it: what it is told, and the sign-in it finds.
+    writeFileSync(join(dir, "bin", "codex"), `#!/bin/sh\nprintf '%s|' "$@"; cat "${vmFile("codex/auth.json")}" 2>/dev/null; exit 0\n`);
+    const start = () => Bun.spawnSync(["bash", "-c", `. ${vmFile("env")}; codex app-server`], { env }).stdout.toString();
+    const chatgpt = { codexAuthJson: '{"chatgpt":1}', codexSignIn: "a" };
+    const key = { codexAuthJson: '{"key":1}', codexApiKey: "key", codexBaseUrl: "https://proxy.example/v1?a='b'" };
+    const proxied = `-c|openai_base_url="https://proxy.example/v1?a='b'"|app-server|{"key":1}`;
+
+    await prepareVm(box, "1.0.0", key, "fingerprint");
+    expect(start()).toBe(proxied);
+    await prepareVm(box, "1.0.0", chatgpt, "fingerprint");
+    expect(start()).toBe('app-server|{"chatgpt":1}');
+    await writeCredentials(box, key, "fingerprint");
+    expect(start()).toBe(proxied);
+    await writeCredentials(box, chatgpt, "fingerprint");
+    expect(start()).toBe('app-server|{"chatgpt":1}');
+
+    // Never the ChatGPT sign-in with the proxy's address, however far a write gets.
+    const order = (stdin = "") => [stdin.indexOf("github-bin/codex"), stdin.search(/codex\/auth\.json/)];
+    const [, , toKey, toChatgpt] = runs.filter(({ stdin }) => stdin).map(({ stdin }) => order(stdin));
+    expect(toKey![0]).toBeGreaterThan(toKey![1]!);
+    expect(toChatgpt![0]).toBeLessThan(toChatgpt![1]!);
+  });
+
   test("npm's cache for VM Bridge's installs is its own, and goes once they are done", async () => {
     // An npm that fills the cache it is told to use, as the real one does.
     const npm = readFileSync(join(dir, "bin", "npm"), "utf8");

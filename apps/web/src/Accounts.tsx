@@ -1192,10 +1192,40 @@ export function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean
   );
 }
 
+function MethodPicker<Id extends string>({ agent, methods, value, onChange }: {
+  agent: AgentKind;
+  methods: readonly { id: Id; title: string; description: string }[];
+  value: Id;
+  onChange: (value: Id) => void;
+}) {
+  return (
+    <RadioGroup value={value} onValueChange={(next) => onChange(next as Id)} className="grid gap-2 sm:grid-cols-2">
+      {methods.map((entry) => (
+        <FieldLabel key={entry.id} htmlFor={`${agent}-${entry.id}`}>
+          <Field orientation="horizontal">
+            <FieldContent>
+              <FieldTitle>{entry.title}</FieldTitle>
+              <FieldDescription>{entry.description}</FieldDescription>
+            </FieldContent>
+            <RadioGroupItem value={entry.id} id={`${agent}-${entry.id}`} />
+          </Field>
+        </FieldLabel>
+      ))}
+    </RadioGroup>
+  );
+}
+
 export function CodexForm({ onDone, onCancel, replaces }: FormProps) {
+  const [method, setMethod] = useState<"sign-in" | "api-key">("sign-in");
   const [name, setName] = useState("");
+  const [token, setToken] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
   const [login, setLogin] = useState<CodexLogin | null>(null);
   const action = useAction();
+  const methods = [
+    { id: "sign-in", title: "ChatGPT account", description: "Sign in on openai.com" },
+    { id: "api-key", title: "API key", description: "For a proxy or an OpenAI-compatible API" },
+  ] as const;
 
   // The server finishes the sign-in on its own once the code is approved; this only watches it.
   useEffect(() => {
@@ -1257,12 +1287,45 @@ export function CodexForm({ onDone, onCancel, replaces }: FormProps) {
       className="flex flex-col gap-6"
       onSubmit={(event) => {
         event.preventDefault();
-        void action.run(async () => setLogin(await api<CodexLogin>("/codex-login", { body: { name: name.trim(), replaces } })));
+        if (method === "sign-in") {
+          void action.run(async () => setLogin(await api<CodexLogin>("/codex-login", { body: { name: name.trim(), replaces } })));
+          return;
+        }
+        const body = { agent: "codex", method, name: name.trim(), token, baseUrl: baseUrl.trim() || null };
+        void action.run(() => api("/agents", { body })).then((ok) => {
+          if (!ok) return;
+          toast.success(savedToast);
+          onDone();
+        });
       }}
     >
-      {!replaces && <NameField id="codex-name" value={name} onChange={setName} />}
+      {!replaces && (
+        <>
+          <MethodPicker agent="codex" methods={methods} value={method} onChange={setMethod} />
+          <FieldGroup>
+            <NameField id="codex-name" value={name} onChange={setName} />
+            {method === "api-key" && (
+              <>
+                <Field data-invalid={Boolean(action.error)}>
+                  <FieldLabel htmlFor="codex-key">API key</FieldLabel>
+                  <Input id="codex-key" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="codex-base-url">Base URL</FieldLabel>
+                  <Input id="codex-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.openai.com/v1" autoComplete="off" />
+                </Field>
+              </>
+            )}
+          </FieldGroup>
+        </>
+      )}
       {action.error && <FieldError>{action.error}</FieldError>}
-      <FormButtons busy={action.busy} label="Sign in with ChatGPT" onCancel={onCancel} />
+      <FormButtons
+        busy={action.busy}
+        disabled={method === "api-key" && !token.trim()}
+        label={method === "sign-in" ? "Sign in with ChatGPT" : "Check and save"}
+        onCancel={onCancel}
+      />
     </form>
   );
 }
@@ -1354,19 +1417,7 @@ export function ClaudeForm({ onDone, onCancel, replaces }: FormProps) {
     >
       {!replaces && (
         <>
-          <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
-            {methods.map((entry) => (
-              <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
-                <Field orientation="horizontal">
-                  <FieldContent>
-                    <FieldTitle>{entry.title}</FieldTitle>
-                    <FieldDescription>{entry.description}</FieldDescription>
-                  </FieldContent>
-                  <RadioGroupItem value={entry.id} id={`claude-${entry.id}`} />
-                </Field>
-              </FieldLabel>
-            ))}
-          </RadioGroup>
+          <MethodPicker agent="claude" methods={methods} value={method} onChange={setMethod} />
           <FieldGroup>
             <NameField id="claude-name" value={name} onChange={setName} />
             {method === "auth-token" && (
