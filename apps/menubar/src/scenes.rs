@@ -29,6 +29,11 @@ pub const ALL: &[Scene] = &[
         let text = "It holds vmbridge, atlas. Its disk and any work that is not pushed are lost.".into();
         state.confirm = Some(Confirm { title: "Delete quiet-fern?".into(), text, action: "Delete", call });
     }),
+    ("capy", |state| {
+        live(state);
+        state.servers[0].notices.clear();
+        state.servers[0].overview.as_mut().expect("just set").vms.truncate(1);
+    }),
     ("servers", |state| {
         live(state);
         state.servers.push(Server::new("https://vmbridge.vaibhav.workers.dev".into()));

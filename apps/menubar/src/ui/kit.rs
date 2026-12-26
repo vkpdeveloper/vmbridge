@@ -274,6 +274,11 @@ pub fn logo(state: &State, name: &str, size: f32) -> El {
     }
 }
 
+/// A logo without its tile.
+pub fn mark(state: &State, name: &str, size: f32) -> Option<El> {
+    state.logos.get(name).map(|image| picture(image, size))
+}
+
 /// An agent's logo without its tile, or its initial when it has none.
 fn agent(state: &State, agent: &SessionAgent, size: f32) -> El {
     match agent.kind.as_deref().and_then(|kind| state.logos.get(kind)) {

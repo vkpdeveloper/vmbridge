@@ -1,6 +1,6 @@
 import { Boxd, NotFoundError, type Proxy } from "@boxd-sh/sdk";
 import { Boxd as BoxdWeb } from "@boxd-sh/sdk/web";
-import { SandboxError } from "@opencoredev/sandbox-sdk";
+import { connectSandbox, SandboxError } from "@opencoredev/sandbox-sdk";
 import { boxd } from "@opencoredev/sandbox-sdk/boxd";
 import { freestyle } from "@opencoredev/sandbox-sdk/freestyle";
 import { instabox } from "@opencoredev/sandbox-sdk/instabox";
@@ -245,9 +245,10 @@ const instaboxProvider: ProviderDefinition = {
   open(config) {
     const apiKey = required(config, "apiKey", "Instabox API key");
     const patient = sdkDriver({ id: "instabox", provider: instabox({ apiKey, operationTimeoutMs: instaboxSnapshotMs }), sleep: "pause" });
+    const provider = instabox({ apiKey });
     const driver = sdkDriver({
       id: "instabox",
-      provider: instabox({ apiKey }),
+      provider,
       sleep: "pause",
       // Instabox allows 5 to 30 minutes. Use the longest as a safety net behind VM Bridge's own sleep.
       create: { idleTimeoutMs: minutes(30) },
@@ -259,6 +260,12 @@ const instaboxProvider: ProviderDefinition = {
           throw instaboxError(error);
         }),
       snapshot: async (box) => patient.snapshot!(await patient.connect(box.id)),
+      // An agent that waits on a model uses too little of the CPU to count as busy, so without this lease Instabox
+      // suspends it after the 30 minutes above. A lease only holds off that, not a sleep VM Bridge asks for.
+      async keepAlive({ id }) {
+        const { native } = await connectSandbox(provider, id, { recoverSecrets: false });
+        await native.request({ method: "PUT", path: `/v1/machines/${id}/activity-leases/vmbridge`, body: { ttlSeconds: 300 } });
+      },
     };
   },
 };

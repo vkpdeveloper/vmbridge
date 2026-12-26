@@ -45,7 +45,7 @@ export const refused = (error: unknown) =>
   Response.json({ error: message(error) }, { status: error instanceof BadRequest ? 400 : error instanceof NoSuchVm ? 404 : 409 });
 
 /**
- * `/api/vmbridge/vms`: GET lists the VMs, POST makes one. `/api/vmbridge/vms/<name or ID>`: GET shows it with what runs
+ * `/api/vmbridge/vms`: GET lists the VMs and Capy's, POST makes one. `/api/vmbridge/vms/<name or ID>`: GET shows it with what runs
  * on it, DELETE deletes it, POST to `/wake` and `/sleep`. With `?force=1`, sleep and delete go ahead while something runs.
  * What takes a while answers in JSON lines (see `VmActionEvent`), once nothing speaks against starting it.
  */
@@ -70,7 +70,7 @@ export function vmRoutes(deps: Deps) {
     const { method } = request;
     const { pathname, searchParams } = new URL(request.url);
     if (pathname === vmsPath) {
-      if (method === "GET") return Response.json({ vms: listed() });
+      if (method === "GET") return Response.json({ vms: listed(), capy: overview().capy?.sandboxes ?? [] });
       if (method !== "POST") return new Response("Method Not Allowed", { status: 405 });
       const choice = vmChoice(await body(request));
       return jsonLines<VmActionEvent>(request, async (send) => {

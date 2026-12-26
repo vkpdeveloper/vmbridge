@@ -318,6 +318,35 @@ export interface CloudflareInfo {
   port: number | null;
 }
 
+/** A VM that Capy (https://capy.ai) runs a cloud thread in. */
+export interface CapySandbox {
+  /** Capy's ID. */
+  id: string;
+  name: string;
+  provider: ProviderId;
+  providerLabel: string;
+  sizeLabel: string;
+  cost: VmCost;
+  /** "deleting": Capy no longer needs it, or was disconnected, and the provider has not deleted it yet. */
+  state: "running" | "asleep" | "deleting";
+  /** Capy's ID of the dock it came through. Capy sends no name. Null: Capy has not said it yet. */
+  dock: string | null;
+  createdAt: number;
+}
+
+export interface CapyInfo {
+  /** A dock token is saved. */
+  connected: boolean;
+  /** Where new sandboxes go. */
+  provider: ProviderId | null;
+  /** Providers Capy sandboxes can run on. */
+  canUse: { id: ProviderId; label: string; added: boolean }[];
+  /** Of Capy's connector, which VM Bridge downloads and runs. */
+  state: "off" | "installing" | "starting" | "running" | "failed";
+  error: string | null;
+  sandboxes: CapySandbox[];
+}
+
 /** VM Bridge running with Bun on the user's machine. */
 export interface NetworkInfo {
   platform: "bun";
@@ -956,6 +985,8 @@ export interface Overview {
   password: { minLength: number; short: boolean };
   budget: BudgetStatus;
   notifications: NotificationAddress | null;
+  /** Null where VM Bridge cannot run Capy's connector, on Cloudflare Workers. */
+  capy: CapyInfo | null;
 }
 
 export const notificationKinds = ["ntfy", "slack", "webhook"] as const;
@@ -1183,6 +1214,8 @@ export interface TrafficEvent {
   vmId?: string;
   /** The VM's name then, for once it is deleted. Not on requests. */
   vmName?: string;
+  /** Capy asked for this, for its sandbox with this ID. */
+  capyId?: string;
   provider?: ProviderId;
   status?: "ok" | "error";
   /** Why it failed, or why a device's connection ended. */

@@ -7,7 +7,7 @@ use super::kit::{self, BODY, Look, MONO, SMALL, STRONG, TITLE, button, glyph, ic
 use super::moves;
 use super::sessions::session_row;
 use crate::format::{ago, count, gigabytes, list as listed, money};
-use crate::model::{Gpu, Overview, Project, Stats, Traffic, Vm, VmState};
+use crate::model::{CapySandbox, CapyState, Gpu, Overview, Project, Stats, Traffic, Vm, VmState};
 use crate::state::{Call, Confirm, Menu, State};
 
 pub fn create(provider: Option<&str>) -> Call {
@@ -15,8 +15,11 @@ pub fn create(provider: Option<&str>) -> Call {
 }
 
 pub fn list(state: &State, overview: &Overview, now: i64) -> El {
-    let awake = overview.vms.iter().filter(|vm| vm.state.awake()).count();
-    let summary = if overview.vms.is_empty() { "No VMs".into() } else { format!("{awake} of {} awake", count(overview.vms.len(), "VM")) };
+    let sandboxes = overview.sandboxes();
+    let awake = overview.vms.iter().filter(|vm| vm.state.awake()).count()
+        + sandboxes.iter().filter(|sandbox| sandbox.state == CapyState::Running).count();
+    let total = overview.vms.len() + sandboxes.len();
+    let summary = if total == 0 { "No VMs".into() } else { format!("{awake} of {} awake", count(total, "VM")) };
     let spent = row()
         .child(moves::rolling(
             "spent",
@@ -32,16 +35,60 @@ pub fn list(state: &State, overview: &Overview, now: i64) -> El {
     });
     let head =
         row().items_center().child(col().gap(1.0).child(say(summary, STRONG, kit::foreground())).child(spent)).child(spacer()).child(new);
-    if overview.vms.is_empty() {
+    if total == 0 {
         return col().gap(12.0).child(head).child(kit::empty("VMs appear when work starts"));
     }
     let mut vms: Vec<&Vm> = overview.vms.iter().collect();
     vms.sort_by_key(|vm| (rank(vm), std::cmp::Reverse(vm.last_activity_at)));
-    col().gap(12.0).child(head).child(
-        col()
-            .gap(8.0)
-            .children(vms.into_iter().enumerate().map(|(index, vm)| moves::arrive(card(state, overview, vm, now), index, state.came))),
-    )
+    let mut cards: Vec<(u8, El)> = vms.into_iter().map(|vm| (rank(vm), card(state, overview, vm, now))).collect();
+    cards.extend(sandboxes.iter().map(|sandbox| (if sandbox.state == CapyState::Running { 1 } else { 4 }, capy_card(state, sandbox))));
+    cards.sort_by_key(|(rank, _)| *rank);
+    col()
+        .gap(12.0)
+        .child(head)
+        .child(col().gap(8.0).children(cards.into_iter().enumerate().map(|(index, (_, card))| moves::arrive(card, index, state.came))))
+}
+
+/// A VM Capy runs a thread in. Capy alone puts it to sleep and deletes it, so it opens nothing.
+fn capy_card(state: &State, sandbox: &CapySandbox) -> El {
+    let (label, dot, color) = match sandbox.state {
+        CapyState::Running => ("Running", kit::success(), kit::success()),
+        CapyState::Asleep => ("Asleep", kit::faint(), kit::muted_text()),
+        CapyState::Deleting => ("Deleting", kit::faint(), kit::muted_text()),
+    };
+    let names = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(say(&*sandbox.name, STRONG, kit::foreground()).truncate())
+        .child(say(&*sandbox.size_label, SMALL, kit::muted_text()).truncate());
+    let managed = row()
+        .px(14.0)
+        .pb(12.0)
+        .gap(8.0)
+        .items_center()
+        .children(kit::mark(state, "capy", 16.0))
+        .child(say("Managed by Capy", BODY, kit::muted_text()))
+        .child(spacer())
+        .children(sandbox.dock.as_ref().map(|dock| say(&**dock, MONO, kit::faint()).min_w(0.0).truncate()));
+    let status = row()
+        .px(14.0)
+        .py(10.0)
+        .gap(8.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
+        .child(kit::dot(dot))
+        .child(moves::swap(&format!("state-{}", sandbox.id), label, BODY, color));
+    col()
+        .key(format!("capy-{}", sandbox.id))
+        .radius(12.0)
+        .fill(kit::card())
+        .border(1.0, kit::line())
+        .opacity(if sandbox.state == CapyState::Running { 1.0 } else { 0.6 })
+        .opacity_motion(rune::tok::motion::DRIFT)
+        .child(row().px(14.0).pt(14.0).pb(12.0).gap(12.0).items_center().child(kit::logo(state, &sandbox.provider, 36.0)).child(names))
+        .child(managed)
+        .child(status)
 }
 
 /// What runs or needs a look comes first.
