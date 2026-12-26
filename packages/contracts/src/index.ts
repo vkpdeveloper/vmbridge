@@ -26,7 +26,7 @@ export interface VmShape {
   diskGb?: number;
 }
 
-export const machineNameMaxLength = 40;
+export const machineNameMaxLength = 64;
 export const vmNameMaxLength = 60;
 
 /** How long the dashboard offers to undo removing an environment variable. */
@@ -35,6 +35,10 @@ export const envUndoMs = 10_000;
 /** T3's agent feedback modes: whether agents may show a card offering to send a report to the T3 team. */
 export const agentFeedbackModes = ["off", "on-request", "auto"] as const;
 export type AgentFeedbackMode = (typeof agentFeedbackModes)[number];
+
+/** What agents may do on the user's other VMs: nothing, or one of T3's access levels for a linked environment. */
+export const fleetAccessLevels = ["off", "read-only", "approval-required", "auto-accept-edits", "auto", "full-access"] as const;
+export type FleetAccess = (typeof fleetAccessLevels)[number];
 
 export interface ProviderField {
   key: string;
@@ -71,11 +75,17 @@ export interface ProviderLimit {
 /** What the dashboard's button asks a provider to raise that limit to: sixteen of AWS's usual VMs. */
 export const raisedLimitVcpus = 64;
 
+/** What deleting a VM loses. The dashboard and `vb rm` ask with these words. A VM Bridge from before workflows names none. */
+export function deleteLoss(workflows: string[] = []) {
+  const names = new Intl.ListFormat("en", { type: "conjunction" }).format(workflows);
+  return `${workflows.length > 0 ? `Its T3 workflows (${names}), its` : "Its"} disk and any work that is not pushed are lost.`;
+}
+
 /** What releasing a VM on a machine the user already has does to it. The dashboard and `vb rm` ask with these words. */
 export function releaseWarning(several = false) {
   return several
-    ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
-    : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
+    ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads and workflows, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
+    : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads and workflows, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
 }
 
 /** How a provider keeps a VM between bursts of work. */
@@ -536,6 +546,8 @@ export interface VmInfo {
   sessions: VmSession[];
   /** From the last time the VM's OpenCode answered, which stays while the VM sleeps. */
   openCodeSessions: VmOpenCodeSession[];
+  /** The names of T3's workflows on this VM only, which go with it. */
+  workflows: string[];
   t3Version: string | null;
   /** T3 on the VM has not started with the current sign-ins and environment variables yet. */
   updatePending: boolean;
@@ -890,6 +902,8 @@ export interface BridgeSettings {
   t3Version: string | null;
   /** Set in T3 on every VM. */
   agentFeedback: AgentFeedbackMode;
+  /** What agents on one VM may do on the others. Null where VM Bridge cannot link VMs, as on Cloudflare. */
+  fleetAccess: FleetAccess | null;
 }
 
 /** A newer VM Bridge release. Only the release binary and a Worker check, so it is null when run from source. */

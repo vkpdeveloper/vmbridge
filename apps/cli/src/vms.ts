@@ -1,7 +1,7 @@
 // `vmbridge ls`, `new`, `wake`, `sleep` and `rm`: the VMs, for people and scripts. Only what a command answers goes to
 // stdout. Progress, questions and errors go to stderr.
 import { createInterface } from "node:readline/promises";
-import { releaseWarning, type DeviceVm, type VmActionEvent, type VmState } from "@vmbridge/contracts";
+import { deleteLoss, releaseWarning, type DeviceVm, type VmActionEvent, type VmState } from "@vmbridge/contracts";
 import { jsonLines } from "./json-lines.ts";
 import { ask, Refused } from "./sign-in.ts";
 
@@ -138,7 +138,7 @@ export async function removeVm(names: string[], options: VmOptions) {
 async function confirmed(vm: DeviceVm) {
   const what = vm.existingMachine
     ? releaseWarning()
-    : `${vm.projects.length ? `It holds ${list(vm.projects.map(({ title }) => title))}. ` : ""}Its disk and any work that is not pushed are lost.`;
+    : `${vm.projects.length ? `It holds ${list(vm.projects.map(({ title }) => title))}. ` : ""}${deleteLoss(vm.workflows)}`;
   const question = createInterface({ input: process.stdin, output: process.stderr });
   // Ctrl+C and Ctrl+D close it without an answer, and without ending the line.
   const closed = new Promise<null>((resolve) => question.once("close", () => resolve(null)));

@@ -666,6 +666,18 @@ export const migrations = [
   ALTER TABLE vms ADD COLUMN arch TEXT NOT NULL DEFAULT 'x86_64';
   ALTER TABLE vm_events ADD COLUMN zone TEXT;
   `,
+  // What each VM's T3 last said of its workflows, for while it sleeps (see gateway/workflows.ts): `state` has the list and
+  // the files, and `run:<ID>` one run. `data` is JSON in parts, each sealed with the context `workflow:<vm_id>:<name>:<seq>`.
+  `
+  CREATE TABLE IF NOT EXISTS workflow_copies (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    stamp TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (vm_id, name, seq)
+  );
+  `,
 ];
 
 /**

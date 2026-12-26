@@ -17,6 +17,7 @@ const relayed = {
   threadForceStop: "any",
   sideChats: "any",
   freshContext: "any",
+  threadGroups: "any",
 } as const;
 
 type Relayed = keyof typeof relayed;
@@ -28,9 +29,10 @@ const unsupported: Record<Relayed, string> = {
   threadForceStop: "This thread's VM runs a T3 release without Force stop.",
   sideChats: "This thread's VM runs a T3 release without side chats.",
   freshContext: "This thread's VM runs a T3 release that cannot start a fresh context.",
+  threadGroups: "This thread's VM runs a T3 release without thread groups.",
 };
 
-const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads"] as const;
+const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads", "deleteOldToolCalls", "projectSettingsOverrides", "projectProviderInstanceOverrides", "storageCleanup", "storageCleanupRun", "projectWorktreeCleanup", "settledWorktreeCleanup", "agentFeedback"] as const;
 type Capability = Relayed | (typeof fleetWide)[number];
 
 const serves = (config: ServerConfig | undefined, capability: Capability) => (config?.environment?.capabilities as Wire | undefined)?.[capability] === true;
@@ -58,6 +60,7 @@ function needed(tag: string, payload: Wire): Relayed | undefined {
   if (tag !== "orchestration.dispatchCommand") return undefined;
   if (payload.type === "thread.fork" && payload.sideChat === true) return "sideChats";
   if (payload.type === "message.dispatch" && payload.freshContext === true) return "freshContext";
+  if (payload.type === "thread.group.set") return "threadGroups";
   return undefined;
 }
 

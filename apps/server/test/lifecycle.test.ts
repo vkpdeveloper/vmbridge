@@ -5239,6 +5239,21 @@ describe("idle sleep", () => {
     expect(store.projection<Projection>("same", vm.id)).toEqual(old);
   });
 
+  test("replaces the copy of a thread whose old tool calls T3 deleted, which moves its item count but not its time", async () => {
+    const { fleet, hub, store, t3 } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const row = (itemCount: number) => ({ id: "t1", status: "idle", updatedAt: "2026-01-02", itemCount });
+    const projection = (...items: string[]) => ({ thread: { id: "t1" }, updatedAt: "2026-01-02", visibleTurnItems: items.map((sourceItemId) => ({ sourceItemId })) });
+    store.setThreadVm("t1", vm.id);
+    store.saveProjection("t1", vm.id, "2026-01-02", threadStamp(row(2)), projection("command", "answer"));
+    t3.state.shell = { threads: [row(1)] };
+    t3.state.thread = async () => Response.json({ snapshotSequence: 9, projection: projection("answer") });
+
+    await hub.sweep(later());
+    expect(store.projection<Projection>("t1", vm.id)).toEqual(projection("answer"));
+  });
+
   test("a save that fails or never answers keeps the thread's last copy and does not keep the VM awake", async () => {
     const { fleet, hub, store, t3, events } = idleFleet();
     hub.sleepSaveMs = 100;
@@ -6751,6 +6766,21 @@ describe("what agents can look up about their VM", () => {
     store.db.run("UPDATE vms SET provider = 'ssh', size = 'machine' WHERE id = ?", vm.id);
     await facts.refresh();
     expect(JSON.parse(files[path]!)).toMatchObject({ provider: "SSH", usersOwnMachine: true, sleepsAfterIdleMinutes: 30 });
+  });
+
+  test("names the environment of the other VMs only while the user lets agents reach them", async () => {
+    const { fleet, store, files } = setup();
+    let reach: string | undefined;
+    const facts = new VmFacts(store, { status: () => ({ monthlyUsd: null, spent: { amount: 0 } }) as BudgetStatus }, fleet, () => reach);
+    await fleet.ensure((await fleet.create()).id);
+    await until(() => files[path] !== undefined);
+    expect(files[path]).not.toContain("otherVms");
+    reach = "bridge-id";
+    await facts.refresh();
+    expect(JSON.parse(files[path]!)).toMatchObject({ otherVms: "bridge-id" });
+    reach = undefined;
+    await facts.refresh();
+    expect(files[path]).not.toContain("otherVms");
   });
 
   test("is tried again after a write that failed", async () => {

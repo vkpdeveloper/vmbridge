@@ -159,3 +159,10 @@ test("picking VMs is off until it is turned on", async () => {
   expect(await put("/settings", {})).toMatchObject({ body: { pickVms: false } });
   expect(await put("/settings", { pickVms: true })).toMatchObject({ status: 200, body: { pickVms: true } });
 });
+
+test("agents' access to the other VMs is off until it is set to one of T3's levels", async () => {
+  expect((await put("/settings", { fleetAccess: "everything" })).status).toBe(400);
+  expect(await put("/settings", { machineName: "Desk" })).toMatchObject({ status: 200, body: { fleetAccess: "off" } });
+  expect(await put("/settings", { fleetAccess: "read-only" })).toMatchObject({ status: 200, body: { fleetAccess: "read-only" } });
+  expect(await put("/settings", { fleetAccess: "off" })).toMatchObject({ status: 200, body: { fleetAccess: "off" } });
+});

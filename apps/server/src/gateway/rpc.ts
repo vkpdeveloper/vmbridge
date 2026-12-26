@@ -9,15 +9,20 @@ import { McpGateway } from "./mcp-gateway.ts";
 import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
+import { reportActivity } from "./client-activity.ts";
 import type { Clones } from "./clones.ts";
 import { DeviceFence, isLimited, NotAllowed } from "./device-access.ts";
+import { Diagnostics } from "./diagnostics.ts";
 import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
 import { shellChanges } from "./shell-changes.ts";
+import { draftKeyFolder } from "./draft-keys.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
+import { mergeReports, vmEntry } from "./storage-cleanup.ts";
 import type { Terminals } from "./terminals.ts";
+import { refusedGroupChange } from "./thread-groups.ts";
 import { bridgeScopes, type Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
@@ -28,6 +33,7 @@ import { PreviewTabs, type Visit } from "./preview-tabs.ts";
 import { tunnelScope } from "./preview.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
 import { str, threadsOf, type Projection, type Row, type Shell, type Wire } from "./types.ts";
+import { workflowHandlers } from "./workflows.ts";
 
 /** One connected T3 client socket. */
 export interface RpcClient {
@@ -139,7 +145,7 @@ interface IssueList {
  * Requests T3 clients may forward to a VM. Anything else is refused rather than guessed at.
  */
 const forwardable =
-  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|issues\.|server\.(getProvider|refreshProvider)|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
+  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|issues\.|server\.(getProvider|refreshProvider)|threads\.moveWorkspace$|secrets\.storePasted$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
 /**
  * Reads for one pull request's page. Opening it is as deliberate as opening a thread, so these wake the project's
  * VM, which reads the host for them, instead of failing while it sleeps.
@@ -197,6 +203,7 @@ const intentionalWrites = new Set([
   "issues.setState",
   "issues.react",
   "vcs.init",
+  "secrets.storePasted",
 ]);
 /** The most of a finished command's output T3 sends, from the end, as `CommandOutputHub` does. */
 const commandOutputChars = 256 * 1024;
@@ -278,18 +285,21 @@ export class Rpc {
     const mcp = new McpGateway(hub);
     this.local = {
       "server.probe": (call) => this.reply(call, {}),
-      // A void answer is `null` in Effect's JSON; `undefined` would drop the `value` key the client requires.
-      "server.reportClientActivity": (call) => this.reply(call, null),
+      "server.reportClientActivity": (call) => {
+        reportActivity(hub, call.payload);
+        // A void answer is `null` in Effect's JSON; `undefined` would drop the `value` key the client requires.
+        this.reply(call, null);
+      },
       "server.getConfig": (call) => this.reply(call, this.config()),
       "server.getSettings": (call) => this.reply(call, this.config().settings),
       "server.discoverSourceControl": (call) => this.reply(call, this.sourceControl()),
-      "server.updateSettings": (call) => {
+      "server.updateSettings": async (call) => {
         try {
           const { providerInstanceMutation, patch } = call.payload;
-          if (!providerInstanceMutation && patch && typeof patch === "object" && ("mcpServers" in patch || "removeProjectMcpServer" in patch)) {
-            return mcp.change(call);
+          if (!providerInstanceMutation && patch && typeof patch === "object" && ("mcpServers" in patch || "setMcpServerEager" in patch)) {
+            return await mcp.change(call);
           }
-          this.reply(call, providerInstanceMutation ? hub.updateAgentPreferences(call.payload) : hub.updateFleetSettings((patch ?? {}) as Wire));
+          this.reply(call, providerInstanceMutation ? hub.updateAgentPreferences(call.payload) : await hub.updateFleetSettings((patch ?? {}) as Wire));
         } catch (error) {
           call.client.send(
             tagged(call.id, {
@@ -306,6 +316,8 @@ export class Rpc {
       "server.removeKeybinding": (call) => this.keybindings(call, (saved) => removeKeybinding(saved, call.payload)),
       "server.refreshProviders": async (call) => this.reply(call, { providers: await hub.refreshAgents(call.payload) }),
       "server.updateProvider": async (call) => this.reply(call, { providers: await hub.updateAgent(call.payload) }),
+      "server.runStorageCleanup": (call) => this.runCleanup(call),
+      "server.getStorageCleanupReport": (call) => this.cleanupReports(call),
       subscribeServerConfig: (call) => this.serverConfig(call),
       "orchestration.subscribeShell": (call) => this.followShell(call),
       "scheduledTasks.subscribe": (call) => this.stream(call, "scheduledTasks", () => hub.scheduledTasks()),
@@ -436,6 +448,16 @@ export class Rpc {
         this.reply(call, null);
       },
       "assets.createUrl": (call) => this.assetUrl(call),
+      // A key pasted into the composer. The thread's VM keeps it in a file, whose path the client puts in the message.
+      "secrets.storePasted": (call) => {
+        const { threadId, value } = call.payload;
+        if (typeof value !== "string") throw new Error("VM Bridge cannot read keys from a secret provider. Paste the key instead.");
+        // A draft's first message chooses its VM, and the file has to be on that one.
+        if (!hub.store.threadVm(String(threadId))) return this.reply(call, { file: hub.attachments.draftKeys.hold(String(threadId), value) });
+        // Only what T3 reads: another key could choose the VM, and a `commandId` would save a hash of the request.
+        call.payload = { threadId, value };
+        return this.forward(call);
+      },
       ...new PeerLinks(hub, peers).handlers(),
       ...handoffs.handlers(),
       "threads.moveWorkspace": (call) => {
@@ -445,6 +467,8 @@ export class Rpc {
       // MCP apps, the tools agents load, and images sent inline. See `AgentTools`.
       ...mcp.handlers(),
       ...new AgentTools(hub, traffic).handlers(),
+      ...workflowHandlers(hub),
+      ...new Diagnostics(hub, (clientId) => this.visitedThreads.get(clientId)).handlers(),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
     this.localServers = new LocalServers(hub);
@@ -547,6 +571,8 @@ export class Rpc {
       client.send(tagged(id, { _tag: "ScheduledTaskError", message: text, ...(typeof payload.id === "string" ? { taskId: payload.id } : {}) }));
     } else if (tag.startsWith("pullRequests.")) {
       client.send(tagged(id, { _tag: "PullRequestOperationError", operation: tag.slice("pullRequests.".length), detail: text }));
+    } else if (tag.startsWith("workflows.")) {
+      client.send(tagged(id, { _tag: "WorkflowRequestError", message: text }));
     } else if (tag.startsWith("issues.")) {
       client.send(tagged(id, { _tag: "IssueOperationError", operation: tag.slice("issues.".length), detail: text }));
     } else if (tag === "orchestration.subscribeCommandOutput" && typeof payload.threadId === "string") {
@@ -1139,6 +1165,42 @@ export class Rpc {
     this.reply(call, null);
   }
 
+  /** Runs T3's storage cleanup on every awake VM. The others are not woken: T3 cleans up by itself while its VM is awake. */
+  private async runCleanup(call: Call) {
+    const { fleet, store } = this.hub;
+    const reports: Wire[] = [];
+    const lines: Wire[] = [];
+    await Promise.all(
+      store.vms().map(async (vm) => {
+        const backend = fleet.backend(vm.id);
+        if (vm.state === "gone" || vm.distrustedAt !== null) return;
+        if (!backend) return lines.push(vmEntry("kept", `${vm.name} is asleep, so nothing was cleaned up there. T3 on it checks every hour while it is awake.`));
+        const release = fleet.lease(vm.id);
+        try {
+          if (!(await this.hub.hasCleanupRules(vm.id, backend))) return lines.push(vmEntry("failed", `${vm.name} did not take VM Bridge's cleanup settings, so nothing was cleaned up there.`));
+          reports.push(this.hub.out(await backend.call(call.tag, {}, 10 * 60_000), vm.id) as Wire);
+        } catch {
+          lines.push(vmEntry("failed", `The cleanup on ${vm.name} did not finish.`));
+        } finally {
+          release();
+        }
+      }),
+    );
+    // Failures first: T3 shows the first one's reason.
+    lines.sort((a, b) => String(a.outcome).localeCompare(String(b.outcome)));
+    this.reply(call, mergeReports(reports, lines));
+  }
+
+  /** Every awake VM's last cleanup as one, again each time a VM did another. */
+  private cleanupReports(call: Call) {
+    const last = new Map<string, Wire | null>();
+    if (!this.hub.fleet.connected().length) this.chunk(call, null);
+    this.fanIn(call, (values, vmId) => {
+      last.set(vmId, (this.hub.out(values.at(-1), vmId) ?? null) as Wire | null);
+      this.chunk(call, mergeReports([...last.values()].filter((report) => report !== null)));
+    });
+  }
+
   /** The same stream from every awake VM, and from each VM that wakes later, until the client interrupts. */
   private fanIn(call: Call, receive: (values: Wire[], vmId: string) => void) {
     const upstreams = new Map<string, () => void>();
@@ -1712,10 +1774,10 @@ export class Rpc {
   /**
    * A message to a sleeping VM is held for it (see `Hub.holdsMessage`), unless the T3 the VM last ran cannot serve it,
    * such as one asking for a fresh context: that one waits for the wake, which may bring a T3 that can, and is refused
-   * if it does not.
+   * if it does not. So does one with a key pasted into a draft, which only this process has: held, it could outlive it.
    */
   private holdsMessage(payload: Wire) {
-    if (!this.hub.holdsMessage(payload)) return false;
+    if (!this.hub.holdsMessage(payload) || String(payload.text).includes(draftKeyFolder)) return false;
     const vmId = this.hub.store.threadVm(String(payload.threadId));
     return !vmId || !refusal("orchestration.dispatchCommand", payload, this.hub.nativeConfig(vmId));
   }
@@ -1767,6 +1829,10 @@ export class Rpc {
       const bootstrap = payload.bootstrap as { createThread?: Wire } | undefined;
       const projectId = str(bootstrap?.createThread?.projectId);
       if (projectId) this.clones.requireReady(projectId);
+    }
+    if (tag === "orchestration.dispatchCommand" && payload.type === "thread.group.set") {
+      const refused = refusedGroupChange(this.hub, payload);
+      if (refused) throw new Error(refused);
     }
     if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload) || this.holdsMessage(payload))) {
       this.reply(call, { sequence: this.hub.holdCommand(payload) });

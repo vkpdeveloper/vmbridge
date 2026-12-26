@@ -169,7 +169,7 @@ function searchableMessages(projection: Projection): SavedMessage[] {
 
 // Inline links and images, label first: `[label](href "title")`.
 const markdownLink = /!?\[([^\]\n]*)\]\((?:<[^>\n]*>|[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(?:\s+"[^"\n]*")?\)/g;
-const webhookToken = /(\/(?:v1\/hooks\/[0-9a-f]{16}|api\/hooks)\/[^/\s"'\\]+\/)[A-Za-z0-9_-]+/g;
+export const webhookToken = /(\/(?:v1\/hooks\/[0-9a-f]{16}|api\/hooks)\/[^/\s"'\\]+\/)[A-Za-z0-9_-]+/g;
 
 /** A message as it reads, links as their labels, and with webhook URL tokens withheld as T3 withholds them. */
 function readableText(text: string) {

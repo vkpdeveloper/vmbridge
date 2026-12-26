@@ -295,7 +295,9 @@ export class Moves {
     if (working) return `An agent is working in "${str(working.title) ?? "Untitled"}" on ${vm.name}.`;
     const [command] = this.commands.on(vm.id);
     if (command) return `${vm.name} is running ${command}.`;
-    return (await this.fleet.openCodeBusy(vm.id)) ? `An agent is working on ${vm.name}.` : null;
+    if (await this.fleet.openCodeBusy(vm.id)) return `An agent is working on ${vm.name}.`;
+    const [run] = await this.hub.workflows.running(vm.id);
+    return run ? `The workflow run "${run}" is working on ${vm.name}.` : null;
   }
 
   private async run(vmId: string, signal: AbortSignal) {
@@ -520,7 +522,8 @@ ls -A ${checkoutRoot} | { ${except([".vmbridge", "lost+found"])}; } | sed 's/^/f
     // A provider's own words may end without a full stop.
     const notes = [reason?.replace(/[^.!?]$/, "$&."), "Everything is still on this VM, as before."];
     // T3 runs what is due as it starts, so it may have begun there and now runs again here.
-    if (step === "checking" && (this.hub.nextRun(vmId) ?? Infinity) <= Date.now()) notes.push("An automation was due, and may have started on the new VM before it was stopped.");
+    const next = Math.min(this.hub.nextRun(vmId) ?? Infinity, this.hub.workflows.nextRun(vmId) ?? Infinity);
+    if (step === "checking" && next <= Date.now()) notes.push("An automation was due, and may have started on the new VM before it was stopped.");
     this.store.updateMove(vmId, { step: "failed", note: reason && notes.join(" ") });
     this.fleet.emit("changed");
     if (detached) {

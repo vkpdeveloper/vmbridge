@@ -44,7 +44,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
 
   return (
     <>
-      <Pair clients={overview.clients} projects={overview.projects} links={links} onCreated={refresh} />
+      <Pair clients={overview.clients} projects={overview.projects} otherVms={(overview.settings.fleetAccess ?? "off") !== "off"} links={links} onCreated={refresh} />
 
       <Section title="Paired devices" actions={overview.clients.length > 0 && <Badge variant="secondary">{overview.clients.length}</Badge>}>
         {devices.length === 0 ? (
@@ -116,7 +116,7 @@ function accessNote({ access, manageLinks }: PairingLink, projects: ProjectInfo[
 
 const optionClass = "flex min-w-0 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-sm has-data-checked:border-primary has-data-checked:bg-primary/5";
 
-function Pair({ clients, projects, links, onCreated }: { clients: ClientInfo[]; projects: ProjectInfo[]; links: PairingLink[]; onCreated: () => Promise<void> }) {
+function Pair({ clients, projects, otherVms, links, onCreated }: { clients: ClientInfo[]; projects: ProjectInfo[]; otherVms: boolean; links: PairingLink[]; onCreated: () => Promise<void> }) {
   const [name, setName] = useState("");
   const [level, setLevel] = useState<DeviceAccess["level"]>("full");
   const [some, setSome] = useState(false);
@@ -196,7 +196,7 @@ function Pair({ clients, projects, links, onCreated }: { clients: ClientInfo[]; 
                 ))}
               </div>
             )}
-            {some && level === "full" && <FieldDescription>It gets no terminals. Its agents can still reach other projects on the same VM.</FieldDescription>}
+            {some && level === "full" && <FieldDescription>It gets no terminals. Its agents can still reach other projects{otherVms ? ", also on your other VMs" : " on the same VM"}.</FieldDescription>}
           </FieldSet>
         )}
         {level === "full" && !some && (

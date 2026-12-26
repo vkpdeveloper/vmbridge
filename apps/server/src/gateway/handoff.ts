@@ -69,7 +69,8 @@ export class ThreadHandoffs {
       const { exit } = frame;
       if (exit._tag === "Success" && tag === "threadHandoff.options") {
         const { options } = exit.value as { options: Wire[] };
-        const value = { options: options.map((option) => this.option(source, option)) };
+        const others = options.filter((option) => !this.hub.fleetLinks?.owns(source, String(option.environmentId)));
+        const value = { options: others.map((option) => this.option(source, option)) };
         client.send({ ...frame, requestId: id, exit: { ...exit, value } });
         return;
       }
