@@ -96,6 +96,10 @@ async function checkToken(url: string, headers: Record<string, string>, service:
   } catch {
     throw new InvalidSignIn(`Could not reach ${service}.`);
   }
+  // A proxy's dashboard can answer every path with its own page, whatever the token.
+  if (response.ok && response.headers.get("content-type")?.includes("text/html")) {
+    throw new InvalidSignIn(`${service} answered with a web page, not a list of models. Check the path in the base URL.`);
+  }
   // 403 means the token is real but may not list models, which is enough for a sign-in check.
   if (response.ok || response.status === 403) return;
   if (response.status === 401) throw new InvalidSignIn(`${service} rejected that token.`);

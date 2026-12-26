@@ -135,6 +135,14 @@ describe("agent sign-in profiles", () => {
     expect(auth.list()).toEqual([]);
   });
 
+  test("a base URL that answers with a web page is refused", async () => {
+    const { auth } = setup();
+    fakeFetch(() => new Response("<!doctype html>", { headers: { "content-type": "text/html" } }));
+    await expect(auth.addToken({ agent: "codex", method: "api-key", name: "", token: "key", baseUrl: "https://proxy.example.com/v1" })).rejects.toThrow("web page");
+    await expect(auth.addToken({ agent: "claude", method: "auth-token", name: "", token: "key", baseUrl: "https://proxy.example.com" })).rejects.toThrow("web page");
+    expect(auth.list()).toEqual([]);
+  });
+
   test("works with numeric setTimeout handles without unref (Workers)", async () => {
     const { auth } = setup();
     const delays: number[] = [];
