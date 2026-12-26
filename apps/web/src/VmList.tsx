@@ -1,20 +1,28 @@
 import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Search01Icon } from "@hugeicons/core-free-icons";
-import type { Overview, VmInfo } from "@vmbridge/contracts";
+import type { CapySandbox, Overview, VmInfo } from "@vmbridge/contracts";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Kbd } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
-import { actionLabel, canSleep, canWake, costNow, fleetCost, isAwake, nextAction, removeLabel, vmFilters, vmRank, vmStatus, vmSubtitle, vmTitle, type VmAction, type VmFilter } from "@/lib/vm-status";
+import { actionLabel, canSleep, canWake, costNow, fleetCost, nextAction, removeLabel, vmFilters, vmRank, vmStatus, vmSubtitle, vmTitle, type VmAction, type VmFilter } from "@/lib/vm-status";
 import { ProviderLogo } from "./brand.tsx";
 import { useNarrow } from "./Canvas.tsx";
 import { money } from "./Costs.tsx";
-import { monthCost, VmStatusLabel } from "./VmStatus.tsx";
+import { CapyStatusLabel, ManagedByCapy, monthCost, VmStatusLabel } from "./VmStatus.tsx";
 
 const filterIds = Object.keys(vmFilters) as VmFilter[];
+
+/** Which of Capy's VMs a filter shows. What a thread there waits for, only Capy knows. */
+const capyFilters: Record<VmFilter, (sandbox: CapySandbox) => boolean> = {
+  all: () => true,
+  "needs-you": () => false,
+  awake: ({ state }) => state === "running",
+  asleep: ({ state }) => state === "asleep",
+};
 
 /** From this width of the list, rows are a table. Below it, they are two lines. */
 const columns = "@3xl:grid-cols-[1rem_2rem_minmax(0,18rem)_minmax(0,1fr)_5.5rem_5.5rem_5.5rem] @3xl:gap-x-4 @3xl:px-4";
@@ -101,7 +109,11 @@ export const VmList = memo(function VmList({
     />
   );
 
-  const cost = fleetCost(overview.vms);
+  const sandboxes = overview.capy?.sandboxes ?? [];
+  const shownSandboxes = sandboxes.filter((sandbox) => capyFilters[filter](sandbox) && [sandbox.name, sandbox.providerLabel, sandbox.sizeLabel, sandbox.dock].join("\n").toLowerCase().includes(needle));
+  const count = (id: VmFilter) => overview.vms.filter(vmFilters[id].match).length + sandboxes.filter(capyFilters[id]).length;
+  const total = count("all");
+  const cost = fleetCost([...overview.vms, ...sandboxes]);
 
   return (
     <div className={cn("flex h-full flex-col", detailsOpen && "lg:pr-[412px]")} onKeyDown={onKeyDown}>
@@ -134,14 +146,14 @@ export const VmList = memo(function VmList({
                 onClick={() => setFilter(id)}
               >
                 {vmFilters[id].label}
-                <span className="text-xs text-muted-foreground tabular-nums">{overview.vms.filter(vmFilters[id].match).length}</span>
+                <span className="text-xs text-muted-foreground tabular-nums">{count(id)}</span>
               </Button>
             ))}
           </div>
           {controls}
         </div>
 
-        {overview.vms.length === 0 ? (
+        {total === 0 ? (
           <Empty>
             <EmptyHeader>
               <EmptyTitle>No VMs yet</EmptyTitle>
@@ -154,8 +166,8 @@ export const VmList = memo(function VmList({
               {selectAll("@3xl:hidden")}
               <span className="flex flex-wrap gap-x-5 gap-y-0.5 tabular-nums [&_b]:font-semibold [&_b]:text-foreground">
                 <span>
-                  <b>{overview.vms.filter(isAwake).length}</b> awake,{" "}
-                  {cost.unknown === overview.vms.length ? (
+                  <b>{count("awake")}</b> awake,{" "}
+                  {cost.unknown === total ? (
                     "cost unknown"
                   ) : (
                     <>
@@ -190,8 +202,11 @@ export const VmList = memo(function VmList({
                   onAct={onAct}
                 />
               ))}
+              {shownSandboxes.map((sandbox) => (
+                <CapyRow key={sandbox.id} sandbox={sandbox} />
+              ))}
             </ul>
-            {shown.length === 0 && <p className="px-4 py-10 text-center text-sm text-muted-foreground">No VMs match.</p>}
+            {shown.length + shownSandboxes.length === 0 && <p className="px-4 py-10 text-center text-sm text-muted-foreground">No VMs match.</p>}
           </div>
         )}
       </div>
@@ -272,6 +287,30 @@ function VmRow({
             {label}
           </Button>
         )}
+      </span>
+    </li>
+  );
+}
+
+/** Capy alone puts its VMs to sleep and deletes them, so there is nothing to select or open. */
+function CapyRow({ sandbox }: { sandbox: CapySandbox }) {
+  const { cost } = sandbox;
+  return (
+    <li className={cn("grid grid-cols-[1rem_2rem_minmax(0,1fr)_auto] items-center gap-x-3 border-b px-3 py-2.5", columns)}>
+      <ProviderLogo id={sandbox.provider} className="col-start-2 row-span-2 size-8 rounded-lg @3xl:row-span-1" />
+      <div className="flex min-w-0 flex-col">
+        <span className="truncate text-sm font-medium">{sandbox.name}</span>
+        <ManagedByCapy dock={sandbox.dock} />
+        <span className="hidden truncate text-xs text-muted-foreground @3xl:block">{sandbox.sizeLabel}</span>
+      </div>
+      <CapyStatusLabel state={sandbox.state} className="col-start-3 row-start-2 @3xl:col-start-auto @3xl:row-start-auto @3xl:text-sm" />
+      <span className={cn("col-start-4 row-span-2 row-start-1 text-right font-mono text-xs text-muted-foreground @3xl:col-start-auto @3xl:row-span-1 @3xl:row-start-auto", cost.hourly && !cost.diskOnly && "@3xl:text-foreground")}>
+        <span className="sr-only">Cost now: </span>
+        {costNow(cost)}
+      </span>
+      <span className="hidden text-right font-mono text-xs @3xl:block">
+        <span className="sr-only">This month: </span>
+        {monthCost(cost)}
       </span>
     </li>
   );

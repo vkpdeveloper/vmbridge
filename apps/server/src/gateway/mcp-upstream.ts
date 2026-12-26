@@ -1,5 +1,6 @@
 import { hashToken } from "../auth/tokens.ts";
 import { previewTarget } from "../vm/backend.ts";
+import { mcpGatewayOn } from "./fleet-settings.ts";
 import type { Hub } from "./hub.ts";
 import { mcpRoutes } from "./mcp-routing.ts";
 import { str } from "./types.ts";
@@ -45,7 +46,7 @@ export async function mcpUpstream(hub: Hub, request: Request, name: string) {
   const { vmId } = owner;
   const backend = hub.fleet.backend(vmId);
   const environmentId = str(hub.nativeConfig(vmId)?.environment?.environmentId);
-  const enabled = () => hub.nativeConfig(vmId)?.settings?.mcpGatewayEnabled === true && hub.settings.get("t3Settings").mcpGatewayEnabled !== false;
+  const enabled = () => mcpGatewayOn(hub.nativeConfig(vmId), hub.settings.get("t3Settings"));
   if (!backend || backend.vmId !== vmId || !enabled()) return invalid();
   const preview = backend.peerPreview();
   const provider = new Headers(preview.headers).get("authorization");

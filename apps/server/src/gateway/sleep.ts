@@ -22,9 +22,10 @@ export async function runningOn({ store, hub, openCodeSessions, commands }: Slee
   const { fleet } = hub;
   if (!mayBeAwake(vm) && !fleet.machineReady(vm.id)) return [];
   const backend = fleet.backend(vm.id);
-  const [shell, openCodeBusy] = await Promise.all([
+  const [shell, openCodeBusy, workflows] = await Promise.all([
     backend?.json<Shell>("/api/orchestration/shell").catch(() => null),
     backend && fleet.openCodeBusy(vm.id),
+    hub.workflows.running(vm.id),
   ]);
   // What the VM last reported stands in for one that does not answer now.
   const running = titlesOf(shell ? threadsOf(shell) : hub.vmThreads(vm.id));
@@ -33,7 +34,7 @@ export async function runningOn({ store, hub, openCodeSessions, commands }: Slee
     .map((session) => session.title);
   // Its sessions are read only every few seconds, so OpenCode itself says whether any agent runs now.
   if (openCodeBusy ?? openCode.length) running.push(...(openCode.length ? openCode : ["OpenCode"]));
-  return [...running, ...commands.on(vm.id)];
+  return [...running, ...workflows, ...commands.on(vm.id)];
 }
 
 /**
@@ -58,10 +59,10 @@ export async function sleepUnlessRunning(deps: SleepDeps, vmId: string): Promise
   return running.length === 0 && fleet.backend(vmId) ? other : running;
 }
 
-/** Restarts T3 on a VM unless a thread runs in it. Returns those that do, and nothing once T3 is back. */
+/** Restarts T3 on a VM unless a thread or workflow runs in it. Returns those that do, and nothing once T3 is back. */
 export async function restartUnlessRunning({ hub }: SleepDeps, vmId: string): Promise<string[]> {
   const shell = await hub.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null);
-  const running = titlesOf(shell ? threadsOf(shell) : hub.vmThreads(vmId));
+  const running = [...titlesOf(shell ? threadsOf(shell) : hub.vmThreads(vmId)), ...(await hub.workflows.running(vmId))];
   if (running.length === 0) await hub.fleet.restartNow(vmId);
   return running;
 }

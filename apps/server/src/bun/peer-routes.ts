@@ -1,11 +1,13 @@
 import { hashToken } from "../auth/tokens.ts";
 import { maxUploadBytes } from "../gateway/attachments.ts";
+import { fleetTarget } from "../gateway/fleet-links.ts";
 import type { Hub } from "../gateway/hub.ts";
 import type { PeerRoutes } from "../gateway/peer-links.ts";
 import { decode } from "../gateway/peer-mcp.ts";
 import { isSettled, type LinkedTask, type Wire } from "../gateway/types.ts";
 import { descriptor, isBundleUpload, peerRequestBytes, publicPosts, reads, posts, requestHeaders, responseHeaders, targetOrigin } from "../vm/peer-agent.ts";
-import { peerChannel, type PeerFetch } from "./peer-channel.ts";
+import { openLoopback } from "../gateway/loopback.ts";
+import { peerChannel, type PeerFetch } from "../gateway/peer-channel.ts";
 
 interface Route {
   source: string;
@@ -123,7 +125,7 @@ export class PrivatePeers implements PeerRoutes {
     const vm = this.hub.store.vm(source);
     if (vm?.sandboxId) {
       const reverse = this.hub.fleet.driver(vm.provider).reverse;
-      if (reverse) return { id: vm.sandboxId, reverse };
+      if (reverse) return { sandboxId: vm.sandboxId, reverse };
     }
   }
 
@@ -144,7 +146,8 @@ export class PrivatePeers implements PeerRoutes {
     const route = this.linked(source, environmentId);
     if (!route) return false;
     if (route.target !== "local") {
-      const thread = this.hub.vmThreads(route.target).find((row) => row.id === threadId);
+      const target = route.target === fleetTarget ? this.hub.store.threadVm(threadId) : route.target;
+      const thread = target && this.hub.vmThreads(target).find((row) => row.id === threadId);
       return !thread || isSettled(thread);
     }
     const peer = await this.local();
@@ -275,24 +278,20 @@ export class PrivatePeers implements PeerRoutes {
   private async listen(route: Route, source: AbortController) {
     const receive = (request: Request) => this.relay(route, request, source.signal).catch(() => new Response(null, { status: 502 }));
     const ssh = this.transport(route.source);
-    if (!ssh) {
-      const box = this.hub.fleet.box(route.source);
-      const backend = this.hub.fleet.backend(route.source);
-      if (!box || !backend) throw new Error("The VM disconnected.");
-      await peerChannel(box, backend, { port: route.port, receive }, source);
-      return;
-    }
-    const server = Bun.serve({
-      hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: maxUploadBytes,
-      fetch: receive,
-    });
-    source.signal.addEventListener("abort", () => void server.stop(true), { once: true });
-    const stop = await ssh.reverse(ssh.id, route.port, server.port!);
-    if (source.signal.aborted) stop();
-    else source.signal.addEventListener("abort", stop, { once: true });
+    if (ssh) return openLoopback(ssh, route.port, receive, source);
+    const box = this.hub.fleet.box(route.source);
+    const backend = this.hub.fleet.backend(route.source);
+    if (!box || !backend) throw new Error("The VM disconnected.");
+    await openLoopback({ box, backend }, route.port, receive, source);
   }
 
-  private async destination(route: Route, signal: AbortSignal) {
+  private async destination(route: Route, signal: AbortSignal): Promise<{ origin: string; send: PeerFetch } | undefined> {
+    if (route.target === fleetTarget) {
+      const { fleetLinks } = this.hub;
+      const send: PeerFetch = async (path, method, headers, body, signal) =>
+        fleetLinks!.receive(route.source, method, path, headers, typeof body === "string" ? body : new TextDecoder().decode(body), signal);
+      return fleetLinks && { origin: "http://127.0.0.1:" + route.port, send };
+    }
     if (route.target === "local") {
       const peer = await this.local();
       if (peer?.environmentId === route.environmentId) return { origin: peer.url, send: direct(peer.url) };
@@ -351,7 +350,7 @@ export class PrivatePeers implements PeerRoutes {
     if (bytes && bytes.byteLength > limit) return new Response(null, { status: 413 });
     signal.throwIfAborted();
     // Listing links should not start the target VM.
-    if (route.target !== "local" && !this.hub.fleet.backend(route.target)) {
+    if (route.target !== "local" && route.target !== fleetTarget && !this.hub.fleet.backend(route.target)) {
       if (path === descriptor) {
         const saved = this.hub.nativeConfig(route.target)?.environment;
         return saved?.environmentId === route.environmentId ? Response.json(saved) : denied();

@@ -18,9 +18,15 @@ pub struct Overview {
     pub vms: Vec<Vm>,
     pub projects: Vec<Project>,
     pub budget: Budget,
+    pub capy: Option<Capy>,
 }
 
 impl Overview {
+    /// The VMs Capy runs threads in. Only Capy puts them to sleep and deletes them.
+    pub fn sandboxes(&self) -> &[CapySandbox] {
+        self.capy.as_ref().map_or(&[], |capy| &capy.sandboxes)
+    }
+
     pub fn vm(&self, id: &str) -> Option<&Vm> {
         self.vms.iter().find(|vm| vm.id == id)
     }
@@ -28,6 +34,34 @@ impl Overview {
     pub fn project(&self, id: Option<&str>) -> Option<&Project> {
         self.projects.iter().find(|project| Some(project.id.as_str()) == id)
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Capy {
+    pub sandboxes: Vec<CapySandbox>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CapySandbox {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub size_label: String,
+    pub state: CapyState,
+    /// Capy's ID of the dock it came through.
+    pub dock: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapyState {
+    Running,
+    Deleting,
+    #[default]
+    #[serde(other)]
+    Asleep,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -507,6 +541,7 @@ mod tests {
         let sample: serde_json::Value = serde_json::from_str(include_str!("../tests/sample.json")).unwrap();
         let overview: Overview = serde_json::from_value(sample["overview"].clone()).unwrap();
         assert_eq!(overview.vms.iter().map(|vm| vm.all_sessions().count()).collect::<Vec<_>>(), [2, 1, 1, 0]);
+        assert_eq!(overview.sandboxes().iter().map(|sandbox| sandbox.state).collect::<Vec<_>>(), [CapyState::Running, CapyState::Asleep]);
         // A container's CPU limit need not be whole.
         assert_eq!(overview.vm("vm2").unwrap().stats.as_ref().unwrap().cpu.unwrap().cores, 1.5);
         let newer: Vm = serde_json::from_str(r#"{ "id": "vm9", "state": "hibernating", "brandNew": { "field": 1 } }"#).unwrap();

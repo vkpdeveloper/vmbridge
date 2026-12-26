@@ -17,7 +17,7 @@ import {
 } from "@xyflow/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Add01Icon, Alert02Icon, ArrowDataTransferHorizontalIcon, Cancel01Icon, CenterFocusIcon, DashboardSquare01Icon, Delete02Icon, InformationCircleIcon, LaptopIcon, Message01Icon, Moon02Icon, PowerIcon, ZoomInIcon, ZoomOutIcon } from "@hugeicons/core-free-icons";
-import type { BridgeUpdate, ClientInfo, GpuStats, Overview, ProjectInfo, ProviderId, SessionAgent, TrafficEvent, Usage, VmInfo, VmSize, VmStats } from "@vmbridge/contracts";
+import type { BridgeUpdate, CapyInfo, CapySandbox, ClientInfo, GpuStats, Overview, ProjectInfo, ProviderId, SessionAgent, TrafficEvent, Usage, VmInfo, VmSize, VmStats } from "@vmbridge/contracts";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -44,7 +44,7 @@ import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
 import { actionLabel, canMove, canSleep, costNow, isAwake, moving, onDemandPrice, removeLabel, sleepAction, startAction, vmStatus, vmSubtitle, vmTitle, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
-import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
+import { CapyLogo, Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { DistrustButton, DistrustItem } from "./Distrust.tsx";
@@ -55,7 +55,7 @@ import { Rolling, useChanges, useList, usePresence } from "./motion.tsx";
 import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 import { RecentStarts, StartLine, StartSteps } from "./VmStarts.tsx";
-import { monthCost, StatusDot, VmStatusLabel } from "./VmStatus.tsx";
+import { CapyStatusLabel, ManagedByCapy, monthCost, StatusDot, VmStatusLabel } from "./VmStatus.tsx";
 import { VmName } from "./VmName.tsx";
 import { VmPorts } from "./VmPorts.tsx";
 import { VmT3 } from "./VmT3.tsx";
@@ -81,8 +81,10 @@ const landing = { device: (index: number) => Math.min(index, 6) * 45, bridge: 12
 const delay = (ms: number) => ({ "--delay": `${ms}ms` }) as CSSProperties;
 
 type DeviceNode = Node<{ client: ClientInfo; index: number }, "device">;
+type CapySourceNode = Node<{ state: CapyInfo["state"]; index: number }, "capy-source">;
 type BridgeNode = Node<{ overview: Overview }, "bridge">;
 type VmNode = Node<{ vm: VmInfo; projects: ProjectInfo[]; selected: boolean; index: number; leaving: boolean }, "vm">;
+type CapyNode = Node<{ sandbox: CapySandbox; index: number; leaving: boolean }, "capy">;
 type EmptyNode = Node<{ label: string }, "empty">;
 type FlowEdge = Edge<Flow, "flow">;
 
@@ -107,27 +109,45 @@ const stackedWidth = 348;
 /** Where the bridge's connections leave and arrive when stacked: near its left edge. */
 const stackedHandle = { left: 20 };
 
-function DeviceCard({ data }: NodeProps<DeviceNode>) {
-  const { client, index } = data;
+/** What requests come from: a device, or Capy. */
+function SourceCard({ name, icon, index, children }: { name: string; icon: ReactNode; index: number; children: ReactNode }) {
   return (
     <div className="node-in flex w-64 items-center gap-3 rounded-xl border bg-card p-3.5" style={delay(landing.device(index))}>
-      <span className="grid size-9 place-items-center rounded-lg bg-muted text-muted-foreground">
-        <HugeiconsIcon icon={LaptopIcon} className="size-5" strokeWidth={1.75} />
-      </span>
+      <span className="grid size-9 place-items-center rounded-lg bg-muted text-muted-foreground">{icon}</span>
       <div className="min-w-0 flex-1">
-        <div className="truncate font-medium">{client.name}</div>
-        {client.connected ? (
-          <StatusDot dot="bg-success" text="text-success">
-            Connected
-          </StatusDot>
-        ) : (
-          <div className="truncate text-[13px] text-muted-foreground" title={client.lastConnectedAt ? `Not connected since ${sinceText(client.lastConnectedAt, Date.now())}` : undefined}>
-            {client.lastConnectedAt ? `Last seen ${sinceText(client.lastConnectedAt, Date.now())}` : "Never connected"}
-          </div>
-        )}
+        <div className="truncate font-medium">{name}</div>
+        {children}
       </div>
       <Handle type="source" position={useContext(Stacked) ? Position.Left : Position.Right} isConnectable={false} className={hidden} />
     </div>
+  );
+}
+
+const connected = (
+  <StatusDot dot="bg-success" text="text-success">
+    Connected
+  </StatusDot>
+);
+
+function DeviceCard({ data: { client, index } }: NodeProps<DeviceNode>) {
+  return (
+    <SourceCard name={client.name} icon={<HugeiconsIcon icon={LaptopIcon} className="size-5" strokeWidth={1.75} />} index={index}>
+      {client.connected ? (
+        connected
+      ) : (
+        <div className="truncate text-[13px] text-muted-foreground" title={client.lastConnectedAt ? `Not connected since ${sinceText(client.lastConnectedAt, Date.now())}` : undefined}>
+          {client.lastConnectedAt ? `Last seen ${sinceText(client.lastConnectedAt, Date.now())}` : "Never connected"}
+        </div>
+      )}
+    </SourceCard>
+  );
+}
+
+function CapySourceCard({ data: { state, index } }: NodeProps<CapySourceNode>) {
+  return (
+    <SourceCard name="Capy" icon={<CapyLogo className="size-5" />} index={index}>
+      {state === "running" ? connected : <div className="truncate text-[13px] text-muted-foreground">{state === "starting" || state === "installing" ? "Connecting" : "Not connected"}</div>}
+    </SourceCard>
   );
 }
 
@@ -330,6 +350,32 @@ function VmCard({ data }: NodeProps<VmNode>) {
   );
 }
 
+/** A VM Capy runs a thread in. Capy alone puts it to sleep and deletes it, so it opens nothing. */
+function CapyCard({ data }: NodeProps<CapyNode>) {
+  const { sandbox, index, leaving } = data;
+  return (
+    <div style={delay(landing.vm(index))} className={cn("w-[300px] rounded-xl border bg-card", leaving ? "node-out" : "node-in")}>
+      <Handle type="target" position={Position.Left} isConnectable={false} className={hidden} />
+      <div className="flex items-center gap-3 p-3.5">
+        <ProviderLogo id={sandbox.provider} className="size-9 rounded-lg" />
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-medium">{sandbox.name}</div>
+          <div className="flex justify-between gap-3 text-xs text-muted-foreground">
+            <span className="truncate">{sandbox.sizeLabel}</span>
+            <span className="shrink-0" title="Estimated cost now">
+              {costNow(sandbox.cost)}
+            </span>
+          </div>
+        </div>
+      </div>
+      <ManagedByCapy dock={sandbox.dock} className="px-3.5 pb-3" />
+      <div className="flex rounded-b-xl border-t px-3.5 py-2.5">
+        <CapyStatusLabel state={sandbox.state} />
+      </div>
+    </div>
+  );
+}
+
 function EmptyCard({ data }: NodeProps<EmptyNode>) {
   return (
     <div className="flex w-64 items-center justify-center rounded-xl border border-dashed px-3 py-5 text-[13px] text-muted-foreground">
@@ -391,11 +437,11 @@ function FlowEdgeView({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
 }
 
 // Memoized, so moving one card renders only that one.
-const nodeTypes = { device: memo(DeviceCard), bridge: memo(BridgeCard), vm: memo(VmCard), empty: memo(EmptyCard) };
+const nodeTypes = { device: memo(DeviceCard), "capy-source": memo(CapySourceCard), bridge: memo(BridgeCard), vm: memo(VmCard), capy: memo(CapyCard), empty: memo(EmptyCard) };
 const edgeTypes = { flow: FlowEdgeView };
 
 /** Before a card is measured. */
-const usualSizes = { device: { width: 256, height: 68 }, bridge: { width: 288, height: 66 }, vm: { width: 300, height: 190 }, empty: { width: 256, height: 62 } };
+const usualSizes = { device: { width: 256, height: 68 }, "capy-source": { width: 256, height: 68 }, bridge: { width: 288, height: 66 }, vm: { width: 300, height: 190 }, capy: { width: 300, height: 136 }, empty: { width: 256, height: 62 } };
 
 const movedKey = "vmbridge.canvas-moved";
 
@@ -491,6 +537,8 @@ function MakeRoom({ selected }: { selected: string | null }) {
   return null;
 }
 
+const noSandboxes: CapySandbox[] = [];
+
 export function Canvas({
   overview,
   traffic,
@@ -520,6 +568,7 @@ export function Canvas({
   const [menuTarget, setMenuTarget] = useState<string | null>(null);
   // A deleted VM's card stays while it shrinks away.
   const fleet = useList(overview.vms, (entry) => entry.id, 260);
+  const capy = useList(overview.capy?.sandboxes ?? noSandboxes, (entry) => entry.id, 260);
   const [settled, setSettled] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setSettled(true), 900);
@@ -554,8 +603,19 @@ export function Canvas({
         data: { ...flow((event) => event.clientId === client.id), live: client.connected },
       });
     });
+    if (overview.capy && (overview.capy.connected || capy.length > 0)) {
+      const { state } = overview.capy;
+      cards.push({ id: "capy", type: "capy-source", data: { state, index: overview.clients.length } });
+      wires.push({
+        id: "edge-capy",
+        source: "capy",
+        target: "bridge",
+        type: "flow",
+        data: { ...flow((event) => event.capyId !== undefined), busy: capy.some(({ item }) => item.state === "running"), live: state === "running" },
+      });
+    }
     cards.push({ id: "bridge", type: "bridge", data: { overview } });
-    if (fleet.length === 0) cards.push({ id: "empty-vms", type: "empty", data: { label: "VMs appear when work starts" } });
+    if (fleet.length === 0 && capy.length === 0) cards.push({ id: "empty-vms", type: "empty", data: { label: "VMs appear when work starts" } });
     // A repository's VMs sit together, in the order it got them.
     const rank = (vm: VmInfo) => {
       const index = overview.projects.findIndex((project) => project.vmIds.includes(vm.id));
@@ -579,8 +639,16 @@ export function Canvas({
         zIndex: busy || traffic.flowing ? -1 : live ? -2 : -3,
       });
     });
+    capy.forEach(({ item: sandbox, leaving }, index) => {
+      const id = `capy-${sandbox.id}`;
+      // Capy wakes one for its thread and puts it to sleep once that is done, so a running one is in use.
+      const running = sandbox.state === "running";
+      const traffic = flow((event) => event.capyId === sandbox.id);
+      cards.push({ id, type: "capy", data: { sandbox, index: vms.length + index, leaving } });
+      if (!leaving) wires.push({ id: `edge-${id}`, source: "bridge", target: id, type: "flow", data: { ...traffic, busy: running, live: running }, zIndex: running || traffic.flowing ? -1 : -3 });
+    });
     return { cards, wires };
-  }, [overview, fleet, traffic, flowClock, selected]);
+  }, [overview, fleet, capy, traffic, flowClock, selected]);
 
   const places = useMemo(() => {
     const sized = cards.map((card): Card => ({ id: card.id, ...(sizes[card.id] ?? usualSizes[card.type]) }));

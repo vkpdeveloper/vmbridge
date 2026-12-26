@@ -666,6 +666,42 @@ export const migrations = [
   ALTER TABLE vms ADD COLUMN arch TEXT NOT NULL DEFAULT 'x86_64';
   ALTER TABLE vm_events ADD COLUMN zone TEXT;
   `,
+  // VMs Capy runs its threads in (see capy.ts), by Capy's own ID, and snapshots with Capy's image in them.
+  `
+  CREATE TABLE capy_sandboxes (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    sandbox_id TEXT,
+    size TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL
+  );
+  CREATE TABLE capy_images (
+    provider TEXT NOT NULL,
+    size TEXT NOT NULL,
+    image TEXT NOT NULL,
+    snapshot TEXT,
+    builder TEXT,
+    PRIMARY KEY (provider, size, image)
+  );
+  `,
+  // Capy's ID of the dock a sandbox came through.
+  `
+  ALTER TABLE capy_sandboxes ADD COLUMN dock TEXT;
+  `,
+  // What each VM's T3 last said of its workflows, for while it sleeps (see gateway/workflows.ts): `state` has the list and
+  // the files, and `run:<ID>` one run. `data` is JSON in parts, each sealed with the context `workflow:<vm_id>:<name>:<seq>`.
+  `
+  CREATE TABLE IF NOT EXISTS workflow_copies (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    stamp TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (vm_id, name, seq)
+  );
+  `,
 ];
 
 /**

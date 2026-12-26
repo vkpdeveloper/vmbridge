@@ -26,7 +26,7 @@ export interface VmShape {
   diskGb?: number;
 }
 
-export const machineNameMaxLength = 40;
+export const machineNameMaxLength = 64;
 export const vmNameMaxLength = 60;
 
 /** How long the dashboard offers to undo removing an environment variable. */
@@ -35,6 +35,10 @@ export const envUndoMs = 10_000;
 /** T3's agent feedback modes: whether agents may show a card offering to send a report to the T3 team. */
 export const agentFeedbackModes = ["off", "on-request", "auto"] as const;
 export type AgentFeedbackMode = (typeof agentFeedbackModes)[number];
+
+/** What agents may do on the user's other VMs: nothing, or one of T3's access levels for a linked environment. */
+export const fleetAccessLevels = ["off", "read-only", "approval-required", "auto-accept-edits", "auto", "full-access"] as const;
+export type FleetAccess = (typeof fleetAccessLevels)[number];
 
 export interface ProviderField {
   key: string;
@@ -71,11 +75,17 @@ export interface ProviderLimit {
 /** What the dashboard's button asks a provider to raise that limit to: sixteen of AWS's usual VMs. */
 export const raisedLimitVcpus = 64;
 
+/** What deleting a VM loses. The dashboard and `vb rm` ask with these words. A VM Bridge from before workflows names none. */
+export function deleteLoss(workflows: string[] = []) {
+  const names = new Intl.ListFormat("en", { type: "conjunction" }).format(workflows);
+  return `${workflows.length > 0 ? `Its T3 workflows (${names}), its` : "Its"} disk and any work that is not pushed are lost.`;
+}
+
 /** What releasing a VM on a machine the user already has does to it. The dashboard and `vb rm` ask with these words. */
 export function releaseWarning(several = false) {
   return several
-    ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
-    : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
+    ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads and workflows, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
+    : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads and workflows, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
 }
 
 /** How a provider keeps a VM between bursts of work. */
@@ -308,6 +318,35 @@ export interface CloudflareInfo {
   port: number | null;
 }
 
+/** A VM that Capy (https://capy.ai) runs a cloud thread in. */
+export interface CapySandbox {
+  /** Capy's ID. */
+  id: string;
+  name: string;
+  provider: ProviderId;
+  providerLabel: string;
+  sizeLabel: string;
+  cost: VmCost;
+  /** "deleting": Capy no longer needs it, or was disconnected, and the provider has not deleted it yet. */
+  state: "running" | "asleep" | "deleting";
+  /** Capy's ID of the dock it came through. Capy sends no name. Null: Capy has not said it yet. */
+  dock: string | null;
+  createdAt: number;
+}
+
+export interface CapyInfo {
+  /** A dock token is saved. */
+  connected: boolean;
+  /** Where new sandboxes go. */
+  provider: ProviderId | null;
+  /** Providers Capy sandboxes can run on. */
+  canUse: { id: ProviderId; label: string; added: boolean }[];
+  /** Of Capy's connector, which VM Bridge downloads and runs. */
+  state: "off" | "installing" | "starting" | "running" | "failed";
+  error: string | null;
+  sandboxes: CapySandbox[];
+}
+
 /** VM Bridge running with Bun on the user's machine. */
 export interface NetworkInfo {
   platform: "bun";
@@ -536,6 +575,8 @@ export interface VmInfo {
   sessions: VmSession[];
   /** From the last time the VM's OpenCode answered, which stays while the VM sleeps. */
   openCodeSessions: VmOpenCodeSession[];
+  /** The names of T3's workflows on this VM only, which go with it. */
+  workflows: string[];
   t3Version: string | null;
   /** T3 on the VM has not started with the current sign-ins and environment variables yet. */
   updatePending: boolean;
@@ -686,6 +727,55 @@ export interface LocalSkill {
   description: string | null;
   installed: boolean;
 }
+
+/** A name every agent accepts for an MCP server. */
+export const mcpNamePattern = /^[A-Za-z0-9_-]{1,40}$/;
+
+/** How VM Bridge reaches an MCP server: at an address, or as a program on the machine it runs on. */
+export type McpTransport =
+  | { type: "http" | "sse"; url: string; headers: Record<string, string> }
+  | { type: "command"; command: string; args: string[]; env: Record<string, string> };
+
+/**
+ * An MCP server the agents on every VM can use. They reach it through VM Bridge, which keeps its keys and sign-in.
+ * Header, argument and variable values stay on the server, as they can be secrets.
+ */
+export interface McpServerInfo {
+  name: string;
+  type: McpTransport["type"];
+  /** The address's host, or the program's name. */
+  target: string;
+  /** `sign-in`: it asks for a sign-in in the browser, or the one it had ended. */
+  state: "checking" | "ready" | "sign-in" | "failed";
+  /** How many tools it had when last checked. Null before it answered once. */
+  tools: number | null;
+  /** Why it failed. */
+  error: string | null;
+}
+
+/** An MCP server set up for an agent on the machine VM Bridge runs on. */
+export interface LocalMcpServer {
+  /** Changes when its settings do. */
+  id: string;
+  name: string;
+  /** The apps that have it, such as "Claude Code". */
+  from: string[];
+  type: McpTransport["type"];
+  target: string;
+  /** Variables its settings name that VM Bridge does not have, so the user types their values. */
+  needs: string[];
+  /** A server of this name is already added. */
+  added: boolean;
+}
+
+/** How a browser sign-in to an MCP server ended, as the dashboard's address says when the browser comes back. */
+export const mcpOutcomes = {
+  connected: "Signed in. New threads can use it.",
+  denied: "The sign-in was cancelled.",
+  expired: "That sign-in expired. Start again.",
+  failed: "The sign-in did not work. Try again.",
+} as const;
+export type McpOutcome = keyof typeof mcpOutcomes;
 
 /** An agent's global instructions file found on the machine running VM Bridge. */
 export interface InstructionFile {
@@ -890,6 +980,8 @@ export interface BridgeSettings {
   t3Version: string | null;
   /** Set in T3 on every VM. */
   agentFeedback: AgentFeedbackMode;
+  /** What agents on one VM may do on the others. Null where VM Bridge cannot link VMs, as on Cloudflare. */
+  fleetAccess: FleetAccess | null;
 }
 
 /** A newer VM Bridge release. Only the release binary and a Worker check, so it is null when run from source. */
@@ -934,6 +1026,7 @@ export interface Overview {
   instructions: InstructionFile[];
   /** Instructions files pasted in the dashboard. Their text comes from `GET /instructions`. */
   savedInstructions: InstructionName[];
+  mcp: McpServerInfo[];
   /** VM Bridge can read skills and instructions files on the machine it runs on. False on Cloudflare Workers. */
   machine: boolean;
   /** Where the password is changed instead of the dashboard, such as a Worker's secret. Null when the dashboard changes it. */
@@ -942,6 +1035,8 @@ export interface Overview {
   password: { minLength: number; short: boolean };
   budget: BudgetStatus;
   notifications: NotificationAddress | null;
+  /** Null where VM Bridge cannot run Capy's connector, on Cloudflare Workers. */
+  capy: CapyInfo | null;
 }
 
 export const notificationKinds = ["ntfy", "slack", "webhook"] as const;
@@ -1169,6 +1264,8 @@ export interface TrafficEvent {
   vmId?: string;
   /** The VM's name then, for once it is deleted. Not on requests. */
   vmName?: string;
+  /** Capy asked for this, for its sandbox with this ID. */
+  capyId?: string;
   provider?: ProviderId;
   status?: "ok" | "error";
   /** Why it failed, or why a device's connection ended. */

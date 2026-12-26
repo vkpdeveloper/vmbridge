@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
 import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Notification01Icon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
+import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -58,14 +58,22 @@ export function Settings({ overview, traffic, onLoggedOut }: { overview: Overvie
 
 function VmSettings({ overview }: { overview: Overview }) {
   const [form, setForm] = useState<BridgeSettings>(overview.settings);
+  const [shownAccess, setShownAccess] = useState(form.fleetAccess);
   const action = useAction();
+  const save = async () => {
+    // Sent only when changed here, so a save from a tab left open cannot turn it back on.
+    const fleetAccess = form.fleetAccess === shownAccess ? undefined : form.fleetAccess;
+    const saved = await api<BridgeSettings>("/settings", { method: "PUT", body: { ...form, fleetAccess } });
+    setForm(saved);
+    setShownAccess(saved.fleetAccess);
+  };
   return (
     <Section title="VMs">
       <form
         className="flex flex-col gap-6"
         onSubmit={(event) => {
           event.preventDefault();
-          void action.run(async () => setForm(await api<BridgeSettings>("/settings", { method: "PUT", body: form }))).then((ok) => ok && toast.success("Settings saved."));
+          void action.run(save).then((ok) => ok && toast.success("Settings saved."));
         }}
       >
         <FieldGroup>
@@ -160,6 +168,24 @@ function VmSettings({ overview }: { overview: Overview }) {
             </Select>
             <FieldDescription>{feedbackDescriptions[form.agentFeedback]}</FieldDescription>
           </Field>
+          {form.fleetAccess !== null && (
+            <Field>
+              <FieldLabel htmlFor="fleet-access">Agent access to other VMs</FieldLabel>
+              <Select value={form.fleetAccess} onValueChange={(value) => setForm({ ...form, fleetAccess: value as FleetAccess })}>
+                <SelectTrigger id="fleet-access" className="w-full data-[size=default]:h-9">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {fleetAccessLevels.map((level) => (
+                    <SelectItem key={level} value={level}>
+                      {fleetAccessLabels[level]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <FieldDescription>{fleetAccessDescriptions[form.fleetAccess]}</FieldDescription>
+            </Field>
+          )}
         </FieldGroup>
         {action.error && <FieldError>{action.error}</FieldError>}
         <div>
@@ -184,6 +210,27 @@ const feedbackDescriptions: Record<AgentFeedbackMode, string> = {
   off: "Agents never offer to send a report to the T3 team.",
   "on-request": "When you ask, an agent shows a report card. It goes to the T3 team only if you press Send.",
   auto: "Agents also offer a report on their own when T3 Code fails them.",
+};
+
+/** T3's own names for its access levels. */
+const fleetAccessLabels: Record<FleetAccess, string> = {
+  off: "Off",
+  "read-only": "Read only",
+  "approval-required": "Supervised",
+  "auto-accept-edits": "Auto-accept edits",
+  auto: "Auto",
+  "full-access": "Full access",
+};
+
+const startThere = (asks: string) => `Agents can read the threads on your other VMs, and start and message their own there. Those ${asks}. A harmful instruction in one repository could reach the others.`;
+
+const fleetAccessDescriptions: Record<FleetAccess, string> = {
+  off: "Agents see only the projects and threads on their own VM.",
+  "read-only": "Agents can read the threads on your other VMs, so a harmful instruction in one repository could see the others.",
+  "approval-required": startThere("ask before commands and file changes"),
+  "auto-accept-edits": startThere("change files without asking, but ask before other actions"),
+  auto: startThere("approve routine actions by themselves if their agent supports it"),
+  "full-access": "Agents can read, start, message and change threads on your other VMs, so a harmful instruction in one repository could reach the others.",
 };
 
 /**

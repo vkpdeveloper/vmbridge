@@ -9,11 +9,12 @@ RUN bun install --frozen-lockfile
 RUN bun run compile
 
 FROM debian:trixie-slim
+# curl: Capy's connector is downloaded with it, and reaches VM Bridge through it.
 # openssh-client: VM Bridge reaches Vast.ai, AWS and the user's own machines with ssh, and makes its key with ssh-keygen.
 # procps: `ps` tells a pid file left by the last container apart from a live VM Bridge.
 # tini: passes the stop signal on to VM Bridge, which puts idle VMs to sleep before it exits, and reaps ssh's processes.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates openssh-client procps tini \
+  && apt-get install -y --no-install-recommends ca-certificates curl openssh-client procps tini \
   && rm -rf /var/lib/apt/lists/*
 # VM Bridge runs as this user, which cannot change the program it runs. The start script hands it the data folder.
 RUN useradd --system --create-home --home-dir /home/vmbridge --shell /usr/sbin/nologin vmbridge

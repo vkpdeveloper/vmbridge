@@ -50,6 +50,7 @@ function fakeInstabox() {
           return done(machineId);
         }
         if (method === "PUT" && action === "files") return new Response(null, { status: 204 });
+        if (method === "PUT" && action?.startsWith("activity-leases/")) return Response.json({ ttlSeconds: body?.ttlSeconds });
         if (method === "POST" && action === "exec") {
           return new Response('event: exit\ndata: {"exitCode":0}\n\n', { headers: { "Content-Type": "text/event-stream" } });
         }
@@ -145,6 +146,13 @@ describe("Instabox base snapshots", () => {
     const woken = await driver.wake({ ...input("vm-1"), sandboxId: vm.id, checkpoint: null });
     expect(woken.id).toBe(vm.id);
     expect(fake.machines.get(vm.id)?.state).toBe("running");
+  });
+
+  test("a lease keeps a VM from being suspended while an agent waits", async () => {
+    const driver = providers.instabox.open({ values: { apiKey: "test-key" } });
+    const box = await driver.create({ key: "vm-3", size: sizeOf("instabox", providers.instabox.defaultSize), labels: {}, ports: [3773] });
+    await driver.keepAlive(box);
+    expect(fake.requests.at(-1)).toMatchObject({ method: "PUT", path: `/v1/machines/${box.id}/activity-leases/vmbridge`, body: { ttlSeconds: 300 } });
   });
 
   test("a snapshot of a full disk may take longer to save than the SDK waits by default", async () => {

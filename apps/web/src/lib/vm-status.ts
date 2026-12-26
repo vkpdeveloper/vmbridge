@@ -205,7 +205,7 @@ export function onDemandPrice({ hourly: now, onDemand }: VmCost) {
 }
 
 /** What the fleet costs per hour now. `unknown` VMs have no known price and are not in `hourly`. */
-export function fleetCost(vms: VmInfo[]) {
+export function fleetCost(vms: { cost: VmCost }[]) {
   const unknown = vms.filter((vm) => vm.cost.hourly === null).length;
   return { hourly: vms.reduce((total, vm) => total + (vm.cost.hourly ?? 0), 0), unknown };
 }

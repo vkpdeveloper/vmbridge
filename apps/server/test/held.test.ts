@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setSystemTime } from "bun:test";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { applyHeldCommand, isHeldCommand } from "../src/gateway/held.ts";
@@ -619,7 +619,7 @@ describe("agent updates", () => {
     function awake({ result, needs = ["opus-new"] }: { result: ProviderEntry; needs?: string[] }) {
       const context = setup();
       const { store, fleet, backends, traffic } = context;
-      const state = { shell: { threads: [], archivedThreads: [], projects: [] } as Shell, leases: 0, updates: [] as Wire[] };
+      const state = { shell: { threads: [], archivedThreads: [], projects: [] } as Shell, leases: 0, updates: [] as Wire[], touch: () => store.updateVm("vm1", { lastActivityAt: Date.now() }) };
       const claude = {
         ...listing("2026-12-22T10:00:00.000Z", "opus-old").providers![0]!,
         updateRequiredModels: needs.map((slug) => ({ slug, name: slug, minVersion: "2.1.321" })),
@@ -650,7 +650,8 @@ describe("agent updates", () => {
         keepAlive: async () => {},
       });
       const settings = new Settings(store.db);
-      return { state, settings, hub: new Hub(store, settings, fleet, traffic, unmeasured) };
+      const hub = new Hub(store, settings, fleet, traffic, unmeasured);
+      return { state, settings, hub, claude: hub.nativeConfig("vm1")!.providers![0]! };
     }
     const current = { ...listing("2026-12-22T11:00:00.000Z", "opus-new", "opus-old").providers![0]!, versionAdvisory: { status: "current" } };
     const failed = {
@@ -681,6 +682,37 @@ describe("agent updates", () => {
         await Bun.sleep(0);
       }
       expect(state.updates).toHaveLength(1);
+    });
+
+    test("with automatic updates on, installs a release once it has been the latest for a day", async () => {
+      const day = 24 * 60 * 60_000;
+      const start = Date.now();
+      try {
+        for (const [saved, latestVersionStatus, installs] of [
+          [{ autoUpdateProviders: true }, "supported", 1],
+          [{ autoUpdateProviders: true }, "broken", 0],
+          [{ autoUpdateProviders: true, enableProviderUpdateChecks: false }, "supported", 0],
+          [{}, "supported", 0],
+        ] as const) {
+          setSystemTime(start);
+          const { hub, state, settings, claude } = awake({ result: current, needs: [] });
+          Object.assign(claude, { compatibilityAdvisory: { status: "supported", latestVersionStatus } });
+          settings.set("t3SettingsApart", saved);
+          await hub.sweep();
+          // Not on the day it came out: a broken one is often pulled by then. VM Bridge restarts in between.
+          setSystemTime(start + day - 60_000);
+          state.touch();
+          await hub.sweep();
+          expect(state.updates).toEqual([]);
+          setSystemTime(start + day + 60_000);
+          state.touch();
+          await hub.sweep();
+          await hub.sweep();
+          expect(state.updates).toHaveLength(installs);
+        }
+      } finally {
+        setSystemTime();
+      }
     });
 
     test("leaves an agent alone that is only behind, or switched off", async () => {

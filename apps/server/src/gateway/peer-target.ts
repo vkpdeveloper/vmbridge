@@ -17,7 +17,9 @@ interface Identity {
 
 // Approval is bound to the identity reported before sleep. It can only be exchanged once.
 export type Approval = Identity & { sealed: null; manager: string };
-type Credential = Identity & { sealed: string };
+/** One VM Bridge makes itself, for agents' access to the other VMs (see fleet-links.ts), which no device approved. */
+export type OwnApproval = Identity & { sealed: null; manager: null };
+export type Credential = Identity & { sealed: string };
 export type Target = Approval | Credential;
 
 export function supported(environment: Wire | undefined) {
@@ -28,10 +30,10 @@ export function supported(environment: Wire | undefined) {
 const context = (id: string, target: Identity) => JSON.stringify(["inbound", id, target.vmId, target.environmentId]);
 
 /** Verify the live preview before sending a credential, even when the VM's cached config matches. */
-export async function destination(hub: Hub, target: Target, signal: AbortSignal, wake = true) {
+export async function destination(hub: Hub, target: Target | OwnApproval, signal: AbortSignal, wake = true) {
   const { vmId, environmentId } = target;
   signal.throwIfAborted();
-  if (target.sealed === null && !hub.managesLinks(target.manager)) throw new Error();
+  if (target.sealed === null && target.manager !== null && !hub.managesLinks(target.manager)) throw new Error();
   const state = hub.store.vmState(vmId);
   if (!state || state === "gone" || hub.nativeConfig(vmId)?.environment?.environmentId !== environmentId) throw new Error();
   const backend = wake ? await hub.fleet.ensure(vmId) : hub.fleet.backend(vmId);
@@ -73,7 +75,7 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
 }
 
 /** Mint only for the identity the manager approved, even if the VM has since restarted. */
-export async function prepareTarget(hub: Hub, id: string, target: Approval, access: string, signal: AbortSignal, check?: () => void) {
+export async function prepareTarget(hub: Hub, id: string, target: Approval | OwnApproval, access: string, signal: AbortSignal, check?: () => void) {
   const { backend } = await destination(hub, target, signal, false);
   check?.();
   const result = await backend.json<Wire>("/api/auth/pairing-token", {
@@ -137,4 +139,18 @@ export async function redeemTarget(hub: Hub, id: string, target: Credential, acc
 
 export function targetBearer(hub: Hub, id: string, target: Credential) {
   return hub.store.encryption.open(target.sealed, context(id, target));
+}
+
+export async function endTarget(hub: Hub, id: string, target: Target) {
+  if (target.sealed === null) return;
+  const { send } = await destination(hub, target, AbortSignal.timeout(3000), false);
+  await send("/oauth/mcp/revoke", new URLSearchParams({ token: targetBearer(hub, id, target) }));
+}
+
+/** What T3 lets a link of this access level do. */
+export function linkScope(access: string) {
+  const scopes = ["orchestration:read"];
+  if (access !== "read-only") scopes.push("orchestration:operate");
+  if (access === "full-access") scopes.push("settings:write", "source-control:write");
+  return scopes.join(" ");
 }

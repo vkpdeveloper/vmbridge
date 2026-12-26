@@ -22,11 +22,18 @@ export const within = (path: string, base: string) => path === base || path.star
 
 export type Direction = "in" | "out";
 
+/** A workflow run's ID as clients know it: two VMs' T3s can give the same one (see workflows.ts). */
+export const runOnVm = (vmId: string, runId: string) => `${vmId}.${runId}`;
+
 /** The environment ID T3 on the VM has, and the one clients know VM Bridge by. */
 export interface Environments {
   vm: string;
   client: string;
   localThread?: (environmentId: string, threadId: string) => boolean;
+  /** The VM whose T3 has this environment ID. */
+  vmOf?: (environmentId: string) => string | undefined;
+  /** Whether a thread is on another VM, so a link to it keeps VM Bridge's ID on its way into this one. */
+  elsewhere?: (threadId: string) => boolean;
 }
 
 /**
@@ -41,10 +48,23 @@ export function translate(value: unknown, vmId: string, direction: Direction, pr
 
   const [from, to] = direction === "out" ? [environments?.vm, environments?.client] : [environments?.client, environments?.vm];
   // T3's `t3-thread://v2/<environment>/<thread>` links, and the hosted `/threads/<environment>/<thread>` form.
-  const link = (item: string) =>
-    from && to && item.includes(from)
-      ? item.replaceAll(`t3-thread://v2/${from}/`, `t3-thread://v2/${to}/`).replaceAll(`/threads/${from}/`, `/threads/${to}/`)
-      : item;
+  const threadLink = (item: string) => {
+    if (!from || !to || !item.includes(from)) return item;
+    if (direction === "out") return item.replaceAll(`t3-thread://v2/${from}/`, `t3-thread://v2/${to}/`).replaceAll(`/threads/${from}/`, `/threads/${to}/`);
+    return item.replace(/(t3-thread:\/\/v2\/|\/threads\/)([\w-]+)\/([\w%.~:-]*)/g, (match, prefix: string, environment: string, thread: string) =>
+      environment !== from || environments?.elsewhere?.(decoded(thread)) ? match : `${prefix}${to}/${thread}`);
+  };
+  // A run can be on another VM than the text that links to it. On the way in, only this VM's own get its ID, as for threads.
+  const runVm = (environment: string) => (environment === environments?.vm ? vmId : environments?.vmOf?.(environment));
+  const runLink = (item: string) => {
+    if (!from || !to || !item.includes("/workflows?env=")) return item;
+    if (direction === "in") return item.replaceAll(`/workflows?env=${from}&run=${runOnVm(vmId, "")}`, `/workflows?env=${to}&run=`);
+    return item.replace(/\/workflows\?env=([\w-]+)&run=/g, (match, environment: string) => {
+      const owner = runVm(environment);
+      return owner ? `/workflows?env=${to}&run=${runOnVm(owner, "")}` : match;
+    });
+  };
+  const link = (item: string) => runLink(threadLink(item));
 
   const path = (item: string) => {
     for (const checkout of checkouts) {
@@ -70,16 +90,31 @@ export function translate(value: unknown, vmId: string, direction: Direction, pr
       }
       // Only a confirmed fleet thread can be opened through the bridge. Options and
       // pending moves still name the actual peer, as does every external handoff.
-      if (direction === "out" && (copy.state === "departed" || key === "linkedSender") &&
+      if (direction === "out" && (copy.state === "departed" || key === "linkedSender" || key === "delegatedFrom") &&
         typeof copy.environmentId === "string" && typeof copy.threadId === "string" &&
         environments?.localThread?.(copy.environmentId, copy.threadId)) {
         copy.environmentId = environments.client;
+      }
+      // The run a thread is a step of.
+      const runOwner = direction === "out" && key === "workflowRun" ? runVm(String(copy.environmentId)) : undefined;
+      if (runOwner) {
+        copy.environmentId = environments!.client;
+        copy.runId = runOnVm(runOwner, String(copy.runId));
       }
       return copy;
     }
     return item;
   };
   return visit(value, "");
+}
+
+/** An ID as a link holds it. A malformed one names no thread. */
+function decoded(id: string) {
+  try {
+    return decodeURIComponent(id);
+  } catch {
+    return "";
+  }
 }
 
 /** The project a client path points into, if any. */

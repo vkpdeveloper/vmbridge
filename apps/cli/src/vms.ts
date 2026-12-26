@@ -1,7 +1,7 @@
 // `vmbridge ls`, `new`, `wake`, `sleep` and `rm`: the VMs, for people and scripts. Only what a command answers goes to
 // stdout. Progress, questions and errors go to stderr.
 import { createInterface } from "node:readline/promises";
-import { releaseWarning, type DeviceVm, type VmActionEvent, type VmState } from "@vmbridge/contracts";
+import { deleteLoss, releaseWarning, type CapySandbox, type DeviceVm, type VmActionEvent, type VmState } from "@vmbridge/contracts";
 import { jsonLines } from "./json-lines.ts";
 import { ask, Refused } from "./sign-in.ts";
 
@@ -31,10 +31,12 @@ export function table(rows: string[][]) {
   return cells.map((row) => row.map((cell, column) => cell + " ".repeat(widths[column]! - Bun.stringWidth(cell))).join("  ").trimEnd());
 }
 
-export function vmTable(vms: DeviceVm[]) {
+/** Capy's VMs come last: no command here acts on them. */
+export function vmTable(vms: DeviceVm[], capy: CapySandbox[] = []) {
   return table([
     ["NAME", "STATE", "PROVIDER", "SIZE", "REPOSITORIES", "ID"],
     ...vms.map((vm) => [vm.name, states[vm.state], vm.providerLabel, vm.sizeLabel, vm.projects.map(({ title }) => title).join(", ") || "-", vm.id]),
+    ...capy.map(({ name, state, providerLabel, sizeLabel, id }) => [name, state === "running" ? "online" : state, providerLabel, sizeLabel, "managed by Capy", id]),
   ]);
 }
 
@@ -96,9 +98,10 @@ const stillRunning = (running: string[], vm: string, action: string) =>
 
 export async function listVms({ json }: VmOptions) {
   const { response } = await ask(path, { method: "GET" });
-  const { vms } = (await response.json()) as { vms: DeviceVm[] };
+  // Older versions of VM Bridge send no `capy`.
+  const { vms, capy = [] } = (await response.json()) as { vms: DeviceVm[]; capy?: CapySandbox[] };
   if (json) return console.log(JSON.stringify(vms, null, 2));
-  console.log(vms.length ? vmTable(vms).join("\n") : "No VMs yet. Make one with `vb new`.");
+  console.log(vms.length + capy.length ? vmTable(vms, capy).join("\n") : "No VMs yet. Make one with `vb new`.");
 }
 
 export async function newVm(choice: { provider?: string; size?: string }, options: VmOptions) {
@@ -138,7 +141,7 @@ export async function removeVm(names: string[], options: VmOptions) {
 async function confirmed(vm: DeviceVm) {
   const what = vm.existingMachine
     ? releaseWarning()
-    : `${vm.projects.length ? `It holds ${list(vm.projects.map(({ title }) => title))}. ` : ""}Its disk and any work that is not pushed are lost.`;
+    : `${vm.projects.length ? `It holds ${list(vm.projects.map(({ title }) => title))}. ` : ""}${deleteLoss(vm.workflows)}`;
   const question = createInterface({ input: process.stdin, output: process.stderr });
   // Ctrl+C and Ctrl+D close it without an answer, and without ending the line.
   const closed = new Promise<null>((resolve) => question.once("close", () => resolve(null)));

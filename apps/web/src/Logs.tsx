@@ -25,7 +25,7 @@ interface Row {
 }
 
 const sameRequest = (a: TrafficEvent, b: TrafficEvent) =>
-  a.kind === b.kind && a.operation === b.operation && a.clientId === b.clientId && a.vmId === b.vmId && a.provider === b.provider && (a.status ?? "ok") === (b.status ?? "ok");
+  a.kind === b.kind && a.operation === b.operation && a.clientId === b.clientId && a.vmId === b.vmId && a.capyId === b.capyId && a.provider === b.provider && (a.status ?? "ok") === (b.status ?? "ok");
 
 function fold(events: TrafficEvent[]): Row[] {
   const rows: Row[] = [];
@@ -137,7 +137,7 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
     return events.filter((event) => {
       if (!logFilters[filter].match(event)) return false;
       if (!needle) return true;
-      const haystack = [event.operation, event.reason, event.provider, event.kind, clients.get(event.clientId ?? ""), vms.get(event.vmId ?? "")?.name].join(" ").toLowerCase();
+      const haystack = [event.operation, event.reason, event.provider, event.kind, clients.get(event.clientId ?? ""), vms.get(event.vmId ?? "")?.name ?? event.vmName].join(" ").toLowerCase();
       return haystack.includes(needle);
     });
   }, [events, query, filter, clients, vms]);
@@ -224,7 +224,7 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
             const vm = last.vmId ? vms.get(last.vmId) : undefined;
             const provider = vm?.provider ?? last.provider;
             // Phones have no room for the source column, so what a line is about goes above it.
-            const subject = vm?.name ?? provider;
+            const subject = vm?.name ?? last.vmName ?? provider;
             const device = last.clientId ? clients.get(last.clientId) : undefined;
             const average = row.count > 0 ? Math.round(row.totalMs / row.count) : 0;
             return (

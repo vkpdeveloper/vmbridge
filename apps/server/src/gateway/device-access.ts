@@ -73,7 +73,11 @@ const assetTags = new Set(["workspace-file", "media-file", "draft-workspace-file
 
 /** From T3's own map of what each request needs (`RPC_REQUIRED_SCOPES`), for the requests VM Bridge serves. */
 const rules = new Map<string, Rule>([
-  ...tags("server.probe server.reportClientActivity server.discoverSourceControl pullRequests.subscribeRefreshes pullRequests.subscribeLinkedThreadRefreshes pullRequests.routingIdentity issueTrackers.list", { read: true }),
+  ...tags("server.reportClientActivity", { read: true, ask: (payload, view) => ({
+    ...payload,
+    scopes: ((payload.scopes ?? []) as Wire[]).filter((scope) => (scope.cwd === undefined || view.path(scope.cwd)) && (scope.threadId === undefined || view.thread(scope.threadId))),
+  }) }),
+  ...tags("server.probe server.discoverSourceControl pullRequests.subscribeRefreshes pullRequests.subscribeLinkedThreadRefreshes pullRequests.routingIdentity issueTrackers.list", { read: true }),
   ...tags("sourceControl.lookupRepository mcpGateway.servers mcpGateway.serverIcons", { read: true, allProjects: true }),
   ...tags("git.resolvePullRequest", { read: true, allProjects: true, names: true }),
   // Naming a folder here would start waking its VM.
@@ -102,6 +106,8 @@ const rules = new Map<string, Rule>([
     read: true,
     answer: (value, view) => ({ ...value, tasks: ((value.tasks ?? []) as Wire[]).filter((task) => ofProject(task, view)).map(({ webhook, ...task }) => (view.access.level === "view" || !webhook ? task : { ...task, webhook })) }),
   }),
+  // A run or a file says of no project it is only about that one. `View.settings` tells a device for some that they are off.
+  ...tags("workflows.subscribe workflows.counts workflows.get workflows.about workflows.getDefinition", { read: true, allProjects: true }),
   ...tags("subscribePreviewEvents", { read: true, answer: (event, view) => (view.thread(event.threadId) ? event : undefined) }),
   ...tags("subscribeDiscoveredLocalServers", { read: true, answer: keep("servers", (server, view) => [server.agent, server.terminal].some((link) => view.thread((link as Wire | null)?.threadId))) }),
   ...tags("filesystem.getMetadata", { read: true, ask: (payload, view) => ({ ...payload, paths: (Array.isArray(payload.paths) ? payload.paths : []).map((path) => (view.path(path) ? path : null)) }) }),
@@ -139,6 +145,8 @@ const rules = new Map<string, Rule>([
     pullRequests.requestReviewers pullRequests.setLabels pullRequests.generateReviewGuide pullRequests.reportState
     preview.open preview.resize preview.adjust preview.close preview.reportStatus`,
   { names: true }),
+  // A draft's key stays in VM Bridge until a message the device may send names it.
+  ...tags("secrets.storePasted", { names: ["threadId"], draft: true }),
   ...tags("secrets.answerRequest agentFeedback.answerRequest mcpApps.callTool", { names: ["threadId"] }),
   ...tags("mcpApps.updateModelContext", { names: ["threadId", "conversationThreadId"] }),
   // An upload's ID is a random one only whoever made it knows.
@@ -246,8 +254,11 @@ export class View {
   settings(settings: Wire): Wire {
     const shown = { ...settings, enablePreviewTunnel: false };
     if (!this.allowed) return shown;
-    const overrides = Object.entries((settings.projectSettingsOverrides ?? {}) as Wire).filter(([id]) => this.project(id));
-    return { ...shown, mcpServers: {}, ...(settings.projectSettingsOverrides ? { projectSettingsOverrides: Object.fromEntries(overrides) } : {}) };
+    const byProject = ["projectSettingsOverrides", "projectScriptOverrides", "projectAutoPullOverrides", "projectAgentBrowserAccessOverrides"].flatMap((key) =>
+      settings[key] ? [[key, Object.fromEntries(Object.entries(settings[key] as Wire).filter(([id]) => this.project(id)))]] : [],
+    );
+    const approvals = ((settings.codexMcpToolApprovals ?? []) as Wire[]).filter((approval) => this.project(approval.projectId));
+    return { ...shown, mcpServers: {}, eagerMcpServers: [], workflowsEnabled: false, ...Object.fromEntries(byProject), codexMcpToolApprovals: approvals };
   }
 }
 

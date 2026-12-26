@@ -10,9 +10,12 @@ import type { Fleet } from "../src/fleet.ts";
 import { mcpUpstream } from "../src/gateway/mcp-upstream.ts";
 import { destination } from "../src/gateway/peer-target.ts";
 import { Hub } from "../src/gateway/hub.ts";
+import { McpProxy } from "../src/mcp/proxy.ts";
+import { McpServers } from "../src/mcp/servers.ts";
+import { McpTunnels } from "../src/mcp/tunnels.ts";
 import { providers } from "../src/providers/index.ts";
 import type { Box } from "../src/providers/types.ts";
-import { Settings } from "../src/settings.ts";
+import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { Backend } from "../src/vm/backend.ts";
@@ -385,4 +388,65 @@ test("provider sessions cross an Authorization preview only inside the verified 
   environmentId = "replacement";
   expect((await mcpUpstream(t.hub, request("POST"), "docs--superserve")).status).toBe(403);
   expect(requests).toHaveLength(4);
+});
+
+test("an agent on a VM reaches MCP servers through VM Bridge, and only with its VM's token", async () => {
+  const sessions: (string | null)[] = [];
+  using upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      sessions.push(request.headers.get("mcp-session-id"));
+      expect(request.headers.get("authorization")).toBe("Bearer service-key");
+      if (request.method === "DELETE") return new Response(null, { status: 200 });
+      const { id, method, params } = (await request.json()) as { id: number; method: string; params: { protocolVersion?: string } };
+      const result = method === "initialize" ? { protocolVersion: params.protocolVersion, capabilities: {}, serverInfo: { name: "s", version: "1" } } : { echoed: request.headers.get("mcp-method") };
+      return Response.json({ jsonrpc: "2.0", id, result }, { headers: { "mcp-session-id": "upstream", "set-cookie": "private" } });
+    },
+  });
+  using t = setup("http://127.0.0.1:1");
+  const { fleet } = t.hub;
+  const connected = ["daytona"];
+  Object.assign(fleet, { connected: () => connected });
+  const servers = new McpServers(new Secrets(t.hub.store.db, testEncryption));
+  const tunnels = new McpTunnels(fleet, servers, new McpProxy(servers), t.hub.store);
+  servers.onChange = () => tunnels.sync();
+  try {
+    servers.add("work", { type: "http", url: upstream.url.href, headers: { Authorization: "Bearer service-key" } });
+    const { url, token } = tunnels.entries("daytona")[0]!;
+    expect(tunnels.entries("superserve")[0]!.token).not.toBe(token);
+    // Repositories the user does not trust get none of it.
+    const own = { repo: "a/b" };
+    const row = { provider: "e2b" as const, size: "4x8", state: "ready" as const, createdAt: 0 };
+    t.hub.store.insertVm({ ...row, id: "separate", name: "separate", own: { ...own, separate: { github: true, agent: null } } });
+    t.hub.store.insertVm({ ...row, id: "limited", name: "limited", own: { ...own, internet: { hosts: [], added: [] } } });
+    expect([tunnels.entries("separate"), tunnels.entries("limited")]).toEqual([[], []]);
+    await reachable(url, true);
+    const post = (method: string, headers: Record<string, string> = {}) =>
+      fetch(url, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { protocolVersion: "2025-11-25" } }) });
+
+    const hello = await post("initialize");
+    expect(hello.headers.get("mcp-session-id")).toBe("upstream");
+    expect(hello.headers.get("set-cookie")).toBeNull();
+    // Newer versions of the protocol have headers of their own.
+    expect(await (await post("tools/list", { "mcp-session-id": "upstream", "mcp-method": "tools/list" })).json()).toMatchObject({ result: { echoed: "tools/list" } });
+    expect(sessions.at(-1)).toBe("upstream");
+    expect((await fetch(url, { headers: { authorization: `Bearer ${token}` } })).status).toBe(405);
+    expect((await fetch(url, { method: "DELETE", headers: { authorization: `Bearer ${token}`, "mcp-session-id": "upstream" } })).status).toBe(200);
+
+    const before = sessions.length;
+    expect((await post("tools/list", { authorization: `Bearer ${tunnels.entries("superserve")[0]!.token}` })).status).toBe(403);
+    expect((await post("tools/list", { origin: "https://page.example" })).status).toBe(403);
+    expect(sessions.length).toBe(before);
+
+    // The last server gone closes the way in, and a new one opens it again.
+    servers.remove("work");
+    await reachable(url, false);
+    servers.add("work", { type: "http", url: upstream.url.href, headers: { Authorization: "Bearer service-key" } });
+    await reachable(url, true);
+    connected.length = 0;
+    fleet.emit("offline", "daytona");
+    await reachable(url, false);
+  } finally {
+    tunnels.close();
+  }
 });

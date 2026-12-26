@@ -61,6 +61,13 @@
       { "id": "p2", "title": "atlas", "icon": { "kind": "monogram", "text": "AT", "color": "sky" }, "url": "https://github.com/acme/atlas", "branch": "main", "vmIds": ["vm1", "vm3"], "createdAt": -2592000000 },
       { "id": "p3", "title": "billing", "icon": { "kind": "monogram", "text": "BI", "color": "emerald" }, "url": "https://github.com/acme/billing", "branch": "develop", "vmIds": ["vm2"], "createdAt": -2592000000 }
     ],
+    "capy": {
+      "connected": true, "state": "running", "error": null, "provider": "instabox", "canUse": [{ "id": "instabox", "label": "Instabox", "added": true }],
+      "sandboxes": [
+        { "id": "01JAAAAAAAAAAAAAAAAAFERN01", "name": "Capy FERN01", "provider": "instabox", "providerLabel": "Instabox", "sizeLabel": "8 vCPU, 16 GB", "state": "running", "dock": "dock_01jaaaaaaaaaaaaaaaaaaaaaaa", "createdAt": -900000 },
+        { "id": "01JAAAAAAAAAAAAAAAAALAKE02", "name": "Capy LAKE02", "provider": "daytona", "providerLabel": "Daytona", "sizeLabel": "4 vCPU, 8 GB", "state": "asleep", "dock": null, "createdAt": -7200000 }
+      ]
+    },
     "passwordSource": null,
     "budget": { "monthlyUsd": 50, "stopAtLimit": false, "spent": { "amount": 18.42, "partial": false }, "monthStart": 0, "level": "ok" }
   },

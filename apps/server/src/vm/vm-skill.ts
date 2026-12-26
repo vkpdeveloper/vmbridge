@@ -7,7 +7,7 @@ export const vmFactsPath = `${root}/vm.json`;
 
 const skillMd = `---
 name: vmbridge-vm
-description: How the cloud VM you run on behaves. It sleeps when no agent works, which can end servers and background jobs. Read this before you start a server or a long job, before you plan something for later, when a process, server or disk space is gone, and before you finish a change people can see in a browser.
+description: How the cloud VM you run on behaves. It sleeps when no agent works, which can end servers and background jobs. Read this before you start a server or a long job, before you plan something for later, when a process, server or disk space is gone, when the user asks about their other projects or threads, and before you finish a change people can see in a browser.
 ---
 
 # The VM you run on
@@ -18,6 +18,7 @@ VM Bridge runs this VM and puts it to sleep when no agent works on it. The user 
 - \`memorySurvivesSleep\`: when true, processes stop during sleep and go on after it. When false, sleep ends every process and only files stay.
 - \`size\`: its vCPUs and memory. \`df -h /workspace\` shows the disk.
 - \`usersOwnMachine\`: when it is there, this is the user's own computer and not a VM made for you. It stays on when the VM sleeps. Change and delete only what you made, and ask before you install system packages, change system settings or restart it.
+- \`otherVms\`: when it is there, pass it as \`environmentId\` to T3 Code's thread and project tools to work with the projects and threads on the user's other VMs. Without it, those tools cover only this VM.
 - \`budget\`: the user's budget for all VMs this month and what is left of it, in dollars. Null when none is set.
 
 ## Work that takes long

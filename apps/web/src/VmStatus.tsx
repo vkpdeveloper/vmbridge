@@ -1,7 +1,8 @@
-import type { VmCost, VmInfo } from "@vmbridge/contracts";
+import type { CapySandbox, VmCost, VmInfo } from "@vmbridge/contracts";
 import { vmStatus, type VmStatus } from "@/lib/vm-status";
 import { cn } from "@/lib/utils";
 import { useTick } from "./api.ts";
+import { CapyLogo } from "./brand.tsx";
 import { money } from "./Costs.tsx";
 import { useChanges } from "./motion.tsx";
 
@@ -26,6 +27,36 @@ export function StatusDot({ dot, text, className, children }: { dot: string; tex
       <span key={changes} className={cn("truncate", changes > 0 && "swap")}>
         {children}
       </span>
+    </span>
+  );
+}
+
+const capyLooks = {
+  running: { ...looks.idle, label: "Running" },
+  asleep: { ...looks.asleep, label: "Asleep" },
+  deleting: { ...looks.asleep, label: "Deleting" },
+} satisfies Record<CapySandbox["state"], { dot: string; text: string; label: string }>;
+
+export function CapyStatusLabel({ state, className }: { state: CapySandbox["state"]; className?: string }) {
+  const { label, ...look } = capyLooks[state];
+  return (
+    <StatusDot {...look} className={className}>
+      {label}
+    </StatusDot>
+  );
+}
+
+/** Whose VM it is, and the dock it came through by Capy's ID for it, the only name Capy gives VM Bridge. */
+export function ManagedByCapy({ dock, className }: { dock: string | null; className?: string }) {
+  return (
+    <span className={cn("flex min-w-0 items-center gap-2 text-xs text-muted-foreground", className)}>
+      <CapyLogo />
+      <span className="shrink-0">Managed by Capy</span>
+      {dock && (
+        <span className="truncate font-mono" title={`Capy dock ${dock}`}>
+          {dock}
+        </span>
+      )}
     </span>
   );
 }

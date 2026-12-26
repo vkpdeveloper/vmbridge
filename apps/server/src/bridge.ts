@@ -12,6 +12,7 @@ import { Clones } from "./gateway/clones.ts";
 import { CodexGateway } from "./gateway/codex.ts";
 import { Commands } from "./gateway/exec.ts";
 import { FileTrees } from "./gateway/files.ts";
+import { FleetLinks } from "./gateway/fleet-links.ts";
 import { T3Gateway } from "./gateway/http.ts";
 import { openCodeLauncher } from "./gateway/opencode-launch.ts";
 import { OpenCodeGateway } from "./gateway/opencode.ts";
@@ -22,6 +23,9 @@ import { LinkedTasks } from "./gateway/linked-tasks.ts";
 import { RemoteBranches } from "./gateway/repos.ts";
 import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
+import { McpProxy, type StartCommand } from "./mcp/proxy.ts";
+import { McpServers, type LocalMcp } from "./mcp/servers.ts";
+import { McpTunnels } from "./mcp/tunnels.ts";
 import { Moves } from "./moves.ts";
 import { Notifications } from "./notifications.ts";
 import { terminalAgents } from "./gateway/terminal-launch.ts";
@@ -49,6 +53,8 @@ export interface BridgeRuntime {
   /** Skills and instructions files on the machine VM Bridge runs on. Absent where there is none, such as on Workers. */
   machine?: Machine;
   peers?: (hub: Hub) => PeerRoutes;
+  /** MCP servers set up on that machine, and running programs there. Absent on Workers too. */
+  mcp?: LocalMcp & { start: StartCommand };
   openCodeDomain?: string;
   /** Runs once encryption is open, before the fleet reads any saved value: moves older data in, seals or drops plain values. */
   prepare(parts: { encryption: Encryption; migrated: boolean; markMigrated: () => void; secrets: Secrets; store: Store; skills: Skills }): void;
@@ -75,6 +81,17 @@ export function openBridge(runtime: BridgeRuntime) {
     fleet.emit("changed");
     void fleet.shareSkills();
   });
+  const mcp = new McpServers(secrets, runtime.mcp);
+  const mcpProxy = new McpProxy(mcp, runtime.mcp?.start);
+  const mcpTunnels = new McpTunnels(fleet, mcp, mcpProxy, store);
+  fleet.mcp = mcpTunnels;
+  mcp.onStatus = () => fleet.emit("changed");
+  mcp.onChange = () => {
+    fleet.emit("changed");
+    mcpTunnels.sync();
+    // Settings files only, so nothing restarts. Agents read them as a session starts.
+    void fleet.shareSkills();
+  };
   const stats = new Stats(fleet, store);
   const openCodeSessions = new OpenCodeSessions(fleet);
   const githubToken = (repository: string) => fleet.githubToken(repository);
@@ -86,8 +103,8 @@ export function openBridge(runtime: BridgeRuntime) {
   fleet.paths = (project) => files.paths(project);
   const budget = new Budget(settings, usage);
   fleet.refusal = (provider) => (isFree(provider) ? null : budget.refusal());
-  const facts = new VmFacts(store, budget, fleet);
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);
+  const facts = new VmFacts(store, budget, fleet, (vmId) => hub.fleetLinks?.reach(vmId));
   agents.onChange = () => {
     fleet.emit("changed");
     void hub.credentialsChanged().catch(() => {});
@@ -95,6 +112,7 @@ export function openBridge(runtime: BridgeRuntime) {
   const notifications = new Notifications(secrets, settings, store, traffic);
   hub.on("thread", (vmId, thread, before) => notifications.threadChanged(vmId, thread, before));
   hub.on("close", () => notifications.close());
+  hub.on("close", () => void mcpTunnels.close());
   const clones = new Clones(hub);
   const clients = new Clients(db);
   // What a VM's agents pushed before it slept is what the "@" menu lists while it sleeps, when the VM gave no list.
@@ -102,6 +120,7 @@ export function openBridge(runtime: BridgeRuntime) {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
   const peers = runtime.peers?.(hub);
+  if (peers) hub.fleetLinks = new FleetLinks(hub, peers);
   const linkedTasks = new LinkedTasks(hub, peers);
   hub.awaitsLinked = (vmId, threads) => linkedTasks.holds(vmId, threads);
   const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active, files, new Terminals(hub), peers);
@@ -125,7 +144,7 @@ export function openBridge(runtime: BridgeRuntime) {
     if (fleet.moving(vmId)) void moves.dismiss(vmId).catch(() => {});
   });
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, linkedTasks, moves, notifications, gateway, commands, opencode, ports, clients, auth };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, mcp, mcpTunnels, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, linkedTasks, moves, notifications, gateway, commands, opencode, ports, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

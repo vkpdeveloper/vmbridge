@@ -118,6 +118,9 @@ export async function movingVm(from: ProviderId = "boxd") {
     messages: [],
   };
   save(join(old, ".vmbridge/t3/userdata/state.json"), JSON.stringify(state));
+  // T3 keeps the runs, their history and the webhooks' addresses in its database.
+  save(join(old, ".vmbridge/t3/workflows/release.ts"), "a workflow\n");
+  save(join(old, ".vmbridge/t3/userdata/statev2.sqlite"), "T3's database");
   store.insertProject({ id: "p1", url: "https://git.example.invalid/acme/app.git", branch: "main", title: "app", createdAt: 1 });
   store.addProjectVm("p1", vm.id);
   store.setCheckout("p1", vm.id, "/workspace/app");
@@ -157,6 +160,8 @@ export function expectWork(machine: Machine) {
   expect(git(at(".vmbridge/t3/worktrees/app/fix"), "status", "--porcelain", "--branch")).toBe("## fix\n?? b.txt\n");
   expect(git(at("app"), "worktree", "list", "--porcelain")).toContain(at(".vmbridge/t3/worktrees/app/fix"));
   expect(readFileSync(at(".vmbridge/claude/projects/-workspace-app/session.jsonl"), "utf8")).toBe("a session\n");
+  expect(readFileSync(at(".vmbridge/t3/workflows/release.ts"), "utf8")).toBe("a workflow\n");
+  expect(readFileSync(at(".vmbridge/t3/userdata/statev2.sqlite"), "utf8")).toBe("T3's database");
   expect(readFileSync(at(".vmbridge/opencode/password"), "utf8")).toBe("opencode password");
   expect(readFileSync(at(".vmbridge/opencode/v2/data/opencode.db"), "utf8")).toBe("OpenCode 2 sessions");
   expect(readFileSync(machine.path("home/.local/share/opencode/opencode.db"), "utf8")).toBe("T3's OpenCode sessions");
