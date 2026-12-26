@@ -11,7 +11,7 @@ import type { DocsGroup } from "@/components/DocsNav";
 import { DocsAside, DocsContents, DocsSection, sectionNumbers } from "@/components/DocsPage";
 import { Topology } from "@/components/Topology";
 import { copy } from "@/lib/copy";
-import { agent37PricingUrl, commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
+import { agent37PricingUrl, commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providerList, providers, vmLatency } from "@/lib/data";
 import { agentPrompt } from "@/lib/prompt";
 import { openGraph, site } from "@/lib/site";
 import { cloudflareButton, innerPad, primaryButton, railShell, railwayButton, secondaryButton } from "@/lib/styles";
@@ -144,7 +144,7 @@ export default function Docs() {
                 items={[
                   "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
                   "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
-                  "Several providers at once: Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead, ComputeSDK and AWS. Pick one per repository, or let new VMs use the default.",
+                  `Use several providers at once. VM Bridge supports ${providerList}. Pick one per repository, or let new VMs use the default.`,
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
@@ -155,15 +155,15 @@ export default function Docs() {
 
             <Section id="install" title="Install">
               <p>
-                VM Bridge runs on macOS and Linux. You need an account with one of the supported providers (we recommend{" "}
+                VM Bridge runs on macOS and Linux. You need an account with one of the supported providers. We recommend{" "}
                 <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
                   Instabox
                 </a>
-                , and{" "}
+                . ComputeSDK gives you one balance across 34 providers,{" "}
                 <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
                   Agent37
                 </a>{" "}
-                is the cheapest), and T3 Code on the devices you want to
+                is the cheapest, and Boat runs VMs in the environment you choose. You also need T3 Code on the devices you want to
                 pair, or OpenCode 2 on the computers you run <Code>vb opencode</Code> from. One command installs the server, the dashboard and the
                 command line, as one file in <Code>~/.local/bin</Code> with <Code>vb</Code> as a short name:
               </p>
@@ -597,20 +597,34 @@ npm install -g --prefix ~/.local vercel`}</Block>
               <List
                 items={[
                   <>
+                    <strong>Instabox</strong> is the one we recommend. It uses the agent-browser template.
+                  </>,
+                  <>
+                    <strong>ComputeSDK</strong> reaches 34 providers with one key and one balance. Under ComputeSDK options in Accounts, pick
+                    the ones you want or leave the choice to ComputeSDK, and set the region, the disk, how VMs sleep and how long one may
+                    run. By default a sleeping VM is saved as files: your repositories and home folder, but not packages installed
+                    with apt. On Blaxel and Vercel, only your repositories are saved.
+                  </>,
+                  <>
+                    <strong>Agent37</strong> is the cheapest, with the lowest hourly price at every size it offers (
+                    <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
+                      pricing
+                    </a>
+                    ). It saves memory when a VM sleeps, so T3 keeps running through a wake. Its preview address carries your
+                    API key in a header that Agent37 removes before the request reaches the VM.
+                  </>,
+                  <>
+                    <strong>Boat</strong> VMs start in the Boat environment you choose.
+                  </>,
+                  <>
                     <strong>boxd</strong> wakes a sleeping VM on any request to it, so VM Bridge closes its connection before it puts one to sleep.
                   </>,
                   <>
                     <strong>Daytona</strong> uses container sandboxes, which stop rather than pause. Files stay, and T3 starts fresh on wake.
                   </>,
                   <>
-                    <strong>Boat</strong> VMs start in the Boat environment you choose.
-                  </>,
-                  <>
                     <strong>Railway</strong> has no pause. Sleep saves a checkpoint and removes the VM. Wake creates a new VM from it. Railway needs
                     an account or workspace API token and an environment ID.
-                  </>,
-                  <>
-                    <strong>Instabox</strong> is the one we recommend. It uses the agent-browser template.
                   </>,
                   <>
                     <strong>E2B</strong> fixes CPU and memory per template. VM Bridge builds one template per size in your account the first time
@@ -622,14 +636,6 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     it over SSH, so it needs the <Code>ssh</Code> command and does not run on Cloudflare Workers.
                   </>,
                   <>
-                    <strong>Agent37</strong> is the cheapest, with the lowest hourly price at every size it offers (
-                    <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
-                      pricing
-                    </a>
-                    ). It saves memory when a VM sleeps, so T3 keeps running through a wake. Its preview address carries your
-                    API key in a header that Agent37 removes before the request reaches the VM.
-                  </>,
-                  <>
                     <strong>microsandbox</strong> runs microVMs on Shared or Performance compute with configurable NVMe root disks and disk snapshots.
                     Sleep stops the VM (keeping its disk) and wake starts it again; commands and files go over the guest-agent WebSocket relay so it
                     runs on Cloudflare Workers too.
@@ -638,12 +644,6 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     <strong>Cubicle</strong> saves memory when a VM sleeps, so T3 keeps running through a wake, and a sleeping VM costs nothing. Its
                     pay-as-you-go plan deletes a VM left asleep for 14 days. Commands go up as files, so they stay out of Cubicle&apos;s
                     command history.
-                  </>,
-                  <>
-                    <strong>ComputeSDK</strong> reaches 34 providers with one key and one balance. Under ComputeSDK options in Accounts, pick
-                    the ones you want or leave the choice to ComputeSDK, and set the region, the disk, how VMs sleep and how long one may
-                    run. By default a sleeping VM is saved as files: your repositories and home folder, but not packages installed
-                    with apt. On Blaxel and Vercel, only your repositories are saved.
                   </>,
                   <>
                     <strong>AWS</strong> runs VMs on EC2 spot instances in your own account, in one region. Accounts has a command for AWS

@@ -1,3 +1,5 @@
+import { providers } from "./data";
+
 /**
  * Every sentence on the landing page. Components read from here and hold no text of their own.
  * Facts such as commands, provider names and timings live in data.ts.
@@ -52,7 +54,7 @@ export const copy = {
       },
       {
         title: "Choose a provider",
-        body: "Add a key for Instabox (recommended), Agent37 (cheapest) or twelve more. Then connect GitHub, sign in your agents, and set VM size and idle timeout.",
+        body: `Choose from ${providers.length} providers, including Instabox, ComputeSDK, Agent37 and Boat. Connect GitHub, sign in your agents and set VM size and idle time.`,
       },
       {
         title: "Pair T3 Code or OpenCode",
@@ -159,10 +161,10 @@ export const copy = {
     },
   },
 
-  /** The fifteen providers on a ring around the bridge mark. */
+  /** The providers on a ring around the bridge mark. */
   providers: {
     /** 40 */
-    title: "Fifteen supported sandbox providers",
+    title: `${providers.length} supported sandbox providers`,
     /** 150 */
     body: "Your agents, on any cloud, and you can leave whenever you like. Use your own accounts and API keys, with several providers at once.",
   },

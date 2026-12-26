@@ -159,15 +159,14 @@ export default function RailwayGuide() {
                     <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className={link}>
                       Instabox
                     </a>
-                    ,{" "}
+                    . ComputeSDK covers 34 providers with one key,{" "}
                     <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className={link}>
                       Agent37
                     </a>{" "}
-                    is the cheapest, and{" "}
+                    is the cheapest, and Boat lets you choose an environment. See{" "}
                     <Link href="/docs#providers" className={link}>
-                      the others
-                    </Link>{" "}
-                    work too.
+                      all providers
+                    </Link>.
                   </>,
                   "A sign-in for your agents: ChatGPT for Codex, a Claude account or an OpenCode key.",
                   "T3 Code or OpenCode 2 on your computer.",
