@@ -25,7 +25,7 @@ export interface Provider {
 
 /** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
 export const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
-/** Agent37 has the lowest hourly prices (see apps/server/src/pricing.ts): listed second, with its pricing page through VM Bridge's referral. */
+/** Agent37 has the lowest hourly prices (see apps/server/src/pricing.ts): pricing page through VM Bridge's referral. */
 export const agent37PricingUrl = "https://www.agent37.com/pricing?ref=vmbridge";
 
 export const providers: Provider[] = [
@@ -45,6 +45,21 @@ export const providers: Provider[] = [
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
   },
   {
+    id: "computesdk",
+    name: "ComputeSDK",
+    logo: "/providers/computesdk.svg",
+    tile: "#000",
+    inset: "0%",
+    color: "#94a3b8",
+    sleep: "Files saved, or pause",
+    wake: "New VM from the saved files, or resume",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Public preview URL",
+    safetyNet: "Deleted after the longest run you set, 12 hours by default",
+    measured: { ready: "19 to 22 s", wakeSeconds: [22, 26] },
+  },
+  {
     id: "agent37",
     name: "Agent37",
     logo: "/providers/agent37.svg",
@@ -58,6 +73,21 @@ export const providers: Provider[] = [
     reach: "Private preview with a key header",
     safetyNet: "Sleeps after 60 min without traffic",
     measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
+  },
+  {
+    id: "boat",
+    name: "Boat",
+    logo: "/providers/boat.svg",
+    tile: "#fff",
+    inset: "18%",
+    color: "#5b7cfa",
+    sleep: "Stop, disk kept",
+    wake: "Resume",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 4 GB",
+    idleMinutes: 30,
+    reach: "Preview host with a cookie",
+    safetyNet: "Stops 12 h after start",
   },
   {
     id: "boxd",
@@ -88,21 +118,6 @@ export const providers: Provider[] = [
     reach: "Private preview with a token header",
     safetyNet: "Stops after 60 min without traffic",
     measured: { ready: "16 to 19 s", wakeSeconds: [10, 11], browseMs: 156 },
-  },
-  {
-    id: "boat",
-    name: "Boat",
-    logo: "/providers/boat.svg",
-    tile: "#fff",
-    inset: "18%",
-    color: "#5b7cfa",
-    sleep: "Stop, disk kept",
-    wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
-    defaultSize: "2 vCPU, 4 GB",
-    idleMinutes: 30,
-    reach: "Preview host with a cookie",
-    safetyNet: "Stops 12 h after start",
   },
   {
     id: "railway",
@@ -224,21 +239,6 @@ export const providers: Provider[] = [
     safetyNet: "Pauses 60 min after start, pushed back while agents work",
   },
   {
-    id: "computesdk",
-    name: "ComputeSDK",
-    logo: "/providers/computesdk.svg",
-    tile: "#000",
-    inset: "0%",
-    color: "#94a3b8",
-    sleep: "Files saved, or pause",
-    wake: "New VM from the saved files, or resume",
-    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
-    defaultSize: "4 vCPU, 8 GB",
-    reach: "Public preview URL",
-    safetyNet: "Deleted after the longest run you set, 12 hours by default",
-    measured: { ready: "19 to 22 s", wakeSeconds: [22, 26] },
-  },
-  {
     id: "aws",
     name: "AWS",
     logo: "/providers/aws.svg",
@@ -253,6 +253,10 @@ export const providers: Provider[] = [
     safetyNet: "Stops after 60 min without a connection",
   },
 ];
+
+export const providerList = new Intl.ListFormat("en").format(
+  providers.map((p) => (p.id === "aws" ? "AWS spot instances" : p.name)),
+);
 
 export const github = "https://github.com/vkpdeveloper/vmbridge";
 /** Cloudflare's deploy flow for this repository; docs/cloudflare.md walks through it. */
@@ -410,7 +414,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead, ComputeSDK and AWS spot instances. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      `VM Bridge supports ${providerList}. You can add several at once, pick a default for new VMs, and send a repository to a given provider.`,
   },
   {
     question: "Which coding agents can I use?",
