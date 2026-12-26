@@ -1,6 +1,13 @@
 /** Blog posts, newest first. Each slug has its own page under app/blog. */
 export const posts = [
   {
+    slug: "run-capy-in-your-own-cloud",
+    title: "How to run Capy in your own cloud, without owning a server",
+    description:
+      "Give every Capy thread its own VM on your Instabox, Daytona or boxd account. How to add the dock, connect it to VM Bridge and start your first thread.",
+    date: "2026-12-26",
+  },
+  {
     slug: "vm-bridge-1-1-59",
     title: "Which VM should run your coding agent?",
     description:
