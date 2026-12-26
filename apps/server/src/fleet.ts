@@ -229,6 +229,8 @@ interface Target {
   at?: { id: string; name: string };
   /** Why VM Bridge picked it. */
   reason?: string;
+  /** The user asked for this size. */
+  asked?: boolean;
 }
 
 /** Where a project's next VM comes from. */
@@ -270,6 +272,7 @@ interface NewVm {
   provider: ProviderId;
   size: VmSize;
   reason?: string;
+  asked?: boolean;
   init?: InitScript;
   thread?: boolean;
   /** The CPU to run on (see `Fleet.cpuFor`). Absent: whatever suits its repository. */
@@ -471,7 +474,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     disk: null,
   });
 
-  /** The files of a project, to guess what its builds need before VM Bridge has seen them run. Empty when unknown. */
+  /** The files of a project, to find the workflows that say whether it runs on ARM. Empty when unknown. */
   paths: (project: ProjectRow) => Promise<string[]> = async () => [];
 
   /** Why new VMs and wakes on a provider are refused now, such as a spent budget (see `Budget.refusal`). Null: they are not. */
@@ -627,22 +630,20 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * The size a new VM gets on a provider where VM Bridge always picks it, and why (see `autoNeed`): at least `askedGb`,
    * which a message can ask for. Throws when the provider has none that big.
    */
-  private async autoSize(provider: ProviderId, project: ProjectRow | null, askedGb = 0): Promise<{ size: VmSize; reason?: string }> {
+  private autoSize(provider: ProviderId, project: ProjectRow | null, askedGb = 0): { size: VmSize; reason: string; asked?: boolean } {
     const { sizes, label } = providers[provider];
     if (askedGb) {
       const asked = sizes.find((size) => size.memoryGb >= askedGb);
       if (!asked) throw new Error(`${label} has no VM with ${askedGb} GB of memory here.`);
-      return { size: asked.id, reason: "You asked for this machine." };
+      return { size: asked.id, reason: "You asked for this machine.", asked: true };
     }
-    if (!project) return { size: this.defaultSize(provider) };
-    const seen = this.store.projectMemory(project.id);
-    const need = autoNeed(seen, seen?.settled ? [] : await this.paths(project).catch(() => []));
+    const need = autoNeed((project && this.store.projectMemory(project.id)?.peakBytes) ?? null);
     return { size: (sizes.find((size) => size.memoryGb >= need.minGb) ?? sizes.at(-1)!).id, reason: need.why };
   }
 
   /** `target` at the size the project needs, where VM Bridge always picks it. */
-  private async sized<T extends { provider: ProviderId; size: VmSize }>(target: T, project: ProjectRow | null, askedGb?: number) {
-    return providers[target.provider].autoSize ? { ...target, ...(await this.autoSize(target.provider, project, askedGb)) } : target;
+  private sized<T extends { provider: ProviderId; size: VmSize }>(target: T, project: ProjectRow | null, askedGb?: number) {
+    return providers[target.provider].autoSize ? { ...target, ...this.autoSize(target.provider, project, askedGb) } : target;
   }
 
   /** Minutes a provider's VMs sit idle before they sleep. */
@@ -738,6 +739,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       at?: Target["at"];
       /** Why VM Bridge picked its provider and size. */
       reason?: string;
+      /** The user asked for its size. */
+      asked?: boolean;
       /** The CPU to run on. Absent: the cheaper one its repository runs on, and x86_64 for a VM any repository may join. */
       arch?: CpuArch;
       deleteAt?: number;
@@ -748,7 +751,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const provider = choice.provider ?? this.available(choice.url);
     const kept = choice.own ?? ownVm(this.settings.get("repoRules"), choice.url);
     const project = choice.url === undefined ? null : (this.store.projects().find(({ url }) => url === choice.url) ?? null);
-    const auto = providers[provider].autoSize && !choice.size ? await this.autoSize(provider, project) : null;
+    const auto = providers[provider].autoSize && !choice.size ? this.autoSize(provider, project) : null;
     const size = this.checkCreate(provider, auto?.size ?? choice.size, kept);
     const repo = choice.thread && choice.url ? githubName(choice.url)?.toLowerCase() : undefined;
     const own: OwnVm | null = repo ? { repo, ...kept, thread: true } : kept;
@@ -762,7 +765,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const driver = this.driver(provider);
     const id = shortId();
     if (choice.deleteAt) this.deleteAt(id, choice.deleteAt);
-    this.store.insertVm({ id, provider, name: autoName(id), size, state: "provisioning", createdAt: Date.now(), own, machine: choice.at?.name, reason: choice.reason ?? auto?.reason });
+    this.store.insertVm({ id, provider, name: autoName(id), size, state: "provisioning", createdAt: Date.now(), own, machine: choice.at?.name, reason: choice.reason ?? auto?.reason, askedGb: choice.asked ? sizeOf(provider, size).memoryGb : null });
     choice.recorded?.(id);
     this.emit("changed");
     return this.make(id, provider, size, driver, { ...choice, arch });
@@ -1396,20 +1399,29 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const wakeAt = (size: VmShape, fullMemory?: boolean) => driver.wake({ key: vm.id, size, fullMemory, labels: this.labels(), ports: vmPorts, hosts: vm.own?.internet?.hosts, sandboxId, checkpoint });
       wake.wanted.starting = true;
       try {
-        const bigger = await this.wakeSize(vm);
-        if (bigger) {
+        const resized = await this.wakeSize(vm);
+        if (resized) {
+          const { memoryGb } = resized;
+          const grows = memoryGb > sizeOf(vm.provider, vm.size).memoryGb;
           try {
-            box = await wakeAt(bigger, true);
+            box = await wakeAt(resized, grows);
             // The reason from its creation has the old size's price, and so have the prices, until `saveMachine` reads the new ones.
-            this.store.updateVm(vmId, { size: bigger.id, runningHourly: null, asleepHourly: null, reason: `Moved up to ${bigger.memoryGb} GB because its project needed more memory.` });
-            this.emit("notice", {
-              tag: `${vmId}:memory`,
-              title: `${vm.name} now has ${bigger.memoryGb} GB of memory`,
-              body: `Its work needed more than the ${sizeOf(vm.provider, vm.size).memoryGb} GB it had. The bigger machine costs more while it runs.`,
+            this.store.updateVm(vmId, {
+              size: resized.id,
+              runningHourly: null,
+              asleepHourly: null,
+              reason: grows ? `Moved up to ${memoryGb} GB because its project needed more memory.` : `Moved down to ${memoryGb} GB, which is enough for what it used.`,
             });
+            if (grows) {
+              this.emit("notice", {
+                tag: `${vmId}:memory`,
+                title: `${vm.name} now has ${memoryGb} GB of memory`,
+                body: `Its work needed more than the ${sizeOf(vm.provider, vm.size).memoryGb} GB it had. The bigger machine costs more while it runs.`,
+              });
+            }
           } catch (error) {
-            this.failed(`wake VM with ${bigger.memoryGb} GB`, error, { vmId, provider: vm.provider });
-            this.notResized.set(vmId, Infinity);
+            this.failed(`wake VM with ${memoryGb} GB`, error, { vmId, provider: vm.provider });
+            if (grows) this.notResized.set(vmId, Infinity);
           }
         }
         box ??= await wakeAt(sizeOf(vm.provider, vm.size));
@@ -2858,7 +2870,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // A VM on the user's own machine has no size to match: it is whatever the machine is.
     const { existingMachines, autoSize } = providers[target.provider];
     const { memoryGb } = sizeOf(target.provider, target.size);
-    const fits = (vm: VmRow) => existingMachines || (autoSize ? sizeOf(vm.provider, vm.size).memoryGb >= memoryGb : vm.size === target.size);
+    const fits = (vm: VmRow) => existingMachines || (autoSize ? this.memoryGb(vm) >= memoryGb : vm.size === target.size);
     return { targets: [target], picked: false, shares: (vm) => vm.provider === target.provider && fits(vm) };
   }
 
@@ -2876,7 +2888,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const provider = this.available();
       return { provider, size: this.defaultSize(provider) };
     };
-    if (!this.settings.get("pickVms")) return this.exactly(await this.sized(usual(), project, wish.memoryGb));
+    if (!this.settings.get("pickVms")) return this.exactly(this.sized(usual(), project, wish.memoryGb));
     const rule = project ? this.rule(project.url) : {};
     const named = wish.provider ?? rule.provider;
     if (named && providers[named].existingMachines) return this.exactly({ provider: named, size: this.defaultSize(named) });
@@ -2888,11 +2900,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
         !providers[provider].existingMachines && !this.settingUp(provider) && (!like || isFree(provider) === isFree(like)) && !this.cannotKeep(provider, kept),
     );
     const ruled = !wish.memoryGb && allowed.some((provider) => hasSize(provider, rule.size ?? "")) ? rule.size : undefined;
-    if (!wish.at && like && allowed.includes(like) && providers[like].autoSize) return this.exactly({ provider: like, ...(await this.autoSize(like, project, wish.memoryGb)) });
+    if (!wish.at && like && allowed.includes(like) && providers[like].autoSize) return this.exactly({ provider: like, ...this.autoSize(like, project, wish.memoryGb) });
     // Its size as a last choice, below. None that big leaves it out.
     const spare = wish.at ? undefined : allowed.find((provider) => providers[provider].autoSize);
-    const auto = spare && (await this.autoSize(spare, project, wish.memoryGb).then((picked) => ({ provider: spare, ...picked })).catch(() => undefined));
-    const need = project && !ruled && !wish.memoryGb ? await this.need(project) : projectNeed(null, []);
+    let auto: Target | undefined;
+    try {
+      if (spare) auto = { provider: spare, ...this.autoSize(spare, project, wish.memoryGb) };
+    } catch {}
+    const need = project && !ruled && !wish.memoryGb ? projectNeed(this.store.projectMemory(project.id)) : projectNeed(null);
     const wanted = (provider: ProviderId, sizes: VmShape[]) => {
       if (providers[provider].autoSize) return auto && sizeOf(provider, auto.size);
       if (wish.memoryGb) return sizes.find((size) => size.memoryGb >= wish.memoryGb!);
@@ -2952,15 +2967,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
         if (!allowed.includes(vm.provider) || (wish.at && vm.machine !== wish.at)) return false;
         if (ruled && !providers[vm.provider].autoSize) return vm.size === ruled;
         const least = wanted(vm.provider, providers[vm.provider].sizes);
-        return Boolean(least && sizeOf(vm.provider, vm.size).memoryGb >= Math.max(least.memoryGb, neededGb));
+        return Boolean(least && this.memoryGb(vm) >= Math.max(least.memoryGb, neededGb));
       },
     };
-  }
-
-  /** The memory a project needs. Its files are only looked at until it was seen running. */
-  private async need(project: ProjectRow) {
-    const seen = this.store.projectMemory(project.id);
-    return projectNeed(seen, seen ? [] : await this.paths(project).catch(() => []));
   }
 
   /** The machine a message asks for, when VM Bridge picks VMs. Where it only picks the size, a message can only ask for memory. */
@@ -2982,21 +2991,41 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * The bigger size a sleeping VM should wake at, when its projects were seen to need more memory than it has. Never a
-   * smaller one, and none for a VM a repository rule sizes.
+   * The other size a sleeping VM should wake at: a bigger one when its projects were seen to need more memory than it has,
+   * and a smaller one only where VM Bridge always picks the size (see `autoWakeSize`). None for a VM a repository rule sizes.
    */
   private async wakeSize(vm: VmRow): Promise<VmShape | null> {
-    if (!vm.checkpoint || !this.canGrow(vm)) return null;
     const { sizes, autoSize } = providers[vm.provider];
+    if (autoSize) return this.autoWakeSize(vm);
+    if (!vm.checkpoint || !this.canGrow(vm)) return null;
     const current = sizeOf(vm.provider, vm.size);
-    const upTo = this.mostMemory(vm.provider);
-    const minGb = Math.max(0, ...this.projectsOn(vm.id).map((project) => projectNeed(this.store.projectMemory(project.id), [], upTo).minGb));
+    const minGb = Math.max(0, ...this.projectsOn(vm.id).map((project) => projectNeed(this.store.projectMemory(project.id)).minGb));
     if (minGb <= current.memoryGb) return null;
-    if (autoSize) return sizes.find((size) => size.memoryGb >= minGb) ?? null;
     const market = await this.driver(vm.provider).market?.().catch(() => null);
     const hourly = market?.providers.find(({ name }) => name === vm.machine)?.hourly;
     const size = hourly && fit(sizes.filter((entry) => hourly[entry.id] !== undefined), current, { minGb, halve: false, why: null });
     return size && size.memoryGb > current.memoryGb ? size : null;
+  }
+
+  /**
+   * `wakeSize` where VM Bridge always picks the size. A VM whose disk was saved gets a new machine anyway, so it takes one
+   * that fits what was used lately, by its projects and by all of them together. Never less than the user asked for.
+   */
+  private autoWakeSize(vm: VmRow): VmShape | null {
+    if (!vm.checkpoint) return null;
+    const peaks = [this.store.peaks().get(vm.id)?.memory?.used, ...this.projectsOn(vm.id).map(({ id }) => this.store.projectMemory(id)?.peakBytes)].filter((peak) => peak !== undefined);
+    if (!peaks.length) return null;
+    const { sizes } = providers[vm.provider];
+    const current = sizeOf(vm.provider, vm.size);
+    const minGb = Math.max(autoNeed(Math.max(...peaks)).minGb, vm.askedGb ?? 0);
+    const size = sizes.find((entry) => entry.memoryGb >= minGb) ?? sizes.at(-1)!;
+    if (size.memoryGb === current.memoryGb || (size.memoryGb > current.memoryGb && !this.canGrow(vm))) return null;
+    return size;
+  }
+
+  /** The memory a VM has once awake, for whether it does for a project. */
+  private memoryGb(vm: VmRow) {
+    return ((providers[vm.provider].autoSize && this.autoWakeSize(vm)) || sizeOf(vm.provider, vm.size)).memoryGb;
   }
 
   private projectsOn(vmId: string) {
@@ -3320,8 +3349,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const target = this.newVmTarget(project.url);
     if (choice?.kind !== "create" || choice.thread || !target) return;
     if (!providers[target.provider].autoSize) return this.startEarly(projectId, target);
-    void this.sized(target, project).then(async (sized) => {
-      const arch = await this.cpuFor(sized.provider, sized.size, project);
+    const sized = this.sized(target, project);
+    void this.cpuFor(sized.provider, sized.size, project).then((arch) => {
       // One it can share may be smaller than the usual size.
       if (!this.sharedVm(project, this.exactly(sized).shares)) this.startEarly(projectId, { ...sized, arch });
     });
@@ -3461,7 +3490,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** A VM on the first of `alternatives` with one to share or that can create one. Undefined when none can. */
   private async addElsewhere(project: ProjectRow, progress: (detail: string) => void, alternatives: NewVm[], signal?: AbortSignal) {
     for (const alternative of alternatives) {
-      const target = await this.sized(alternative, project);
+      const target = this.sized(alternative, project);
       const shared = target.thread ? undefined : this.sharedVm(project, this.exactly(target).shares);
       if (shared) {
         progress(`Using ${this.store.vm(shared)?.name}`);

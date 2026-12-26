@@ -134,7 +134,7 @@ describe("saving a provider in Accounts", () => {
       store.deleteVm("a");
       // Added only now. No key is saved, so nothing is asked of AWS.
       new Settings(db).set("providers", ["aws"]);
-      store.saveBase("aws", "4x16", { snapshot: `${usual}/ami-1`, createdAt: 1 });
+      store.saveBase("aws", providers.aws.defaultSize, { snapshot: `${usual}/ami-1`, createdAt: 1 });
       expect(await save(other!)).toEqual([200, undefined]);
       expect(store.retiredSnapshots("aws")).toEqual([`${usual}/ami-1`]);
     } finally {

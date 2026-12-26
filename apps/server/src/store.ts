@@ -66,6 +66,8 @@ export interface VmRow {
   own: OwnVm | null;
   /** Why VM Bridge picked its provider and size. Null: the user or their settings did. */
   reason: string | null;
+  /** The memory the user asked for, in GB: it never wakes with less. Null: VM Bridge picked the size. */
+  askedGb: number | null;
 }
 
 /** A move of a VM to another provider (see moves.ts), kept so a restart of VM Bridge can put things right. */
@@ -142,7 +144,7 @@ const vmColumns = `id, provider, sandbox_id AS sandboxId, name, named, size, sta
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, sleep_when_done AS sleepWhenDone, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
   on_demand_hourly AS onDemandHourly, zone, arch,
-  spot_capacity AS spotCapacity, own, reason, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
+  spot_capacity AS spotCapacity, own, reason, asked_gb AS askedGb, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
   (SELECT at FROM distrusted_vms WHERE vm_id = vms.id AND trusted_at IS NULL) AS distrustedAt`;
 
 const moveColumns = "vm_id AS vmId, new_vm_id AS newVmId, provider, size, step, note, started_at AS startedAt";
@@ -354,10 +356,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     ];
   }
 
-  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & Partial<Pick<VmRow, "own" | "machine" | "reason">>) {
+  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & Partial<Pick<VmRow, "own" | "machine" | "reason" | "askedGb">>) {
     this.db.run(
-      "INSERT INTO vms (id, provider, name, size, state, created_at, own, machine, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.own ? JSON.stringify(vm.own) : null, vm.machine ?? null, vm.reason ?? null,
+      "INSERT INTO vms (id, provider, name, size, state, created_at, own, machine, reason, asked_gb) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.own ? JSON.stringify(vm.own) : null, vm.machine ?? null, vm.reason ?? null, vm.askedGb ?? null,
     );
   }
 

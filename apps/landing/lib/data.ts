@@ -248,7 +248,7 @@ export const providers: Provider[] = [
     sleep: "Stop, disk kept",
     wake: "Start (a reboot)",
     sizes: ["2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB", "16 vCPU, 64 GB"],
-    defaultSize: "4 vCPU, 16 GB",
+    defaultSize: "2 vCPU, 8 GB",
     reach: "SSH tunnel",
     safetyNet: "Stops after 60 min without a connection",
   },

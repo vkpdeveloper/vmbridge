@@ -709,6 +709,14 @@ export const migrations = [
   ALTER TABLE capy_sandboxes ADD COLUMN asleep_hourly REAL;
   ALTER TABLE capy_images ADD COLUMN region TEXT;
   `,
+  // The memory the user asked for, which a VM that wakes smaller keeps (see `Fleet.autoWakeSize`). Where nothing says why
+  // an AWS VM has its size, the user may have picked it. AWS's one base snapshot goes under its new default size.
+  `
+  ALTER TABLE vms ADD COLUMN asked_gb INTEGER;
+  UPDATE vms SET asked_gb = CAST(substr(size, instr(size, 'x') + 1) AS INTEGER)
+    WHERE provider = 'aws' AND (reason IS NULL OR reason = 'You asked for this machine.');
+  UPDATE OR REPLACE base_snapshots SET size = '2x8' WHERE provider = 'aws' AND size = '4x16';
+  `,
 ];
 
 /**
