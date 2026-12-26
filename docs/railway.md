@@ -54,7 +54,7 @@ connections open and runs timers that put idle VMs to sleep, so it has to stay r
 
 ## Updating
 
-The template deploys from this repository's main branch, where every merge is a release. When a new one lands,
+The template deploys from this repository's main branch, which can be ahead of the latest release. When main changes,
 Railway shows an update in your project. Apply it to build and run the new version. Your data stays on the volume.
 
 The dashboard also says when a new release is out, with the command `vmbridge update`. That command is for VM Bridge

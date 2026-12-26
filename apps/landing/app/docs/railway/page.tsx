@@ -291,7 +291,7 @@ vb opencode`}</Block>
 
             <Section id="updates" title="Updates">
               <p>
-                The template follows the repository&apos;s main branch, where every merge is a release. When there is a new one, Railway shows an
+                The template follows the repository&apos;s main branch, which can be ahead of the latest release. When main changes, Railway shows an
                 update in your project. Apply it there to build and run the new version. Your data stays on the volume.
               </p>
               <List
