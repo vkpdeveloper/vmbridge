@@ -243,8 +243,8 @@ export default function CapyGuide() {
 
             <Section id="running" title="Keep VM Bridge running">
               <p>
-                While VM Bridge is off, threads that run keep working, but Capy can&apos;t start, wake or delete any. To run it in the background and
-                at login:
+                While VM Bridge is off, Capy can&apos;t start, wake or delete a VM. Threads that run go on for a while, but the provider can put
+                their VM to sleep, after 30 minutes on Instabox and an hour on the others. To run VM Bridge in the background and at login:
               </p>
               <Block>vmbridge service install</Block>
               <p>A sleeping laptop can&apos;t answer Capy. For threads at any hour, run VM Bridge on a computer that stays on.</p>
