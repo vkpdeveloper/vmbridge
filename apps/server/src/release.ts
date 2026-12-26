@@ -66,12 +66,9 @@ export function releaseCheck(settings: Settings, current: string, changed: () =>
     const latest = settings.get("latestRelease")?.version;
     return latest && isNewer(latest, current) ? latest : null;
   };
-  const save = (version: string, previous: string | undefined) => {
-    // If the other check finished while this one was in flight, keep the newer result.
-    const saved = settings.get("latestRelease")?.version;
-    if (saved && saved !== previous && !isNewer(version, saved)) return;
+  const save = (version: string, checkedAt: number) => {
     const before = available();
-    settings.set("latestRelease", { version, checkedAt: Date.now() });
+    settings.set("latestRelease", { version, checkedAt });
     if (available() !== before) changed();
   };
   // Tabs can open or regain focus together. Share the check, including when GitHub is unreachable.
@@ -79,9 +76,10 @@ export function releaseCheck(settings: Settings, current: string, changed: () =>
   const refresh = async () => {
     if (Date.now() < nextCheck) return;
     nextCheck = Date.now() + 10_000;
-    const saved = settings.get("latestRelease");
     const latest = await dashboardVersion(fetcher).catch(() => null);
-    if (latest && latest !== saved?.version) save(latest, saved?.version);
+    // A redirect can announce a newer release. Only the API can withdraw one or advance its check time.
+    const saved = settings.get("latestRelease");
+    if (latest && isNewer(latest, saved?.version ?? current)) save(latest, saved?.checkedAt ?? 0);
   };
   // Keep the menu bar app up to date even when the dashboard is closed.
   const job: Job = {
@@ -91,7 +89,11 @@ export function releaseCheck(settings: Settings, current: string, changed: () =>
       const saved = settings.get("latestRelease");
       if (saved && Date.now() - saved.checkedAt < releaseCheckMs) return;
       const latest = await latestVersion(fetcher).catch(() => null);
-      if (latest) save(latest, saved?.version);
+      if (!latest) return;
+      // Keep a newer version that the dashboard found while this request was in flight.
+      const now = settings.get("latestRelease")?.version;
+      if (now && now !== saved?.version && isNewer(now, latest)) return;
+      save(latest, Date.now());
     },
   };
   return { job, available, refresh };

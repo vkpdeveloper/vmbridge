@@ -131,6 +131,24 @@ test("a failed check or an unrelated redirect leaves the update on the card", as
   }
 });
 
+test("a stale dashboard redirect cannot withdraw an update or postpone the next API check", async () => {
+  const settings = new Settings(openDatabase(":memory:"));
+  settings.set("latestRelease", { version: "1.2.0", checkedAt: 0 });
+  const check = releaseCheck(
+    settings,
+    "1.1.0",
+    () => {},
+    async (_, init) => {
+      if (init?.method === "HEAD") return Response.redirect("https://github.com/vkpdeveloper/vmbridge/releases/tag/v1.1.0");
+      return Response.json({ tag_name: "v1.3.0" });
+    },
+  );
+  await check.refresh();
+  expect(check.available()).toBe("1.2.0");
+  await check.job.run();
+  expect(check.available()).toBe("1.3.0");
+});
+
 test.each([
   ["1.2.0", "1.3.0"],
   ["1.3.0", "1.2.0"],

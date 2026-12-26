@@ -179,6 +179,13 @@ export class T3Gateway {
     this.peers = new InboundPeers(hub);
     this.expiry = setInterval(() => {
       this.peers.expire();
+      // An idle dashboard needs a new overview when the warning expires, even if no more clients try.
+      const cutoff = Date.now() - connectTroubleWindowMs;
+      if (this.unfollowedReads.length && this.unfollowedReads[0]!.at < cutoff) {
+        const hadEnough = this.unfollowedReads.length >= connectTroubleReads;
+        this.unfollowedReads = this.unfollowedReads.filter(({ at }) => at >= cutoff);
+        if (hadEnough && !this.connectTrouble()) this.hub.fleet.emit("changed");
+      }
       for (const [socket, managedLinks] of this.sockets) {
         const { clientId } = socket.data;
         if (!clients.valid(clientId)) socket.close(1008, "Session expired");
@@ -202,7 +209,6 @@ export class T3Gateway {
   private noteEnvironmentRead(address: string | undefined) {
     if (address && [...this.sockets.keys()].some((socket) => socket.data.address === address)) return;
     const now = Date.now();
-    this.unfollowedReads = this.unfollowedReads.filter(({ at }) => now - at <= connectTroubleWindowMs);
     // Keep the same warning while enough prior failures will still count when this read becomes a failure.
     // Otherwise start over, even if no dashboard was watching when the old warning expired.
     const prior = this.unfollowedReads.slice(-connectTroubleReads).filter(({ at }) => now + connectFollowMs - at <= connectTroubleWindowMs);
