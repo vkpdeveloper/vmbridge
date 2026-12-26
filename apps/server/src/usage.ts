@@ -120,8 +120,12 @@ export class Usage {
 
   private capySandboxes() {
     return this.db
-      .all<{ id: string; provider: ProviderId; size: VmSize; state: CapySandbox["state"] }>("SELECT id, provider, size, state FROM capy_sandboxes WHERE sandbox_id IS NOT NULL")
-      .map((row) => ({ ...row, state: row.state === "asleep" ? ("asleep" as const) : ("awake" as const) }));
+      .all<{ id: string; provider: ProviderId; size: VmSize; state: CapySandbox["state"]; running: number | null; asleep: number | null }>(
+        "SELECT id, provider, size, state, running_hourly AS running, asleep_hourly AS asleep FROM capy_sandboxes WHERE sandbox_id IS NOT NULL",
+      )
+      .map(({ id, provider, size, state, running, asleep }) =>
+        state === "asleep" ? { id, provider, size, state, hourly: asleep } : { id, provider, size, state: "awake" as const, hourly: running },
+      );
   }
 
   /** What each VM costs per hour now, Capy's too. */
@@ -132,7 +136,7 @@ export class Usage {
       return { hourly: partial ? null : amount, diskOnly: state === "asleep" && (own !== null || asleepDiskOnly(provider)) };
     };
     return new Map([
-      ...this.capySandboxes().map(({ id, provider, size, state }) => [id, perHour(provider, size, null, state)] as const),
+      ...this.capySandboxes().map(({ id, provider, size, state, hourly }) => [id, perHour(provider, size, hourly, state)] as const),
       ...this.store.vms().map((vm): [string, Omit<VmCost, "month">] => {
         // Its machine starts, and bills, before VM Bridge connects.
         const starting = vm.state === "provisioning" || vm.state === "starting";
@@ -159,8 +163,8 @@ export class Usage {
       wanted.set(vm.id, { name: vm.name, provider: vm.provider, size: vm.size, state, repos, hourly, machine: vm.machine, archived: state === "asleep" && vm.checkpoint !== null && hourly === 0 });
     }
 
-    for (const { id, provider, size, state } of this.capySandboxes()) {
-      wanted.set(id, { name: capyName(id), provider, size, state, repos: [], hourly: null, machine: null, archived: false });
+    for (const { id, provider, size, state, hourly } of this.capySandboxes()) {
+      wanted.set(id, { name: capyName(id), provider, size, state, repos: [], hourly, machine: null, archived: false });
     }
 
     this.db.transaction(() => {

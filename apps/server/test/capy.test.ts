@@ -221,6 +221,19 @@ describe("the provider", () => {
     expect(placed()).toEqual({ "sandbox-a": "instabox", "sandbox-b": "daytona" });
   });
 
+  test("is asked for a VM that runs Docker, and its own price for it counts", async () => {
+    provider.driver.machine = async () => ({ name: null, machine: null, runningHourly: 0.03, asleepHourly: 0.002, spotCapacity: null });
+    settings.set("providers", ["agent37"]);
+    settings.set("capyProvider", "agent37");
+    await spawn("sandbox-a");
+    await settled();
+    expect(held()[0]![1].input.docker).toBe(true);
+    const usage = new Usage(new Store(db, testEncryption), () => []);
+    expect(usage.hourly().get("sandbox-a")?.hourly).toBeCloseTo(0.03);
+    await call("pause", "sandbox-a");
+    expect(usage.hourly().get("sandbox-a")?.hourly).toBeCloseTo(0.002);
+  });
+
   test("has to be chosen, and still be added", async () => {
     const choose = { code: 1 as const, text: "Choose a provider for Capy in the VM Bridge dashboard, under Accounts." };
     settings.set("capyProvider", null);

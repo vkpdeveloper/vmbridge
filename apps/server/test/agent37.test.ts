@@ -70,6 +70,27 @@ describe("Agent37 VMs", () => {
     }
   });
 
+  test("a VM that must run Docker is the vm type in the US too, with room for images", async () => {
+    const calls = creating();
+    const driver = providers.agent37.open({ values: { apiKey: "sk_live_secret" } });
+    for (const [size, disk] of [["2x4", 12], ["4x8", 20], ["4x32", 24]] as const) {
+      calls.length = 0;
+      await driver.create({ key: `capy-${size}`, size: sizeOf("agent37", size), labels: {}, ports: [], docker: true });
+      const create = calls.find((call) => call.method === "POST" && call.url.pathname === "/v1/instances")!;
+      expect(create.body).toMatchObject({ type: "vm", template: "agent37-ubuntu", resources: { disk }, auto_sleep: true });
+    }
+  });
+
+  test("keeping a VM awake sends it a command, which Agent37 counts as traffic", async () => {
+    const calls = creating();
+    const driver = providers.agent37.open({ values: { apiKey: "sk_live_secret" } });
+    const box = await driver.create({ key: "capy-1", size: sizeOf("agent37", "4x8"), labels: {}, ports: [], docker: true });
+    calls.length = 0;
+    // The fake answers no command the way the SDK reads it, and that a command was sent is all that counts.
+    await driver.keepAlive(box).catch(() => {});
+    expect(calls.some((call) => call.url.host === "sandbox.agent37.app" && call.url.pathname.endsWith("/exec"))).toBe(true);
+  });
+
   test("a VM keeps the price of its own region, whichever one new VMs go to", async () => {
     const shapes = {
       us: { type: "default", region: "us", resources: { cpu: 4, memory: 8, disk: 6 } },

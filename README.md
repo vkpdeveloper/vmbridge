@@ -25,7 +25,7 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 - Add a `vb-init.sh` to a repository and its new VMs start with the tools it installs, the code and its packages.
 - VM Bridge can [pick each VM's provider and size](docs/PROVIDERS.md#pick-the-vm-for-me) by price, speed and what the
   project needs. Off until you turn it on in Settings.
-- [Capy](docs/capy.md) threads can run in VMs at your own Instabox, Daytona or boxd account.
+- [Capy](docs/capy.md) threads can run in VMs at your own Instabox, Daytona, boxd or Agent37 account.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
 - Agents on every VM use your MCP servers through VM Bridge, which keeps their keys and sign-ins.

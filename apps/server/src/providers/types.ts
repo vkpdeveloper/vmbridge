@@ -67,6 +67,8 @@ export interface CreateVm {
   arch?: CpuArch;
   /** The size is asked for its memory: fewer CPUs will do, but fail with `quota` when the account's limit leaves no room for that much memory. */
   fullMemory?: boolean;
+  /** It must run Docker, where only some of the provider's machines can (Agent37). */
+  docker?: boolean;
 }
 
 export type CpuArch = "x86_64" | "arm64";

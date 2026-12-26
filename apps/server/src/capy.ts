@@ -13,7 +13,7 @@ import type { Traffic } from "./traffic.ts";
  * Providers Capy sandboxes can run on: each gives a VM that runs Docker and keeps its disk asleep, and none takes a
  * running machine back.
  */
-export const capyProviders: ProviderId[] = ["instabox", "daytona", "boxd"];
+export const capyProviders: ProviderId[] = ["instabox", "daytona", "boxd", "agent37"];
 
 export const dockTokenSecret = "capy.dockToken";
 export const isDockToken = (text: string) => /^capyk_[0-9A-Za-z]{43}\.[A-Za-z0-9_-]{59}$/.test(text);
@@ -303,6 +303,7 @@ export class CapySandboxes {
         this.db.run("UPDATE capy_sandboxes SET sandbox_id = ?, size = ? WHERE id = ?", box.id, size.id, id);
         this.boxes.set(box.id, box);
         this.fleet.emit("changed");
+        void this.savePrice(id, provider, box.id);
         if (!prepared) void this.prepare(provider, size, image);
         return box;
       } catch (error) {
@@ -315,6 +316,18 @@ export class CapySandboxes {
       }
     }
     throw new Error(`${providers[provider].label} has no size for Capy.`);
+  }
+
+  /** For providers whose published price is not the one of every VM (Agent37). */
+  private async savePrice(id: string, provider: ProviderId, sandboxId: string) {
+    try {
+      const machine = await this.fleet.driver(provider).machine?.(sandboxId);
+      if (!machine) return;
+      this.db.run("UPDATE capy_sandboxes SET running_hourly = ?, asleep_hourly = ? WHERE id = ?", machine.runningHourly, machine.asleepHourly, id);
+      this.fleet.emit("changed");
+    } catch (error) {
+      this.failed("read a Capy sandbox's price", provider, error);
+    }
   }
 
   /** `prepared`: it came with Capy's image, from a snapshot. */
@@ -419,7 +432,7 @@ export class CapySandboxes {
     let builder: Box | undefined;
     try {
       if (!driver.snapshot) return;
-      builder = await driver.create({ key: `capy-image-${crypto.randomUUID()}`, size, labels: this.labels(), ports: [] });
+      builder = await driver.create({ key: `capy-image-${crypto.randomUUID()}`, size, labels: this.labels(), ports: [], docker: true });
       this.db.run("INSERT OR REPLACE INTO capy_images (provider, size, image, snapshot, builder) VALUES (?, ?, ?, NULL, ?)", provider, size.id, image, builder.id);
       const pulled = await builder.run(`set -eu\n${startDocker[provider] ?? ""}${pull}\nsync`, { env: { CAPY_DOCK_IMAGE: image }, timeoutMs: startTimeoutMs });
       if (!pulled.ok) throw new Error(pulled.stderr.trim().slice(-400) || "Capy's image did not download.");
@@ -464,7 +477,7 @@ export class CapySandboxes {
   private request(id: string, size: VmShape): CreateVm {
     // Hashed, since keys and labels take fewer characters on some providers than Capy's IDs may have.
     const key = createHash("sha256").update(id).digest("hex").slice(0, 24);
-    return { key: `capy-${key}`, size, labels: { ...this.labels(), "capy-sandbox": key }, ports: [] };
+    return { key: `capy-${key}`, size, labels: { ...this.labels(), "capy-sandbox": key }, ports: [], docker: true };
   }
 
   /** Not the fleet's `vmbridge` label, so its cleanup never sees these. */

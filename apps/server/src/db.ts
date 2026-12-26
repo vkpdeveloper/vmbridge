@@ -702,6 +702,11 @@ export const migrations = [
     PRIMARY KEY (vm_id, name, seq)
   );
   `,
+  // What a Capy sandbox's own machine costs, as `running_hourly` and `asleep_hourly` of `vms`.
+  `
+  ALTER TABLE capy_sandboxes ADD COLUMN running_hourly REAL;
+  ALTER TABLE capy_sandboxes ADD COLUMN asleep_hourly REAL;
+  `,
 ];
 
 /**
