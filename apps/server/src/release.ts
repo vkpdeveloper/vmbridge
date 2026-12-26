@@ -66,7 +66,10 @@ export function releaseCheck(settings: Settings, current: string, changed: () =>
     const latest = settings.get("latestRelease")?.version;
     return latest && isNewer(latest, current) ? latest : null;
   };
-  const save = (version: string) => {
+  const save = (version: string, previous: string | undefined) => {
+    // If the other check finished while this one was in flight, keep the newer result.
+    const saved = settings.get("latestRelease")?.version;
+    if (saved && saved !== previous && !isNewer(version, saved)) return;
     const before = available();
     settings.set("latestRelease", { version, checkedAt: Date.now() });
     if (available() !== before) changed();
@@ -78,7 +81,7 @@ export function releaseCheck(settings: Settings, current: string, changed: () =>
     nextCheck = Date.now() + 10_000;
     const saved = settings.get("latestRelease");
     const latest = await dashboardVersion(fetcher).catch(() => null);
-    if (latest && latest !== saved?.version && settings.get("latestRelease")?.version === saved?.version) save(latest);
+    if (latest && latest !== saved?.version) save(latest, saved?.version);
   };
   // Keep the menu bar app up to date even when the dashboard is closed.
   const job: Job = {
@@ -88,7 +91,7 @@ export function releaseCheck(settings: Settings, current: string, changed: () =>
       const saved = settings.get("latestRelease");
       if (saved && Date.now() - saved.checkedAt < releaseCheckMs) return;
       const latest = await latestVersion(fetcher).catch(() => null);
-      if (latest && settings.get("latestRelease")?.checkedAt === saved?.checkedAt) save(latest);
+      if (latest) save(latest, saved?.version);
     },
   };
   return { job, available, refresh };

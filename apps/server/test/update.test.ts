@@ -130,3 +130,30 @@ test("a failed check or an unrelated redirect leaves the update on the card", as
     expect(changes).toBe(0);
   }
 });
+
+test.each([
+  ["1.2.0", "1.3.0"],
+  ["1.3.0", "1.2.0"],
+])("overlapping checks keep the newer release when the dashboard sees %s and the background sees %s", async (dashboard, background) => {
+  for (const dashboardFirst of [true, false]) {
+    const settings = new Settings(openDatabase(":memory:"));
+    settings.set("latestRelease", { version: "1.1.0", checkedAt: 0 });
+    const later = Promise.withResolvers<void>();
+    const check = releaseCheck(
+      settings,
+      "1.1.0",
+      () => {},
+      async (_, init) => {
+        const interactive = init?.method === "HEAD";
+        if (interactive !== dashboardFirst) await later.promise;
+        return interactive ? Response.redirect(`https://github.com/vkpdeveloper/vmbridge/releases/tag/v${dashboard}`) : Response.json({ tag_name: background });
+      },
+    );
+    const refresh = check.refresh();
+    const job = check.job.run();
+    await (dashboardFirst ? refresh : job);
+    later.resolve();
+    await Promise.all([refresh, job]);
+    expect(check.available()).toBe("1.3.0");
+  }
+});

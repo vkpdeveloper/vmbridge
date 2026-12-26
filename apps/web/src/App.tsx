@@ -145,6 +145,13 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
       return null;
     }
   });
+  useEffect(() => {
+    const syncDismissal = (event: StorageEvent) => {
+      if (event.key === dismissedConnectionKey || event.key === null) setDismissed(event.newValue);
+    };
+    window.addEventListener("storage", syncDismissal);
+    return () => window.removeEventListener("storage", syncDismissal);
+  }, []);
   const dismissConnection = (since: number) => {
     setDismissed(String(since));
     try {
