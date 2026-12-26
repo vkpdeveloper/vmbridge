@@ -68,14 +68,20 @@ test("without an install, as in a terminal's VM Bridge, the dashboard shows the 
   expect((await dashboard.install()).status).toBe(400);
 });
 
-test("the release check asks GitHub at most every few hours and offers only a newer release", async () => {
+test("the background release check asks GitHub at most every few hours and offers only a newer release", async () => {
   const settings = new Settings(openDatabase(":memory:"));
   let asked = 0;
   let latest = "v1.2.0";
-  const check = releaseCheck(settings, "1.1.0", async () => {
-    asked++;
-    return Response.json({ tag_name: latest });
-  });
+  let changes = 0;
+  const check = releaseCheck(
+    settings,
+    "1.1.0",
+    () => changes++,
+    async () => {
+      asked++;
+      return Response.json({ tag_name: latest });
+    },
+  );
   expect(check.available()).toBeNull();
   await check.job.run();
   expect(check.available()).toBe("1.2.0");
@@ -86,6 +92,41 @@ test("the release check asks GitHub at most every few hours and offers only a ne
   settings.set("latestRelease", { version: "1.2.0", checkedAt: Date.now() - releaseCheckMs });
   await check.job.run();
   expect(asked).toBe(2);
+  expect(changes).toBe(2);
   expect(check.available()).toBe("1.3.0");
-  expect(releaseCheck(settings, "1.3.0").available()).toBeNull();
+  expect(releaseCheck(settings, "1.3.0", () => {}).available()).toBeNull();
+});
+
+test("opening the dashboard bypasses a recent background check and notifies live viewers once across tabs", async () => {
+  const settings = new Settings(openDatabase(":memory:"));
+  settings.set("latestRelease", { version: "1.1.0", checkedAt: Date.now() });
+  let asked = 0;
+  let changes = 0;
+  const check = releaseCheck(
+    settings,
+    "1.1.0",
+    () => changes++,
+    async (url, init) => {
+      asked++;
+      expect(url).toBe("https://github.com/vkpdeveloper/vmbridge/releases/latest");
+      expect(init).toMatchObject({ method: "HEAD", redirect: "manual" });
+      return Response.redirect("https://github.com/vkpdeveloper/vmbridge/releases/tag/v1.2.0", 302);
+    },
+  );
+  await Promise.all([check.refresh(), check.refresh()]);
+  expect(asked).toBe(1);
+  expect(check.available()).toBe("1.2.0");
+  expect(changes).toBe(1);
+});
+
+test("a failed check or an unrelated redirect leaves the update on the card", async () => {
+  const settings = new Settings(openDatabase(":memory:"));
+  settings.set("latestRelease", { version: "1.2.0", checkedAt: Date.now() });
+  for (const response of [new Response(null, { status: 429 }), Response.redirect("https://example.com/releases/tag/v2.0.0", 302)]) {
+    let changes = 0;
+    const check = releaseCheck(settings, "1.1.0", () => changes++, async () => response);
+    await check.refresh();
+    expect(check.available()).toBe("1.2.0");
+    expect(changes).toBe(0);
+  }
 });

@@ -99,7 +99,7 @@ export interface AdminDeps {
   /** Where the dashboard password is set instead of the dashboard, such as a Worker's secret. Null when it can be changed here. */
   passwordSource: string | null;
   /** A newer VM Bridge release, or null, how this runtime moves to it, and the install the Update button runs, if it has one. */
-  update: { available: () => string | null; how: BridgeUpdate["how"]; install: (() => Promise<void>) | null };
+  update: { available: () => string | null; check: (() => Promise<void>) | null; how: BridgeUpdate["how"]; install: (() => Promise<void>) | null };
   settings: Settings;
   secrets: Secrets;
   store: Store;
@@ -302,6 +302,10 @@ export class Admin {
       return json({ ok: true });
     }
     if (path === "/overview" && method === "GET") return json(this.overview());
+    if (path === "/update/check" && method === "POST") {
+      await this.deps.update.check?.();
+      return json({ ok: true });
+    }
     if (path === "/update" && method === "POST") {
       const { install, available } = this.deps.update;
       if (!install || !available()) throw new BadRequest("There is no update to install from the dashboard.");
