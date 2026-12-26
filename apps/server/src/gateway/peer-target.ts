@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { newToken } from "../auth/tokens.ts";
-import { isBundleUpload, peerRequestBytes, targetOrigin } from "../vm/peer-agent.ts";
+import { isBundleUpload, peerRequestBytes } from "../vm/peer-agent.ts";
 import { previewTarget } from "../vm/backend.ts";
 import { maxUploadBytes } from "./attachments.ts";
 import type { Hub } from "./hub.ts";
@@ -71,7 +71,7 @@ export async function destination(hub: Hub, target: Target | OwnApproval, signal
   const environment = (await response.json()) as Wire;
   check();
   if (environment.environmentId !== environmentId || !supported(environment)) throw new Error();
-  return { backend, send, resource: (channel ? targetOrigin : new URL(preview.url).origin) + "/mcp" };
+  return { backend, send };
 }
 
 /** Mint only for the identity the manager approved, even if the VM has since restarted. */
@@ -93,7 +93,7 @@ export async function prepareTarget(hub: Hub, id: string, target: Approval | Own
 
 /** Each VM registers a separate peer. Neither the outside bearer nor its PKCE verifier goes to a VM. */
 export async function redeemTarget(hub: Hub, id: string, target: Credential, access: string, label: string, signal: AbortSignal, check?: () => void) {
-  const { send, resource } = await destination(hub, target, signal, false);
+  const { send } = await destination(hub, target, signal, false);
   const post = async (path: string, body: Wire | URLSearchParams) => {
     check?.();
     const response = await send("/oauth/mcp/" + path, body instanceof URLSearchParams ? body : JSON.stringify(body));
@@ -106,12 +106,12 @@ export async function redeemTarget(hub: Hub, id: string, target: Credential, acc
   const verifier = newToken();
   const state = newToken();
   const { encryption } = hub.store;
+  // No `resource`: a preview proxy can change the one T3 expects, and T3 binds the code to its own when it is missing.
   const decision = await post("decision", {
     authorization: {
       response_type: "code",
       client_id: clientId,
       redirect_uri: redirectUri,
-      resource,
       state,
       code_challenge: challenge(verifier),
       code_challenge_method: "S256",
@@ -129,7 +129,6 @@ export async function redeemTarget(hub: Hub, id: string, target: Credential, acc
       redirect_uri: redirectUri,
       client_id: clientId,
       code_verifier: verifier,
-      resource,
     }),
   );
   const bearer = str(issued.access_token);
