@@ -6,7 +6,7 @@ thread's sandbox to sleep, wakes it or deletes it, VM Bridge does the same with 
 
 ## Connect
 
-You need a paid Capy plan, since Capy's docks need one, and Instabox, Daytona or boxd added in VM Bridge.
+You need a paid Capy plan, since Capy's docks need one, and Instabox, Daytona, boxd or Agent37 added in VM Bridge.
 
 1. In Capy, open the [dock settings](https://capy.ai/settings/org/docks), add a dock and copy its token. Skip the
    commands Capy shows: VM Bridge installs and runs Capy's connector itself.
@@ -37,12 +37,16 @@ they run, and light moves along them when Capy starts, checks, sleeps or deletes
 
 ## What to know
 
-- **Providers**: Instabox, Daytona and boxd, one at a time. Changing it is for new threads, and the ones you have stay
+- **Providers**: Instabox, Daytona, boxd and Agent37, one at a time. Changing it is for new threads, and the ones you have stay
   where they are.
 - **Daytona**: accounts start with 10 GiB of memory in all, which is room for one 8 GB sandbox at a time.
+- **Agent37**: Capy's VMs are its `vm` type, in the US too, since the default type cannot run Docker. CPU and memory cost
+  2.5 times as much as for your other VMs there, and each has a 20 GB disk or larger (12 GB with 2 vCPU).
+  VMs that are awake share 32 GB of memory until your first top-up there, then 40 GB. A sandbox that does not fit fails to
+  start.
 - **Keep VM Bridge running**: while it is off, sandboxes that run keep working, but Capy cannot start, wake or delete any.
-- **Size**: the one Capy asks for, or the next larger one the provider has. If your plan refuses it, the largest one it
-  allows.
+- **Size**: the one Capy asks for, or the next larger one the provider has. If your plan does not offer it, the largest
+  one it does.
 - **The first sandbox is slow**: Capy's image is a 1.7 GB download. VM Bridge then saves a snapshot with it for each
   size, so later ones start sooner. That needs room for one more VM for a few minutes, and the snapshot takes storage at
   your provider.

@@ -13,7 +13,7 @@ import type { Traffic } from "./traffic.ts";
  * Providers Capy sandboxes can run on: each gives a VM that runs Docker and keeps its disk asleep, and none takes a
  * running machine back.
  */
-export const capyProviders: ProviderId[] = ["instabox", "daytona", "boxd"];
+export const capyProviders: ProviderId[] = ["instabox", "daytona", "boxd", "agent37"];
 
 export const dockTokenSecret = "capy.dockToken";
 export const isDockToken = (text: string) => /^capyk_[0-9A-Za-z]{43}\.[A-Za-z0-9_-]{59}$/.test(text);
@@ -100,6 +100,8 @@ interface Row {
   changedAt: number;
   /** Capy's ID of the dock it came through. */
   dock: string | null;
+  /** Its machine's own price. Null where the published one holds, or until it could be read. */
+  runningHourly: number | null;
 }
 
 interface ImageRow {
@@ -108,10 +110,12 @@ interface ImageRow {
   image: string;
   snapshot: string | null;
   builder: string | null;
+  /** The provider's region it was made in, where every VM from it starts. Null: the provider's default. */
+  region: string | null;
 }
 
-const columns = "id, provider, sandbox_id AS sandboxId, size, state, created_at AS createdAt, changed_at AS changedAt, dock";
-const imageColumns = "provider, size, image, snapshot, builder";
+const columns = "id, provider, sandbox_id AS sandboxId, size, state, created_at AS createdAt, changed_at AS changedAt, dock, running_hourly AS runningHourly";
+const imageColumns = "provider, size, image, snapshot, builder, region";
 
 /** The name a sandbox has in the dashboard. Capy does not say which thread it belongs to. */
 export const capyName = (id: string) => `Capy ${id.slice(-6)}`;
@@ -130,6 +134,8 @@ export function capySizes(provider: ProviderId, cpus: number, memoryMb: number):
  */
 export class CapySandboxes {
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** Sandboxes with an operation that ended since `maintain` last asked a provider for its VMs. */
+  private readonly operated = new Set<string>();
   private readonly boxes = new Map<string, Box>();
   private readonly imageFailures = new Map<string, number>();
   private readonly building = new Set<string>();
@@ -203,14 +209,35 @@ export class CapySandboxes {
       try {
         const driver = this.fleet.driver(provider);
         const ours = () => this.rows().filter((row) => row.provider === provider);
-        for (const row of ours()) if (row.state === "deleting") await this.discard(row);
+        for (const { id } of ours()) {
+          // Read again, since each delete takes a while, in which Capy can start the next one.
+          const row = this.row(id);
+          if (row?.state === "deleting") await this.discard(row);
+        }
+        this.operated.clear();
         const states = await driver.states(this.labels());
         for (const row of ours()) {
-          // One an operation works on has its state set by that.
-          if (!row.sandboxId || row.state === "deleting" || this.locks.has(row.id)) continue;
+          // One an operation works on, or did since the provider was asked, has its state set by that.
+          if (!row.sandboxId || this.locks.has(row.id) || this.operated.has(row.id)) continue;
           const state = states.get(row.sandboxId);
           if (state) this.setState(row.id, state === "running" ? "running" : "asleep");
-          if (state === "running" && keepAwake) await driver.keepAlive(await this.box(row.provider, row.sandboxId));
+        }
+        // Only now, since these take a while, in which Capy can wake, sleep or delete any of them.
+        for (const { id } of ours()) {
+          const row = this.row(id);
+          if (!row?.sandboxId || row.state === "deleting" || this.locks.has(id)) continue;
+          const { sandboxId } = row;
+          if (keepAwake && row.state === "running" && states.get(sandboxId) === "running") {
+            // Capy's own operations wait for it, since it would wake one that Capy just put to sleep.
+            await this.exclusive(id, async () => {
+              const box = await this.box(provider, sandboxId);
+              await driver.keepAlive(box);
+              // Agent37 suspends a VM that no request reaches, even one at work. A command counts as one, and unlike the
+              // fleet's VMs, whose T3 connection counts, a Capy sandbox has nothing else.
+              if (provider === "agent37") await box.run("true", { timeoutMs: 30_000 });
+            }).catch((error) => this.failed("keep Capy sandbox awake", provider, error));
+          }
+          if (row.runningHourly === null) await this.savePrice(id, provider, sandboxId);
         }
       } catch (error) {
         this.traffic.record({ kind: "provider", operation: "check Capy sandboxes", provider, status: "error", reason: message(error) });
@@ -232,14 +259,17 @@ export class CapySandboxes {
 
   /** Deletes every VM and snapshot. VMs that fail stay on record, and `maintain` tries them again. */
   async removeAll() {
-    await Promise.all(this.rows().map((row) => this.discard(row)));
+    await Promise.all(this.rows().map((row) => this.discard(row, true)));
     for (const entry of this.images()) if (entry.snapshot) await this.deleteImage(entry);
   }
 
-  /** Deletes a VM that nothing needs, and leaves one that fails to `maintain`. */
-  private async discard(row: Pick<Row, "id" | "provider">) {
-    this.setState(row.id, "deleting");
-    await this.exclusive(row.id, () => this.remove(row.id)).catch((error) => this.failed("delete Capy sandbox", row.provider, error));
+  /** Deletes a VM that nothing needs, and leaves one that fails to `maintain`. Capy starting it first keeps it, unless `always`. */
+  private async discard({ id, provider }: Pick<Row, "id" | "provider">, always = false) {
+    this.setState(id, "deleting");
+    await this.exclusive(id, async () => {
+      if (always) this.setState(id, "deleting");
+      if (this.row(id)?.state === "deleting") await this.remove(id);
+    }).catch((error) => this.failed("delete Capy sandbox", provider, error));
   }
 
   private async spawn(id: string, variables: Record<string, string>): Promise<DispatchResult> {
@@ -258,7 +288,7 @@ export class CapySandboxes {
     });
     if (!started.ok) {
       // It holds nothing yet, and Capy may never ask for it again. Not awaited: it waits for this operation to end.
-      if (!woken) void this.discard({ id, provider });
+      if (!woken || known.state === "deleting") void this.discard({ id, provider });
       throw new Error(`Capy's agent did not start: ${started.stderr.trim().slice(-400) || (started.exitCode === null ? "it took too long." : `exit code ${started.exitCode}.`)}`);
     }
     return answer({ exists: true, running: true, created: !woken, isolated: true });
@@ -270,7 +300,7 @@ export class CapySandboxes {
     try {
       const box = await this.fleet.driver(row.provider).wake({ ...this.request(row.id, sizeOf(row.provider, row.size)), sandboxId: row.sandboxId, checkpoint: null });
       this.boxes.set(box.id, box);
-      this.setState(row.id, "running");
+      this.setState(row.id, "running", true);
       return box;
     } catch (error) {
       if (!notFound(error)) throw error;
@@ -303,6 +333,8 @@ export class CapySandboxes {
         this.db.run("UPDATE capy_sandboxes SET sandbox_id = ?, size = ? WHERE id = ?", box.id, size.id, id);
         this.boxes.set(box.id, box);
         this.fleet.emit("changed");
+        // Before anything can put it to sleep, so that its first time awake counts at this price.
+        await this.savePrice(id, provider, box.id);
         if (!prepared) void this.prepare(provider, size, image);
         return box;
       } catch (error) {
@@ -317,11 +349,23 @@ export class CapySandboxes {
     throw new Error(`${providers[provider].label} has no size for Capy.`);
   }
 
+  /** For providers whose published price is not the one of every VM (Agent37). `maintain` tries one that fails again. */
+  private async savePrice(id: string, provider: ProviderId, sandboxId: string) {
+    try {
+      const machine = await this.fleet.driver(provider).machine?.(sandboxId);
+      if (!machine) return;
+      this.db.run("UPDATE capy_sandboxes SET running_hourly = ?, asleep_hourly = ? WHERE id = ? AND sandbox_id = ?", machine.runningHourly, machine.asleepHourly, id, sandboxId);
+      this.fleet.emit("changed");
+    } catch (error) {
+      this.failed("read a Capy sandbox's price", provider, error);
+    }
+  }
+
   /** `prepared`: it came with Capy's image, from a snapshot. */
   private async createAt(id: string, provider: ProviderId, size: VmShape, image: string): Promise<{ box: Box; prepared: boolean }> {
     const driver = this.fleet.driver(provider);
     const request = this.request(id, size);
-    const saved = this.images().find((entry) => entry.provider === provider && entry.size === size.id && entry.image === image && entry.snapshot);
+    const saved = this.images().find((entry) => entry.provider === provider && entry.size === size.id && entry.image === image && entry.region === this.region(provider) && entry.snapshot);
     if (saved?.snapshot) {
       try {
         return { box: await driver.create(request, saved.snapshot), prepared: true };
@@ -416,11 +460,16 @@ export class CapySandboxes {
     if (this.building.has(slot) || Date.now() - (this.imageFailures.get(slot) ?? 0) < imageRetryMs) return;
     this.building.add(slot);
     const driver = this.fleet.driver(provider);
+    const region = this.region(provider);
     let builder: Box | undefined;
     try {
       if (!driver.snapshot) return;
-      builder = await driver.create({ key: `capy-image-${crypto.randomUUID()}`, size, labels: this.labels(), ports: [] });
-      this.db.run("INSERT OR REPLACE INTO capy_images (provider, size, image, snapshot, builder) VALUES (?, ?, ?, NULL, ?)", provider, size.id, image, builder.id);
+      const saved = () => this.images().find((entry) => entry.provider === provider && entry.size === size.id && entry.image === image && entry.snapshot);
+      const old = saved();
+      if (old && old.region !== region) await this.deleteImage(old);
+      if (saved()) return;
+      builder = await driver.create({ key: `capy-image-${crypto.randomUUID()}`, size, labels: this.labels(), ports: [], docker: true });
+      this.db.run("INSERT OR REPLACE INTO capy_images (provider, size, image, snapshot, builder, region) VALUES (?, ?, ?, NULL, ?, ?)", provider, size.id, image, builder.id, region);
       const pulled = await builder.run(`set -eu\n${startDocker[provider] ?? ""}${pull}\nsync`, { env: { CAPY_DOCK_IMAGE: image }, timeoutMs: startTimeoutMs });
       if (!pulled.ok) throw new Error(pulled.stderr.trim().slice(-400) || "Capy's image did not download.");
       const snapshot = await driver.snapshot(builder);
@@ -464,7 +513,11 @@ export class CapySandboxes {
   private request(id: string, size: VmShape): CreateVm {
     // Hashed, since keys and labels take fewer characters on some providers than Capy's IDs may have.
     const key = createHash("sha256").update(id).digest("hex").slice(0, 24);
-    return { key: `capy-${key}`, size, labels: { ...this.labels(), "capy-sandbox": key }, ports: [] };
+    return { key: `capy-${key}`, size, labels: { ...this.labels(), "capy-sandbox": key }, ports: [], docker: true };
+  }
+
+  private region(provider: ProviderId) {
+    return this.settings.get("providerOptions")[provider]?.region ?? null;
   }
 
   /** Not the fleet's `vmbridge` label, so its cleanup never sees these. */
@@ -488,8 +541,10 @@ export class CapySandboxes {
     if (this.db.run("UPDATE capy_sandboxes SET dock = ? WHERE id = ? AND dock IS NOT ?", dock, id, dock)) this.fleet.emit("changed");
   }
 
-  private setState(id: string, state: Row["state"]) {
-    if (this.db.run("UPDATE capy_sandboxes SET state = ?, changed_at = ? WHERE id = ? AND state != ?", state, Date.now(), id, state)) this.fleet.emit("changed");
+  /** One being deleted stays so, unless `started`: Capy uses it again. */
+  private setState(id: string, state: Row["state"], started = false) {
+    const from = started ? "" : " AND state != 'deleting'";
+    if (this.db.run(`UPDATE capy_sandboxes SET state = ?, changed_at = ? WHERE id = ? AND state != ?${from}`, state, Date.now(), id, state)) this.fleet.emit("changed");
   }
 
   private forget(row: Row) {
@@ -511,6 +566,7 @@ export class CapySandboxes {
       return await task;
     } finally {
       if (this.locks.get(id) === task) this.locks.delete(id);
+      this.operated.add(id);
     }
   }
 }
