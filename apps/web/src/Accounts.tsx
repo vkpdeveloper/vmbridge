@@ -1192,6 +1192,8 @@ export function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean
   );
 }
 
+const cliProxyGuide = "https://help.router-for.me/introduction/quick-start.html";
+
 function MethodPicker<Id extends string>({ agent, methods, value, onChange }: {
   agent: AgentKind;
   methods: readonly { id: Id; title: string; description: string }[];
@@ -1313,6 +1315,9 @@ export function CodexForm({ onDone, onCancel, replaces }: FormProps) {
                 <Field>
                   <FieldLabel htmlFor="codex-base-url">Base URL</FieldLabel>
                   <Input id="codex-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.openai.com/v1" autoComplete="off" />
+                  <FieldDescription>
+                    For CLIProxyAPI, enter its address with /v1 at the end. <a href={cliProxyGuide} target="_blank" rel="noreferrer">Setup guide</a>
+                  </FieldDescription>
                 </Field>
               </>
             )}
@@ -1429,6 +1434,9 @@ export function ClaudeForm({ onDone, onCancel, replaces }: FormProps) {
                 <Field>
                   <FieldLabel htmlFor="claude-base-url">ANTHROPIC_BASE_URL</FieldLabel>
                   <Input id="claude-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.anthropic.com" autoComplete="off" />
+                  <FieldDescription>
+                    For CLIProxyAPI, enter its address without /v1. <a href={cliProxyGuide} target="_blank" rel="noreferrer">Setup guide</a>
+                  </FieldDescription>
                 </Field>
               </>
             )}
