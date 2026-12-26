@@ -51,7 +51,7 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity, type Wire } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { defaultIdleMinutes, hasSize, isProvider, machineLabel, providerEnabled, providers, sizeOf } from "./providers/index.ts";
+import { defaultIdleMinutes, defaultInstaboxTemplate, hasSize, isProvider, machineLabel, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import type { Notifications } from "./notifications.ts";
 import { envVars, machineName, repoEnvVars, saveEnvVars, saveRepoEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
@@ -454,12 +454,16 @@ export class Admin {
       if (!action && method === "PUT") {
         const { values } = await body(request);
         if (!values || typeof values !== "object") throw new BadRequest("Send the provider's values.");
-        const options = { ...settings.get("providerOptions")[id] };
+        const previous = settings.get("providerOptions")[id];
+        const options = { ...previous };
         // Every value is checked before any is saved.
         for (const field of definition.fields) {
           const value = (values as Record<string, unknown>)[field.key];
           if (value === undefined) continue;
           if (value !== null && typeof value !== "string") throw new BadRequest(`${field.label} must be text.`);
+          if (id === "instabox" && field.key === "template" && value?.trim() && !field.options?.some((option) => option.value === value.trim())) {
+            throw new BadRequest("Pick one of Instabox's templates.");
+          }
         }
         const { region } = values as { region?: string | null };
         if (definition.spot && region !== undefined) {
@@ -484,7 +488,8 @@ export class Admin {
           } else if (trimmed) options[field.key] = trimmed;
           else delete options[field.key];
         }
-        const moved = options.region !== settings.get("providerOptions")[id]?.region;
+        const templateChanged = id === "instabox" && (previous?.template ?? defaultInstaboxTemplate) !== (options.template ?? defaultInstaboxTemplate);
+        const moved = options.region !== previous?.region || templateChanged;
         settings.set("providerOptions", { ...settings.get("providerOptions"), [id]: options });
         // New values, such as a key replacing one the provider refused, try a failed setup again, and recheck the
         // provider at once so a failure from the old key clears (or shows again) now, not at the next check.
@@ -1140,6 +1145,7 @@ export class Admin {
       .filter((field) => field.kind === "secret" && secrets.has(`provider.${id}.${field.key}`))
       .map((field) => field.key);
     const all = providerValues(settings, secrets, id);
+    const { sizes, defaultSize } = this.deps.fleet.machineSizes(id);
     // Boat is the only provider with a sign-in.
     const signIn = definition.signIn ? this.deps.boat.status() : null;
     return {
@@ -1150,10 +1156,10 @@ export class Admin {
       existingMachines: definition.existingMachines === true,
       autoSize: definition.autoSize === true,
       features: definition.features,
-      sizes: pricedSizes(id),
+      sizes: pricedSizes(id, sizes),
       priceIs: priceIs(id),
       asleepDiskOnly: asleepDiskOnly(id),
-      defaultSize: definition.defaultSize,
+      defaultSize,
       defaultIdleMinutes: defaultIdleMinutes(id),
       values,
       secretsSet,

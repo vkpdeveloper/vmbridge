@@ -228,11 +228,29 @@ const boxdProvider: ProviderDefinition = {
  */
 const instaboxSnapshotMs = minutes(20);
 
+export const defaultInstaboxTemplate = "t3os";
+export const instaboxMini = shape(1, 2);
+
 const instaboxProvider: ProviderDefinition = {
   id: "instabox",
   label: "Instabox",
   website: "https://instabox.sh",
-  fields: [{ key: "apiKey", label: "API key", kind: "secret", required: true }],
+  fields: [
+    { key: "apiKey", label: "API key", kind: "secret", required: true },
+    {
+      key: "template",
+      label: "Default template",
+      kind: "select",
+      required: false,
+      options: [
+        { value: defaultInstaboxTemplate, label: "T3OS" },
+        { value: "standard", label: "Standard" },
+        { value: "omarchy", label: "Omarchy" },
+        { value: "minimal", label: "Minimal" },
+        { value: "mini", label: "Mini", detail: instaboxMini.label },
+      ],
+    },
+  ],
   features: {
     sleep: "pause",
     keepsDisk: true,
@@ -245,20 +263,29 @@ const instaboxProvider: ProviderDefinition = {
   open(config) {
     const apiKey = required(config, "apiKey", "Instabox API key");
     const patient = sdkDriver({ id: "instabox", provider: instabox({ apiKey, operationTimeoutMs: instaboxSnapshotMs }), sleep: "pause" });
-    const provider = instabox({ apiKey });
-    const driver = sdkDriver({
-      id: "instabox",
-      provider,
-      sleep: "pause",
-      // Instabox allows 5 to 30 minutes. Use the longest as a safety net behind VM Bridge's own sleep.
-      create: { idleTimeoutMs: minutes(30) },
-    });
+    const template = config.values.template || defaultInstaboxTemplate;
+    const provider = instabox({ apiKey, template: template === "standard" ? undefined : template });
+    const driverOf = (provider: ReturnType<typeof instabox>) =>
+      sdkDriver({
+        id: "instabox",
+        provider,
+        sleep: "pause",
+        // Instabox allows 5 to 30 minutes. Use the longest as a safety net behind VM Bridge's own sleep.
+        create: { idleTimeoutMs: minutes(30) },
+      });
+    const driver = driverOf(provider);
+    // Capy's sandboxes and image builders need Docker, so keep Instabox's own default for both.
+    const withDocker = driverOf(instabox({ apiKey }));
     return {
       ...driver,
-      create: (input, from) =>
-        driver.create(input, from).catch((error: unknown) => {
+      async create(input, from) {
+        try {
+          if (input.docker) return await withDocker.create(input, from);
+          return await driver.create(template === "mini" ? { ...input, size: instaboxMini } : input, from);
+        } catch (error) {
           throw instaboxError(error);
-        }),
+        }
+      },
       snapshot: async (box) => patient.snapshot!(await patient.connect(box.id)),
       // An agent that waits on a model uses too little of the CPU to count as busy, so without this lease Instabox
       // suspends it after the 30 minutes above. A lease only holds off that, not a sleep VM Bridge asks for.
@@ -276,8 +303,16 @@ const instaboxProvider: ProviderDefinition = {
  * `quota` error, which VM Bridge handles as a full plan.
  */
 export function instaboxError(error: unknown) {
-  const planFull = error instanceof SandboxError && error.code === "quota" && String(error.cause).includes('"providerCode":"quota_exceeded"');
-  if (!planFull) return error;
+  if (!(error instanceof SandboxError)) return error;
+  const cause = String(error.cause);
+  if (error.code === "unsupported" && cause.includes('"providerCode":"template_not_allowed"')) {
+    return new SandboxError("Your Instabox plan doesn't include this template. Choose Standard in Accounts.", {
+      code: "unsupported",
+      provider: "instabox",
+      cause: error,
+    });
+  }
+  if (error.code !== "quota" || !cause.includes('"providerCode":"quota_exceeded"')) return error;
   return new SandboxError("Your Instabox plan's machine limit is reached. Delete a machine or upgrade the plan.", {
     code: "quota",
     provider: "instabox",
@@ -462,6 +497,8 @@ export const defaultIdleMinutes = (provider: ProviderId) => providers[provider].
  * longer lists, so an unknown one is the provider's default.
  */
 export function sizeOf(provider: ProviderId, size: VmSize): VmShape {
+  // Mini has its own size. It stays readable after switching back to a regular template.
+  if (provider === "instabox" && size === instaboxMini.id) return instaboxMini;
   const { sizes, defaultSize } = providers[provider];
   const found = sizes.find((entry) => entry.id === size) ?? sizes.find((entry) => entry.id === defaultSize);
   if (!found) throw new Error(`${providers[provider].label} lists no ${defaultSize} size.`);

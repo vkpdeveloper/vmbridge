@@ -157,6 +157,25 @@ test("only copies of what VMs report skip the wait for the disk, so a power cut 
   }
 });
 
+test("the T3OS upgrade retires only Instabox fleet bases and keeps unfinished builders for cleanup", () => {
+  const db = openBefore("FROM base_snapshots WHERE provider = 'instabox'");
+  db.exec(`
+    INSERT INTO base_snapshots (provider, size, repo, snapshot, builder) VALUES
+      ('instabox', '4x8', '', 'plain', 'building'),
+      ('instabox', '4x8', 'acme/app', 'repo', NULL),
+      ('boxd', '4x16', '', 'other', NULL);
+    INSERT INTO capy_images (provider, size, image, snapshot) VALUES ('instabox', '4x8', 'dock', 'capy');
+  `);
+  migrate(db);
+  const store = new Store(db, testEncryption);
+  expect(store.retiredSnapshots("instabox").sort()).toEqual(["plain", "repo"]);
+  expect(store.base("instabox", "4x8")).toMatchObject({ snapshot: null, builder: "building" });
+  expect(store.base("instabox", "4x8", "acme/app")?.snapshot).toBeNull();
+  expect(store.base("boxd", "4x16")?.snapshot).toBe("other");
+  expect(db.one("SELECT snapshot FROM capy_images")).toEqual({ snapshot: "capy" });
+  db.close();
+});
+
 test("the upgrade enables existing devices and pending links once, then preserves opt-outs", () => {
   const db = openDatabase(":memory:");
   const clients = new Clients(db);

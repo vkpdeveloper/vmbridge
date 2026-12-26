@@ -48,6 +48,16 @@ test("each provider's size for new VMs must be one it lists", async () => {
   expect(await put("/settings", { vmSizes: { daytona: "8x16" } })).toEqual({ status: 400, body: { error: "Pick one of Daytona's sizes." } });
 });
 
+test("Instabox offers Linux templates with T3OS first and only Mini fixes the size", async () => {
+  const save = (template: string | null) => put("/providers/instabox", { values: { template } });
+  const mini = await save("mini");
+  expect(mini).toMatchObject({ status: 200, body: { values: { template: "mini" }, defaultSize: "1x2", sizes: [{ id: "1x2" }] } });
+  const fields = mini.body.fields as ProviderListing["fields"];
+  expect(fields.find((field) => field.key === "template")?.options?.map(({ value }) => value)).toEqual(["t3os", "standard", "omarchy", "minimal", "mini"]);
+  expect((await save("android")).status).toBe(400);
+  expect(await save(null)).toMatchObject({ status: 200, body: { defaultSize: "4x8" } });
+});
+
 test("each provider's idle minutes are whole and 1 to 240, and leaving one out goes back to its default", async () => {
   expect(await put("/settings", { providerIdleMinutes: { boat: 60, boxd: 1 } })).toMatchObject({ status: 200, body: { providerIdleMinutes: { boat: 60, boxd: 1 } } });
   for (const minutes of [0, 241, 2.5, "10", null]) {
