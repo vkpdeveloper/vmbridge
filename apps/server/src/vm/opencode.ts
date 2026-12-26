@@ -40,6 +40,17 @@ export const fixWorktreeLinks = (checkout: string, path: string) =>
 id="$(sed -n 's|^gitdir: .*/worktrees/||p' ${path}/.git 2>/dev/null || true)"
 if [ -n "$id" ] && [ -d ${checkout}/.git/worktrees/"$id" ]; then printf 'gitdir: %s/.git/worktrees/%s\\n' ${checkout} "$id" > ${path}/.git; fi`;
 
+/**
+ * Shell lines, in the checkout, that wait for others making or removing a worktree there. Git reads every worktree as it
+ * fetches or makes one, and fails on one that is half made or half removed. After 30 seconds, as behind a fetch that
+ * hangs, or on a machine without flock, it goes on as it is.
+ *
+ * The lock ends with the program. Git gets no hold of it: what a hook or a fetch that tidies the repository leaves
+ * running would keep it.
+ */
+const takeTurn = `if command -v flock >/dev/null; then exec 9>.git/vmbridge-worktrees.lock; flock -w 30 9 || true; fi
+git() { command git "$@" 9>&-; }`;
+
 /** Prints the branch a worktree is on, or nothing when its folder is gone. */
 export function findWorktreeProgram(checkout: string, name: string) {
   const path = quote(worktreePath(checkout, name));
@@ -69,10 +80,11 @@ done`;
 export function makeWorktreeProgram(checkout: string, name: string, branch: string, base: string | null) {
   const path = worktreePath(checkout, name);
   const named = base ? `git rev-parse --verify --quiet ${quote(`refs/remotes/origin/${base}`)} >/dev/null && base=${quote(base)}` : "";
-  // Of two fetches at once, as by two launches, git fails the one that finds a branch already moved. Again, it works.
-  // Two worktrees at once cannot both write to the repository's config, so neither notes there what its branch follows.
+  // T3 and agents fetch too. Of two fetches at once git fails the one that finds a branch already moved. Again, it works.
+  // Two git commands cannot both write to the repository's config, so this notes nothing there of what the branch follows.
   return `cd ${quote(checkout)}
 export GIT_TERMINAL_PROMPT=0
+${takeTurn}
 [ -e ${partialClone} ] || git fetch --quiet origin 2>/dev/null || git fetch --quiet origin
 base=""
 ${named}
@@ -254,6 +266,7 @@ export function removeWorktreeProgram(checkout: string, name: string, agent: Lau
   const keep = `{ printf 'kept %s' "$(git -C ${path} branch --show-current)"; exit 0; }`;
   return `${savedFunction}
 cd ${quote(checkout)}
+${takeTurn}
 if [ -d ${path} ]; then
   ${fixWorktreeLinks(quote(checkout), path)}
   saved ${path} ${branch} || ${keep}

@@ -80,6 +80,38 @@ git push --quiet origin main main:one main:two main:three`, elsewhere);
   });
 });
 
+// macOS has no flock. VMs do.
+test.skipIf(!Bun.which("flock"))("making and removing worktrees take turns, whatever git leaves running", async () => {
+  const { checkout } = setUp("ab12cd34");
+  const bin = join(checkout, "../bin");
+  const log = join(checkout, "../log");
+  mkdirSync(bin);
+  // Git reads every worktree when it fetches, and fails on one that is half made or half removed. This one notes when
+  // two such commands run at once. Each command leaves a process behind, as git can with a hook or to tidy up.
+  writeFileSync(join(bin, "git"), `#!/bin/bash
+sleep 15 >/dev/null 2>&1 &
+case " $* " in *" fetch "*|*" worktree add "*|*" worktree remove "*) ;; *) exec ${Bun.which("git")} "$@" ;; esac
+mkdir ${quote(`${log}.busy`)} 2>/dev/null || echo "$*" >> ${quote(log)}
+sleep 0.05
+code=0; ${Bun.which("git")} "$@" || code=$?
+rmdir ${quote(`${log}.busy`)} 2>/dev/null
+exit $code
+`, { mode: 0o755 });
+  const run = async (program: string) => {
+    const child = Bun.spawn(["bash", "-c", `set -euo pipefail\n${program}`], { stderr: "pipe", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    const [out, error] = await Promise.all([child.stdout.text(), child.stderr.text()]);
+    return out || error;
+  };
+  const started = Date.now();
+  const make = (name: string) => run(makeWorktreeProgram(checkout, name, `codex/${name}`, "main"));
+  // One that removes goes first, as what it leaves running must not hold up the others either.
+  expect(await run(removeWorktreeProgram(checkout, "ab12cd34"))).toBe("removed");
+  expect(await make("a1aaaa")).toBe("main");
+  expect(await Promise.all([make("b1aaaa"), run(removeWorktreeProgram(checkout, "a1aaaa", "codex")), make("c1aaaa"), make("d1aaaa")])).toEqual(["main", "removed", "main", "main"]);
+  expect(existsSync(log) ? readFileSync(log, "utf8") : "").toBe("");
+  expect(Date.now() - started).toBeLessThan(10_000);
+});
+
 describe("removing a vmbridge opencode worktree", () => {
   test("goes with its branch when it holds nothing", () => {
     const { checkout, remove } = setUp("ab12cd34");
