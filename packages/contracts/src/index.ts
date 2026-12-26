@@ -728,6 +728,55 @@ export interface LocalSkill {
   installed: boolean;
 }
 
+/** A name every agent accepts for an MCP server. */
+export const mcpNamePattern = /^[A-Za-z0-9_-]{1,40}$/;
+
+/** How VM Bridge reaches an MCP server: at an address, or as a program on the machine it runs on. */
+export type McpTransport =
+  | { type: "http" | "sse"; url: string; headers: Record<string, string> }
+  | { type: "command"; command: string; args: string[]; env: Record<string, string> };
+
+/**
+ * An MCP server the agents on every VM can use. They reach it through VM Bridge, which keeps its keys and sign-in.
+ * Header, argument and variable values stay on the server, as they can be secrets.
+ */
+export interface McpServerInfo {
+  name: string;
+  type: McpTransport["type"];
+  /** The address's host, or the program's name. */
+  target: string;
+  /** `sign-in`: it asks for a sign-in in the browser, or the one it had ended. */
+  state: "checking" | "ready" | "sign-in" | "failed";
+  /** How many tools it had when last checked. Null before it answered once. */
+  tools: number | null;
+  /** Why it failed. */
+  error: string | null;
+}
+
+/** An MCP server set up for an agent on the machine VM Bridge runs on. */
+export interface LocalMcpServer {
+  /** Changes when its settings do. */
+  id: string;
+  name: string;
+  /** The apps that have it, such as "Claude Code". */
+  from: string[];
+  type: McpTransport["type"];
+  target: string;
+  /** Variables its settings name that VM Bridge does not have, so the user types their values. */
+  needs: string[];
+  /** A server of this name is already added. */
+  added: boolean;
+}
+
+/** How a browser sign-in to an MCP server ended, as the dashboard's address says when the browser comes back. */
+export const mcpOutcomes = {
+  connected: "Signed in. New threads can use it.",
+  denied: "The sign-in was cancelled.",
+  expired: "That sign-in expired. Start again.",
+  failed: "The sign-in did not work. Try again.",
+} as const;
+export type McpOutcome = keyof typeof mcpOutcomes;
+
 /** An agent's global instructions file found on the machine running VM Bridge. */
 export interface InstructionFile {
   agent: AgentKind;
@@ -977,6 +1026,7 @@ export interface Overview {
   instructions: InstructionFile[];
   /** Instructions files pasted in the dashboard. Their text comes from `GET /instructions`. */
   savedInstructions: InstructionName[];
+  mcp: McpServerInfo[];
   /** VM Bridge can read skills and instructions files on the machine it runs on. False on Cloudflare Workers. */
   machine: boolean;
   /** Where the password is changed instead of the dashboard, such as a Worker's secret. Null when the dashboard changes it. */

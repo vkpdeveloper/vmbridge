@@ -30,7 +30,7 @@ function vm() {
     const withHashes = skills.map((skill) => ({ ...skill, hash: skillHash(skill.files ?? []) }));
     const files = Object.entries(instructions).map(([agent, text]) => ({ agent, text, hash: instructionHash(text) }));
     const incoming = join(root, `skills-incoming-${crypto.randomUUID()}.json`);
-    writeFileSync(incoming, JSON.stringify({ fingerprint: crypto.randomUUID(), skills: withHashes, instructions: files }));
+    writeFileSync(incoming, JSON.stringify({ fingerprint: crypto.randomUUID(), skills: withHashes, instructions: files, mcp: [] }));
     const result = Bun.spawnSync(["bun", join(root, "skills.mjs"), root, incoming], { env });
     if (result.exitCode !== 0) throw new Error(result.stderr.toString());
   };
@@ -110,7 +110,7 @@ describe("the skills script on a VM", () => {
   test("a sync that fails leaves no incoming bundle behind", async () => {
     const { root, box } = vm();
     const evil = [file("../../escape", "x")];
-    const state = { fingerprint: "f1", skills: [{ name: "evil", hash: skillHash(evil) }], instructions: [] };
+    const state = { fingerprint: "f1", skills: [{ name: "evil", hash: skillHash(evil) }], instructions: [], mcp: [] };
     await expect(syncSkills(box, state, () => evil)).rejects.toThrow("Unsafe path");
     expect(readdirSync(root).filter((name) => name.startsWith("skills-incoming"))).toEqual([]);
   });

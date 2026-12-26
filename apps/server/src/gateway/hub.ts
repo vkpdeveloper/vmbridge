@@ -173,7 +173,7 @@ export class Hub extends EventEmitter<HubEvents> {
   awaitsLinked: (vmId: string, threads: Row[]) => boolean = () => false;
   /** Agents' access to the other VMs. Absent where VM Bridge cannot link VMs. */
   fleetLinks?: FleetLinks;
-  inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("../bun/peer-channel.ts").PeerFetch>;
+  inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("./peer-channel.ts").PeerFetch>;
   /** Each VM's shell as it last reported it. */
   private readonly reported: Map<string, Shell>;
   /** `reported` with the thread commands each VM has not shown yet laid over it: what clients see. */

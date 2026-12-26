@@ -68,7 +68,7 @@ import {
 import { readOpenCodeSessions } from "./vm/opencode-sessions.ts";
 import { codexBusy, codexFolders, codexPort, startCodex, stopCodex } from "./vm/codex.ts";
 import { takeCheckout } from "./vm/saved-checkout.ts";
-import { syncSkills } from "./vm/skills.ts";
+import { syncSkills, type VmMcpServer } from "./vm/skills.ts";
 import { readT3Log } from "./vm/t3-log.ts";
 import { forgetProgram, programSessions, programsBusy, terminalPrograms, type ProgramSession, type SessionState } from "./vm/terminal-programs.ts";
 import { checkoutRoot, clearCaches, clonedPath, cloneProgram, credentialsFingerprint, fetchRefProgram, fetchRestProgram, partialClone, prepareVm, quote, readCodexAuth, resolveT3Version, root, runProgram, startT3, t3Port, writeCodexAuth, writeCredentials, writeGitHubTokens, type VmCredentials } from "./vm/runtime.ts";
@@ -455,6 +455,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** Runs once a VM's backend is connected, before anyone else can use it. */
   onConnect: (vmId: string, backend: Backend) => Promise<void> = async () => {};
+  /** The MCP servers a VM's agents reach through VM Bridge (see mcp/tunnels.ts). The bridge sets it. */
+  mcp: { entries(vmId: string): VmMcpServer[]; connect(vmId: string, backend: Backend, box: Box): Promise<void> } = { entries: () => [], connect: async () => {} };
 
   /** Providers connected by signing in (see `ProviderDefinition.signIn`). */
   signIns: Partial<Record<ProviderId, SignIn & { connection(): string | null }>> = {};
@@ -1738,7 +1740,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.refuseDistrusted(vm.id);
       // The version the server runs, which stays the older one while a busy VM waits to restart.
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: server.version ?? version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
-      await this.onConnect(vm.id, backend);
+      // Agents look for their MCP servers as a turn starts, so the way there is open before the VM counts as awake.
+      await Promise.all([this.onConnect(vm.id, backend), this.mcp.connect(vm.id, backend, box)]);
       this.refuseDistrusted(vm.id);
       watch.lap("read T3 config");
     } catch (error) {
@@ -1922,9 +1925,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     );
   }
 
-  /** The skills and instructions a VM should have now. */
+  /** The skills, instructions and MCP servers a VM should have now. */
   skillState(vm: VmRow) {
-    return this.skills.state({ memory: this.canGrow(vm) });
+    return this.skills.state({ memory: this.canGrow(vm), mcp: this.mcp.entries(vm.id) });
   }
 
   /**

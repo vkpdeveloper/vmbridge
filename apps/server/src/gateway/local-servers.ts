@@ -1,3 +1,4 @@
+import { mcpPort } from "../mcp/tunnels.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import type { Hub } from "./hub.ts";
 import { str, type Wire } from "./types.ts";
@@ -299,7 +300,8 @@ export class LocalServers {
   /** Keeps what an awake VM listed, leaving out servers with no valid port or URL. */
   private record(vmId: string, backend: Backend, value: unknown): ServerList {
     const list = (value && typeof value === "object" ? value : {}) as Wire;
-    const reserved = new Set(this.hub.settings.get("peerRoutes").filter((route) => route.source === vmId).map((route) => route.port));
+    // What VM Bridge itself opened there is no server of the user's.
+    const reserved = new Set([mcpPort(vmId), ...this.hub.settings.get("peerRoutes").filter((route) => route.source === vmId).map((route) => route.port)]);
     const servers = (Array.isArray(list.servers) ? (list.servers as unknown[]) : []).filter((item): item is LocalServer => {
       const server = item as Wire | null;
       return isPort(server?.port) && !reserved.has(server.port) && typeof server.url === "string" &&

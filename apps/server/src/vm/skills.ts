@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgentKind, SkillFile } from "@vmbridge/contracts";
 import type { Box } from "../providers/index.ts";
+import { mcpScript } from "./mcp-config.ts";
 import { check, root } from "./runtime.ts";
 
 export type { SkillFile };
@@ -8,11 +9,21 @@ export type { SkillFile };
 /** The global instructions files every VM should have, one per agent. */
 export type InstructionsState = { agent: AgentKind; hash: string; text: string }[];
 
-/** The skills and instructions every VM should have. One fingerprint covers both. */
+/** An MCP server as a VM's agents reach it: an address on the VM itself that leads to VM Bridge (see mcp/proxy.ts). */
+export interface VmMcpServer {
+  name: string;
+  /** Such as `http://127.0.0.1:21042/mcp/linear`. */
+  url: string;
+  /** Sent as `Authorization: Bearer <token>`. It works on this VM only. */
+  token: string;
+}
+
+/** The skills, instructions and MCP servers a VM should have. One fingerprint covers them all. */
 export interface SkillsState {
   fingerprint: string;
   skills: { name: string; hash: string }[];
   instructions: InstructionsState;
+  mcp: VmMcpServer[];
 }
 
 /** What the VM last applied, kept in `skills.json` next to the skills VM Bridge put there. */
@@ -21,6 +32,8 @@ interface Manifest {
   skills: Record<string, string>;
   /** The hash of each instructions file VM Bridge wrote and still manages. */
   instructions?: Partial<Record<AgentKind, string>>;
+  /** For each agent, the address of each MCP server VM Bridge wrote in its config. */
+  mcp?: Record<string, Record<string, string>>;
 }
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -33,11 +46,16 @@ export function skillHash(files: SkillFile[]) {
 export const instructionHash = sha256;
 
 /**
- * Identifies a set of skills and instructions, to tell when a VM has an older one. Instructions go in under `@agent`,
- * which no skill name can be, so a set without them keeps the fingerprint it had before VM Bridge synced instructions.
+ * Identifies a set of skills, instructions and MCP servers, to tell when a VM has an older one. Instructions go in under
+ * `@agent` and servers under `@mcp:name`, which no skill name can be, so a set without them keeps the fingerprint it had
+ * before VM Bridge synced them.
  */
-export function skillsFingerprint(skills: { name: string; hash: string }[], instructions: { agent: AgentKind; hash: string }[] = []) {
-  const entries = [...skills.map((skill) => [skill.name, skill.hash]), ...instructions.map((file) => [`@${file.agent}`, file.hash])];
+export function skillsFingerprint(skills: { name: string; hash: string }[], instructions: { agent: AgentKind; hash: string }[] = [], mcp: VmMcpServer[] = []) {
+  const entries = [
+    ...skills.map((skill) => [skill.name, skill.hash]),
+    ...instructions.map((file) => [`@${file.agent}`, file.hash]),
+    ...mcp.map(({ name, url, token }) => [`@mcp:${name}`, sha256(JSON.stringify([url, token]))]),
+  ];
   return sha256(JSON.stringify(entries.sort()));
 }
 
@@ -51,9 +69,11 @@ export function skillsFingerprint(skills: { name: string; hash: string }[], inst
  * It also writes each agent's global instructions file where that agent reads it, and deletes those no longer wanted.
  * VM Bridge only writes a file that is missing or still exactly what it last wrote there (or already what it wants).
  * Anything else was put there another way, or edited on the VM, so it is left alone and VM Bridge stops managing it.
+ *
+ * Last, it lists the MCP servers in each agent's config (see mcp-config.ts).
  */
 export const applyScript = `import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -125,16 +145,18 @@ for (const [agent, path] of Object.entries(instructionPaths)) {
     managed[agent] = wanted.hash;
   } else if (ours) rmSync(path);
 }
+${mcpScript}
+const mcp = syncMcp(root, incoming.mcp, previous.mcp ?? {});
 
 writeFileSync(
   manifestPath,
-  JSON.stringify({ fingerprint: incoming.fingerprint, skills: Object.fromEntries(incoming.skills.map((skill) => [skill.name, skill.hash])), instructions: managed }),
+  JSON.stringify({ fingerprint: incoming.fingerprint, skills: Object.fromEntries(incoming.skills.map((skill) => [skill.name, skill.hash])), instructions: managed, mcp }),
 );
 rmSync(incomingPath);
 `;
 
 /**
- * Brings the VM's skills and instructions to `state`, sending only skills whose content the VM does not have.
+ * Brings the VM's skills, instructions and MCP servers to `state`, sending only skills whose content the VM does not have.
  * Agents see them on their next session, so nothing restarts. Returns whether anything changed on the VM.
  * `manifestText` is the VM's `skills.json` when the caller already read it, null when it has none.
  */
@@ -151,7 +173,7 @@ export async function syncSkills(box: Box, state: SkillsState, files: (name: str
   // A new name each time, as for `put` in runtime.ts.
   const incoming = `${root}/skills-incoming-${crypto.randomUUID()}.json`;
   await box.files.write(
-    { [`${root}/skills.mjs`]: applyScript, [incoming]: JSON.stringify({ fingerprint: state.fingerprint, skills, instructions: state.instructions }) },
+    { [`${root}/skills.mjs`]: applyScript, [incoming]: JSON.stringify({ fingerprint: state.fingerprint, skills, instructions: state.instructions, mcp: state.mcp }) },
     { mode: 0o600 },
   );
   try {

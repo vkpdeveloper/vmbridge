@@ -62,6 +62,7 @@ const groups: DocsGroup[] = [
       { id: "env", title: "Environment variables" },
       { id: "skills", title: "Skills" },
       { id: "instructions", title: "Instructions" },
+      { id: "mcp", title: "MCP servers" },
     ],
   },
   {
@@ -469,9 +470,9 @@ bun run compile        # dist/vmbridge
                   "A thread's worktree, branch and unpushed changes live on its VM, so a thread stays there unless you move the whole VM. A new thread from a branch only one VM has starts on that VM.",
                   "Give a repository another provider or size under Settings, and its new threads go to a VM like that. Older threads and automations stay on the VM they are on.",
                   "A repository with a setup script gets VMs of its own, and shares one only when no VM can be added.",
-                  "Turn on Keep separate for a repository you do not trust. Its new threads get a new VM that no other repository ever joins, without your GitHub token or environment variables, and with one agent sign-in. You can allow the token or every sign-in. If no VM can be added, its threads fail instead of sharing one. Its VMs cannot be linked to others.",
+                  "Turn on Keep separate for a repository you do not trust. Its new threads get a new VM that no other repository ever joins, without your GitHub token, environment variables or MCP servers, and with one agent sign-in. You can allow the token or every sign-in. If no VM can be added, its threads fail instead of sharing one. Its VMs cannot be linked to others.",
                   "Turn on New VM for each thread for a repository whose threads must not share ports, databases or tools. VM Bridge deletes a thread's VM, with its conversation, once the thread is archived and the VM itself confirms that every commit is pushed and no file is left uncommitted. In doubt it keeps the VM and its card says why. Files Git ignores do not count and go with the VM. OpenCode worktrees, automations and threads in the project's own folder share the repository's VM.",
-                  "Limit internet access lets a repository's new VMs reach only GitHub, npm, PyPI, system packages, the agents' own services and the hosts you add. It works on E2B, Superserve and boxd (not when VM Bridge runs on Cloudflare), and VM Bridge asks the provider on every wake whether the limit still holds. It narrows what a tricked agent can send away but does not close it, since GitHub can also receive data. A missing host can make an install fail.",
+                  "Limit internet access lets a repository's new VMs reach only GitHub, npm, PyPI, system packages, the agents' own services and the hosts you add. It works on E2B, Superserve and boxd (not when VM Bridge runs on Cloudflare), and VM Bridge asks the provider on every wake whether the limit still holds. Those VMs get no MCP servers. It narrows what a tricked agent can send away but does not close it, since GitHub can also receive data. A missing host can make an install fail.",
                   "Give a repository environment variables of its own, and only its VMs get them, on top of the ones every VM gets. Its new threads then go to VMs no other repository uses.",
                   "Deleting a VM on the dashboard names every repository on it first.",
                 ]}
@@ -822,6 +823,28 @@ npm install -g --prefix ~/.local vercel`}</Block>
                 Only files that exist here are copied, so an agent without one gets none. Switching a file off, or deleting it here, takes it off
                 the VMs. VM Bridge only replaces or removes a file it wrote: a file a VM already had, or one edited on the VM, is left alone. The
                 files stay in memory on this machine and are never logged.
+              </p>
+            </Section>
+
+            <Section id="mcp" title="MCP servers">
+              <p>
+                Under <strong>Accounts</strong>, <strong>MCP servers</strong>, add the servers your agents should have. The page lists those set up
+                on this machine for Claude Code, Claude Desktop, Codex, OpenCode, Cursor and VS Code, and <strong>Add server</strong> takes any
+                other by its address or command.
+              </p>
+              <List
+                items={[
+                  "VM Bridge connects to each server itself and passes your agents' requests on. Its key or sign-in stays, encrypted, with VM Bridge and never goes to a VM.",
+                  "Adding a server copies its settings and keys, so later changes to them on this machine do not follow. Remove it and add it again.",
+                  "A server with a browser sign-in shows Sign in once. VM Bridge keeps that sign-in fresh for every VM. A sign-in in Claude Code or Codex here is separate and stays as it is.",
+                  "Services only send your browser back to an HTTPS address or to localhost, so open the dashboard at one of those to sign in.",
+                  "A server with a command runs on this machine, not on the VM, and agents on every VM can use it. Add only what you would let them do here.",
+                  "Agents see a new server in their next session. While VM Bridge is off, they cannot reach any.",
+                ]}
+              />
+              <p>
+                It works for Claude Code, Codex, OpenCode, Pi, Grok Build and Droid, in T3 Code and in a terminal. A server you set up on a VM under the same
+                name is left alone. In Codex, their names start with <Code>vb-</Code>, so they never mix with a repository&apos;s own.
               </p>
             </Section>
 

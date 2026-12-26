@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
+import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon, ServerStack01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
 import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type KeySetup, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderLimit, type ProviderListing, raisedLimitVcpus, releaseWarning, type SelectOption } from "@vmbridge/contracts";
 import {
   AlertDialog,
@@ -31,13 +31,14 @@ import { AgentLogo, CapyLogo, ProviderLogo } from "./brand.tsx";
 import { Capy } from "./Capy.tsx";
 import { CopyButton, CopyTextButton } from "./CopyButton.tsx";
 import { GitHubApps } from "./GitHubApps.tsx";
+import { McpServers } from "./McpServers.tsx";
 import { Row, useList } from "./motion.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
 import { sizePrice } from "./price.tsx";
 import { Private } from "./Private.tsx";
 import { sendEach } from "./Vms.tsx";
 
-type AccountsTab = "provider" | "github" | "agents" | "capy";
+type AccountsTab = "provider" | "github" | "agents" | "mcp" | "capy";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
@@ -74,6 +75,7 @@ export function Accounts({ overview }: { overview: Overview }) {
     { id: "provider", label: "Providers", icon: Plug01Icon, attention: !overview.setup.provider },
     { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github || risky },
     { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
+    { id: "mcp", label: "MCP servers", icon: ServerStack01Icon },
     ...(overview.capy ? [{ id: "capy" as const, label: "Capy", icon: <CapyLogo className="size-5 max-md:hidden" />, attention: overview.capy.state === "failed" }] : []),
   ];
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
@@ -87,6 +89,7 @@ export function Accounts({ overview }: { overview: Overview }) {
         </>
       )}
       {tab === "agents" && <Agents profiles={overview.agents} />}
+      {tab === "mcp" && <McpServers overview={overview} />}
       {tab === "capy" && overview.capy && <Capy capy={overview.capy} />}
     </Page>
   );
@@ -1174,7 +1177,7 @@ function NameField({ id, value, onChange }: { id: string; value: string; onChang
   );
 }
 
-function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean; disabled?: boolean; label: string; onCancel?: () => void }) {
+export function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean; disabled?: boolean; label: string; onCancel?: () => void }) {
   return (
     <div className="flex gap-2">
       <Button type="submit" size="lg" className="h-9 px-4" disabled={busy || disabled}>
