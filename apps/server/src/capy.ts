@@ -210,10 +210,19 @@ export class CapySandboxes {
         for (const row of ours()) {
           // One an operation works on has its state set by that.
           if (!row.sandboxId || row.state === "deleting" || this.locks.has(row.id)) continue;
-          if (row.runningHourly === null) await this.savePrice(row.id, provider, row.sandboxId);
           const state = states.get(row.sandboxId);
           if (state) this.setState(row.id, state === "running" ? "running" : "asleep");
-          if (state === "running" && keepAwake) await driver.keepAlive(await this.box(row.provider, row.sandboxId));
+        }
+        // Only now, since these take a while, in which Capy can wake, sleep or delete any of them.
+        for (const { id } of ours()) {
+          const row = this.row(id);
+          if (!row?.sandboxId || row.state === "deleting" || this.locks.has(id)) continue;
+          try {
+            if (keepAwake && row.state === "running" && states.get(row.sandboxId) === "running") await driver.keepAlive(await this.box(provider, row.sandboxId));
+          } catch (error) {
+            this.failed("keep Capy sandbox awake", provider, error);
+          }
+          if (row.runningHourly === null) await this.savePrice(id, provider, row.sandboxId);
         }
       } catch (error) {
         this.traffic.record({ kind: "provider", operation: "check Capy sandboxes", provider, status: "error", reason: message(error) });

@@ -401,6 +401,42 @@ describe("maintenance", () => {
     expect(provider.kept).toEqual([running!]);
   });
 
+  test("one that cannot be kept awake does not stop the others", async () => {
+    await spawn();
+    await spawn("sandbox-other1");
+    const { keepAlive } = provider.driver;
+    let first = true;
+    provider.driver.keepAlive = async (box) => {
+      if (first) {
+        first = false;
+        throw new Error("The VM does not answer.");
+      }
+      await keepAlive(box);
+    };
+    await capy.maintain(true);
+    expect(provider.kept).toHaveLength(1);
+    expect(problems).toEqual(["The VM does not answer."]);
+  });
+
+  test("a wake or a failed delete while it reads a price is not undone", async () => {
+    let during = async () => {};
+    provider.driver.machine = async () => {
+      await during();
+      throw new Error("The provider is down.");
+    };
+    await spawn();
+    await settled();
+    await call("pause");
+    during = async () => void (await spawn());
+    await capy.maintain(true);
+    expect(capy.list()[0]?.state).toBe("running");
+
+    provider.destroyFails = true;
+    during = () => capy.removeAll();
+    await capy.maintain(true);
+    expect(capy.list()[0]?.state).toBe("deleting");
+  });
+
   test("notices one the provider suspended", async () => {
     await spawn();
     held()[0]![1].state = "paused";
