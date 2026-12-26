@@ -317,12 +317,16 @@ export const userData = (publicKey: string) =>
     runcmd: [["systemctl", "enable", "--now", "vmbridge-idle.service"]],
   })}\n`;
 
-/** Gives the root partition and its file system the disk's new space. growpart fails when there is none left to give. */
+/**
+ * Gives the root partition and its file system the disk's new space. growpart fails when there is none left to give.
+ * Without `-r`, findmnt pads the number with spaces.
+ */
 const growRoot = `set -e
-part=$(readlink -f "/sys/dev/block/$(findmnt -no MAJ:MIN /)")
+part=$(readlink -f "/sys/dev/block/$(findmnt -rno MAJ:MIN /)")
+number=$(cat "$part/partition")
 disk=\${part%/*}
-sudo -n growpart "/dev/\${disk##*/}" "$(cat "$part/partition")" >/dev/null || true
-sudo -n resize2fs "/dev/\${part##*/}" >/dev/null 2>&1`;
+sudo -n growpart "/dev/\${disk##*/}" "$number" >/dev/null || true
+sudo -n resize2fs "/dev/\${part##*/}" >/dev/null`;
 
 /**
  * Run as the SSH user on every start, before VM Bridge uses the instance. It keeps VM Bridge's key so later SSH
@@ -1373,7 +1377,7 @@ export const awsProvider: ProviderDefinition = {
       limit: provider.limit,
       raiseLimit: provider.raiseLimit,
       // Growing a disk can take minutes, which nothing that keeps a VM awake should wait for.
-      keepAlive: async (box) => void provider.tend(box.id).catch(() => {}),
+      keepAlive: async (box) => void provider.tend(box.id).catch((error: unknown) => console.warn(`[aws] could not check or grow the disk of ${box.id}: ${error instanceof Error ? error.message : String(error)}`)),
       // Not through the SDK, which connects first: an instance that does not answer could then never be deleted.
       destroy: provider.destroy,
     };
