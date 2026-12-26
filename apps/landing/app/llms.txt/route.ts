@@ -27,6 +27,7 @@ ${faq
 ## Docs
 
 - [Docs](${site.url}/docs): install, setup, pairing T3 Code, OpenCode (\`vb opencode\`), how requests flow, shared VMs, sleep and wake, providers, agent sign-ins, environment variables, skills, instructions, Tailscale, data and security, troubleshooting
+- [Capy](${site.url}/docs/capy): run each Capy thread in a VM at your own provider, how to connect it, sleep, limits
 - [Deploy on Railway](${site.url}/docs/railway): the Railway template, setup steps, environment variables, updates, running it without the template
 - [CI and HTTP API](${site.url}/docs/api): tokens for CI jobs, and the HTTP routes to make, wake, sleep and delete VMs and run commands on them
 - [FAQ](${site.url}/faq): the questions answered above, on one page

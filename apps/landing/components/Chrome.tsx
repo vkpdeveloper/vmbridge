@@ -45,6 +45,9 @@ export async function Nav() {
           <Link href="/#opencode" className={`hidden sm:block ${linkClass} ${underline}`}>
             {copy.nav.opencode}
           </Link>
+          <Link href="/#capy" className={`hidden md:block ${linkClass} ${underline}`}>
+            {copy.nav.capy}
+          </Link>
           <Link href="/#providers" className={`hidden sm:block ${linkClass} ${underline}`}>
             {copy.nav.providers}
           </Link>
@@ -99,12 +102,13 @@ function FooterColumn({ label, links }: { label: string; links: { label: string;
  * left, the Site and Project link columns on the right, and from xl the giant faint
  * wordmark between them, pinned to the bottom edge and clipped by it. Below xl the
  * wordmark sits under the columns. Columns and the wordmark rise in as they enter
- * view. Ends 2rem above the viewport bottom so the fixed status line never covers it.
+ * view. The designer's credit is the last line. Ends 2.5rem above the viewport bottom so the fixed status line never covers it.
  */
 export function Footer() {
   const siteLinks = [
     { label: copy.footer.links.setup, href: "/#how" },
     { label: copy.footer.links.opencode, href: "/#opencode" },
+    { label: copy.footer.links.capy, href: "/#capy" },
     { label: copy.footer.links.sleepWake, href: "/#lifecycle" },
     { label: copy.footer.links.providers, href: "/#providers" },
     { label: copy.footer.links.dashboard, href: "/#dashboard" },
@@ -120,7 +124,7 @@ export function Footer() {
     { label: copy.footer.links.license, href: `${github}/blob/main/LICENSE` },
   ];
   return (
-    <footer className={`${railShell} border-t border-white/10 pb-8`}>
+    <footer className={`${railShell} border-t border-white/10 pb-10`}>
       <div className="relative overflow-hidden">
         <div className={`relative z-10 flex flex-col gap-10 ${innerPad} py-12 sm:flex-row sm:items-start sm:justify-between`}>
           <Reveal>
@@ -157,6 +161,12 @@ export function Footer() {
           </Reveal>
         </div>
       </div>
+      <p className={`${innerPad} border-t border-white/10 py-4 font-mono text-[13px] text-faint`}>
+        {copy.footer.designedBy}{" "}
+        <a href="https://x.com/Screeendev" className={linkClass}>
+          x.com/Screeendev
+        </a>
+      </p>
     </footer>
   );
 }

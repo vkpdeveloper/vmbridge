@@ -40,6 +40,7 @@ const groups: DocsGroup[] = [
       { id: "pair", title: "Pair T3 Code" },
       { id: "notifications", title: "Notifications" },
       { id: "opencode", title: copy.opencode.title },
+      { id: "capy", title: "Use with Capy" },
       { id: "terminal", title: "VMs from a terminal" },
       { id: "exec", title: "Run a command on a VM" },
     ],
@@ -147,6 +148,7 @@ export default function Docs() {
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
+                  "Capy threads can run here too, each in a VM of its own.",
                 ]}
               />
             </Section>
@@ -337,6 +339,25 @@ bun run compile        # dist/vmbridge
               <p>{copy.opencode.terminal}</p>
               <Command text={copy.opencode.command} />
               <List items={[...copy.opencode.notes]} />
+            </Section>
+
+            <Section id="capy" title="Use with Capy">
+              <p>
+                <a href="https://capy.ai" className="text-foreground underline underline-offset-4">
+                  Capy
+                </a>{" "}
+                can run its cloud threads in VMs at your own Instabox, Agent37, boxd or Daytona account. Each thread gets a VM of its own, and Capy
+                puts it to sleep, wakes it and deletes it.
+              </p>
+              <p>
+                Add a dock in Capy and copy its token. Then paste it in the dashboard, under <strong>Accounts</strong>, <strong>Capy</strong>.
+              </p>
+              <p>
+                <Link href="/docs/capy" className="text-foreground underline underline-offset-4">
+                  The Capy guide
+                </Link>{" "}
+                has each step, how sleep works and the limits of each provider.
+              </p>
             </Section>
 
             <Section id="terminal" title="VMs from a terminal">
