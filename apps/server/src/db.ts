@@ -666,6 +666,30 @@ export const migrations = [
   ALTER TABLE vms ADD COLUMN arch TEXT NOT NULL DEFAULT 'x86_64';
   ALTER TABLE vm_events ADD COLUMN zone TEXT;
   `,
+  // VMs Capy runs its threads in (see capy.ts), by Capy's own ID, and snapshots with Capy's image in them.
+  `
+  CREATE TABLE capy_sandboxes (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    sandbox_id TEXT,
+    size TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL
+  );
+  CREATE TABLE capy_images (
+    provider TEXT NOT NULL,
+    size TEXT NOT NULL,
+    image TEXT NOT NULL,
+    snapshot TEXT,
+    builder TEXT,
+    PRIMARY KEY (provider, size, image)
+  );
+  `,
+  // Capy's ID of the dock a sandbox came through.
+  `
+  ALTER TABLE capy_sandboxes ADD COLUMN dock TEXT;
+  `,
 ];
 
 /**

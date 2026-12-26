@@ -25,6 +25,7 @@ import {
   type AccessReport,
   type DeviceAccess,
   type AgentProfile,
+  type CapyInfo,
   raisedLimitVcpus,
 } from "@vmbridge/contracts";
 import { analyticsReport } from "./analytics.ts";
@@ -33,6 +34,7 @@ import { accessEvents, browserName, recordAccess } from "./auth/access-log.ts";
 import { InvalidPassword, isLoopback, publicMinLength, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
 import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
+import { type CapyControl, capyProviders, dockTokenSecret, isDockToken } from "./capy.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -118,6 +120,8 @@ export interface AdminDeps {
   notifications: Notifications;
   commands: Commands;
   ports: VmPorts;
+  /** Null where Capy's connector cannot run. */
+  capy: CapyControl | null;
 }
 
 export class BadRequest extends Error {}
@@ -409,6 +413,29 @@ export class Admin {
       const changed = await this.deps.network.change(id, input);
       if (changed && id === "cloudflare" && (input.token === null || input.token)) note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
       return changed ? json(changed) : json({ error: "Not found." }, 404);
+    }
+
+    if (path === "/capy" && this.deps.capy) {
+      const { capy } = this.deps;
+      if (method === "POST") {
+        const { token = "", provider } = await body(request);
+        const pasted = text(token, "The dock token");
+        if (!isProvider(provider) || !capyProviders.includes(provider) || !settings.get("providers").includes(provider)) throw new BadRequest("Choose a provider that Capy can use.");
+        // Without a token only the provider changes.
+        if (pasted ? !isDockToken(pasted) : !secrets.has(dockTokenSecret)) throw new BadRequest("That is not a dock token. Copy the whole token from Capy, starting with capyk_.");
+        settings.set("capyProvider", provider);
+        if (pasted) {
+          capy.connect(pasted);
+          note("secret-changed", "Capy dock token");
+        }
+        fleet.emit("changed");
+        return json(this.capyInfo());
+      }
+      if (method === "DELETE") {
+        await capy.disconnect();
+        note("secret-removed", "Capy dock token");
+        return json(this.capyInfo());
+      }
     }
 
     if (section === "providers") {
@@ -1344,6 +1371,25 @@ export class Admin {
       password: { minLength: auth.minLength, short: auth.isPublic() && auth.short },
       budget: this.deps.budget.status(),
       notifications: this.deps.notifications.address(),
+      capy: this.capyInfo(),
+    };
+  }
+
+  private capyInfo(): CapyInfo | null {
+    const { capy, settings, secrets, usage, budget } = this.deps;
+    if (!capy) return null;
+    const { sandboxes, ...status } = capy.status();
+    const costs = usage.hourly();
+    const month = budget.vms(Date.now());
+    return {
+      ...status,
+      connected: secrets.has(dockTokenSecret),
+      provider: settings.get("capyProvider"),
+      canUse: capyProviders.map((id) => ({ id, label: providers[id].label, added: settings.get("providers").includes(id) })),
+      sandboxes: sandboxes.map((sandbox) => ({
+        ...sandbox,
+        cost: { ...(costs.get(sandbox.id) ?? { hourly: null, diskOnly: false }), month: month.get(sandbox.id) ?? { amount: 0, partial: false } },
+      })),
     };
   }
 

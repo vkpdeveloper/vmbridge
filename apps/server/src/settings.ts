@@ -33,6 +33,8 @@ export interface SettingValues {
   providerIdleMinutes: Partial<Record<ProviderId, number>>;
   /** VM Bridge picks the provider and size of new VMs (see picker.ts). Off until the user turns it on. */
   pickVms: boolean;
+  /** Where Capy's sandboxes run (see capy.ts). */
+  capyProvider: ProviderId | null;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
   /** The GitHub account VM Bridge's token belongs to. The token itself is the `github.token` secret. */
@@ -118,6 +120,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   vmSizes: () => ({}),
   providerIdleMinutes: () => ({}),
   pickVms: () => false,
+  capyProvider: () => null,
   t3Version: () => null,
   github: () => null,
   shellSequence: () => 0,

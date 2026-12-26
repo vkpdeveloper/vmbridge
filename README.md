@@ -25,6 +25,7 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 - Add a `vb-init.sh` to a repository and its new VMs start with the tools it installs, the code and its packages.
 - VM Bridge can [pick each VM's provider and size](docs/PROVIDERS.md#pick-the-vm-for-me) by price, speed and what the
   project needs. Off until you turn it on in Settings.
+- [Capy](docs/capy.md) threads can run in VMs at your own Instabox, Daytona or boxd account.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
 - Monthly spending budget with a warning at 80%.
@@ -219,6 +220,7 @@ scheduled OpenCode automations when the budget allows. Active event triggers kee
 - [Docs](https://vmbridge.ordinity.com/docs): shared VMs, sleep, skills, addresses, encryption and
   more
 - [docs/PROVIDERS.md](docs/PROVIDERS.md): sizes and notes for each provider
+- [docs/capy.md](docs/capy.md): running Capy threads on your provider
 - [docs/cloudflare.md](docs/cloudflare.md): running on Cloudflare Workers
 - [docs/railway.md](docs/railway.md): running on Railway
 - [docs/T3-COMPATIBILITY.md](docs/T3-COMPATIBILITY.md): which T3 Code methods and routes VM Bridge supports

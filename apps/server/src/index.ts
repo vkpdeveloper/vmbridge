@@ -5,6 +5,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { Admin } from "./admin.ts";
+import { CapySandboxes } from "./capy.ts";
+import { CapyConnector } from "./bun/capy-connector.ts";
 import { recordAccess } from "./auth/access-log.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
@@ -265,7 +267,9 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
     how: options.installUpdate ? ("dashboard" as const) : ("command" as const),
     install: options.installUpdate ?? null,
   };
-  const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update });
+  const capySandboxes = new CapySandboxes(bridge.store.db, settings, secrets, fleet, traffic);
+  const capy = new CapyConnector({ secrets, traffic, fleet, sandboxes: capySandboxes, dir });
+  const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update, capy });
   gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
   if (process.platform === "darwin") {
     fleet.on("notice", (notice) => {
@@ -395,6 +399,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   await listeners.start();
   tunnel = new CloudflareTunnel({ settings, secrets, traffic, dir, listen: (tunnelPort) => listen("127.0.0.1", tunnelPort, true) });
   void tunnel.apply();
+  void capySandboxes.clearUnfinished().then(() => (stopping ? undefined : capy.apply()));
 
   // Installed local skills and instructions files follow edits on this machine. Reading a few small files is cheaper than watching them reliably.
   skills.instructions.refresh();
@@ -427,6 +432,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const stopJobs = runJobs([
     ...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }),
     localSkills,
+    { name: "Capy sandboxes", everyMs: 120_000, run: () => capySandboxes.maintain(capy.status().state === "running") },
     compact,
     ...(host ? [] : [addresses]),
     ...(compiled ? [release.job] : []),
@@ -464,7 +470,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       gateway.close(restarting);
       peers?.close();
       await commands.ended();
-      await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
+      await Promise.all([tunnel.stop(), capy.stop(), listeners.stop(), dashboard.stop()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.
       if (!restarting) await Promise.all([hub.sleepIdle(15_000), moves.stop(15_000)]);
