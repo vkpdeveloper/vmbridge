@@ -150,13 +150,13 @@ function Held({ vm, held, overview, onClose }: { vm: VmInfo; held: HeldCredentia
 const kindName = (kind: HeldCredential["kind"]) => (kind === "github" || kind === "github-owner" ? "GitHub token" : kind === "env" ? "Variable" : agentNames[kind]);
 
 /** The page that revokes it. Null when only the person knows where it came from. */
-function revokeLink({ method }: HeldCredential, profile?: AgentProfile): { url: string; label: string } | null {
+function revokeLink({ kind, method }: HeldCredential, profile?: AgentProfile): { url: string; label: string } | null {
   if (method === "classic") return { url: "https://github.com/settings/tokens", label: "Revoke on GitHub" };
   if (method === "fine-grained") return { url: "https://github.com/settings/personal-access-tokens", label: "Revoke on GitHub" };
   // OpenAI has no page for one sign-in: "Log out all" under Active sessions ends them together.
   if (method === "chatgpt") return { url: "https://chatgpt.com/#settings/Security", label: "Log out all in ChatGPT" };
   if (method === "setup-token") return { url: "https://claude.ai/settings/claude-code", label: "Revoke on claude.ai" };
-  if (method === "api-key") return { url: "https://opencode.ai/auth", label: "Revoke at OpenCode" };
+  if (kind === "opencode" && method === "api-key") return { url: "https://opencode.ai/auth", label: "Revoke at OpenCode" };
   // Its detail is the address it goes to, when that is not Anthropic's own.
   if (method === "auth-token" && profile && !profile.detail) return { url: "https://platform.claude.com/settings/keys", label: "Revoke at Anthropic" };
   return null;
@@ -209,8 +209,10 @@ function Replace({ entry, profile, onDone }: { entry: HeldCredential; profile?: 
   if (!profile) return null;
   if (profile.method === "chatgpt") return <CodexForm replaces={profile.id} onDone={onDone} />;
   if (profile.method === "setup-token") return <ClaudeForm replaces={profile.id} onDone={onDone} />;
+  if (profile.method === "vm") return null;
   const { agent, method, detail, id } = profile;
-  return <NewValue label={`New ${agentNames[agent]} key`} onSave={(token) => api("/agents", { body: { agent, method, token, baseUrl: detail, replaces: id } })} onDone={onDone} />;
+  const extra = agent === "pi" ? { provider: detail } : { baseUrl: detail };
+  return <NewValue label={`New ${agentNames[agent]} key`} onSave={(token) => api("/agents", { body: { agent, method, token, ...extra, replaces: id } })} onDone={onDone} />;
 }
 
 function NewValue({ label, placeholder = "New value", multiline, onSave, onDone }: { label: string; placeholder?: string; multiline?: boolean; onSave: (value: string) => Promise<unknown>; onDone: () => void }) {

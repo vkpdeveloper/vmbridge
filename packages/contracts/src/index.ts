@@ -689,7 +689,7 @@ export interface LocalSkill {
 
 /** An agent's global instructions file found on the machine running VM Bridge. */
 export interface InstructionFile {
-  agent: AgentKind;
+  agent: InstructionAgent;
   path: string;
   /** Every VM gets it, at the path that agent reads. */
   sync: boolean;
@@ -700,7 +700,9 @@ export const instructionNames = ["AGENTS.md", "CLAUDE.md"] as const;
 export type InstructionName = (typeof instructionNames)[number];
 
 /** Which pasted file each agent reads. A pasted file wins over that agent's file on the machine running VM Bridge. */
-export const instructionFor: Record<AgentKind, InstructionName> = { claude: "CLAUDE.md", codex: "AGENTS.md", opencode: "AGENTS.md" };
+export const instructionAgents = ["codex", "claude", "opencode"] as const;
+export type InstructionAgent = (typeof instructionAgents)[number];
+export const instructionFor: Record<InstructionAgent, InstructionName> = { claude: "CLAUDE.md", codex: "AGENTS.md", opencode: "AGENTS.md" };
 
 /** One file of a skill, relative to its folder. */
 export interface SkillFile {
@@ -791,18 +793,19 @@ export interface Setup {
   agents: boolean;
 }
 
-export const agentKinds = ["codex", "claude", "opencode"] as const;
+export const agentKinds = [...instructionAgents, "pi", "grok"] as const;
 export type AgentKind = (typeof agentKinds)[number];
 
 /** The agents `vb` opens in a worktree on a VM, such as `vb codex`. The dashboard manages no sign-ins for Pi, Grok Build and Droid. */
-export const launchKinds = [...agentKinds, "pi", "grok", "droid"] as const;
+export const launchKinds = [...agentKinds, "droid"] as const;
 export type LaunchKind = (typeof launchKinds)[number];
 
 /**
  * How a profile signs its agent in. `chatgpt`: Codex device sign-in. `setup-token`: `claude setup-token`.
- * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL. `api-key`: OpenCode key.
+ * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL.
+ * `vm`: use each VM's own provider configuration, without copying its credentials.
  */
-export type AgentAuthMethod = "chatgpt" | "setup-token" | "auth-token" | "api-key";
+export type AgentAuthMethod = "chatgpt" | "setup-token" | "auth-token" | "api-key" | "vm";
 
 /** An agent sign-in saved in VM Bridge. Each agent uses one profile at a time on every VM. */
 export interface AgentProfile {

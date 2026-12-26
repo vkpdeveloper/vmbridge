@@ -1,5 +1,7 @@
 import type { AgentKind, ProjectIcon as ProjectIconInfo, ProjectIconColor, ProviderId } from "@vmbridge/contracts";
 import { cn } from "@/lib/utils";
+import pi from "./assets/agents/pi.svg";
+import grok from "./assets/agents/grok.svg";
 import claude from "./assets/agents/claude.svg";
 import codex from "./assets/agents/codex.svg";
 import opencode from "./assets/agents/opencode.svg";
@@ -66,8 +68,10 @@ export function ProviderLogo({ id, className }: { id: ProviderId | string; class
   );
 }
 
-/** Each agent's own mark: OpenAI for Codex, Anthropic's Claude mark, and OpenCode. */
+/** Each agent's own mark. */
 const agentLogos: Record<AgentKind, { src: string; tile: string; inset: string }> = {
+  pi: { src: pi, tile: "bg-black", inset: "p-[15%]" },
+  grok: { src: grok, tile: "bg-black", inset: "p-[15%]" },
   codex: { src: codex, tile: "bg-black", inset: "p-[18%]" },
   claude: { src: claude, tile: "bg-[#262624]", inset: "p-[20%]" },
   opencode: { src: opencode, tile: "bg-black", inset: "" },

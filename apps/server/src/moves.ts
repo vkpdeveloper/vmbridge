@@ -31,7 +31,7 @@ export class MoveRefused extends Error {}
  */
 const installed: Record<string, string[]> = {
   ".": [
-    ...["node", "npm", "npm-cache", "gh", "t3-home", "env", "gitconfig", "git-credentials", "github-owners", "github-bin", "setup.sh", "start-t3.sh", "setup-stamp"],
+    ...["node", "npm", "npm-cache", "gh", "t3-home", "env", "pi-auth", "gitconfig", "git-credentials", "github-owners", "github-bin", "setup.sh", "start-t3.sh", "setup-stamp"],
     // Which setup scripts ran, and the agents in terminals, which their next start installs.
     ...["init", "pi-cli", "grok-cli", "droid-cli"],
   ],

@@ -137,7 +137,148 @@ describe("the T3 release VMs take on their own", () => {
   });
 });
 
+async function prepareAndStart(credentials: VmCredentials, fingerprint: string) {
+  await prepareVm(box, "1.0.0", credentials, fingerprint);
+  const result = await box.run("bash /workspace/.vmbridge/start-t3.sh");
+  if (!result.ok) throw new Error(`T3 start failed (exit ${result.exitCode}): ${result.stderr}`);
+}
+
 describe("VM setup", () => {
+  test("Cursor keeps the VM key and clears only a bridge override on reload", async () => {
+    await writeCredentials(box, {}, "plain");
+    const plain = readFileSync(vmFile("env"), "utf8");
+    const source = (script: string, key?: string) => Bun.spawnSync(["bash", "-euc", script], {
+      env: { ...env, ...(key && { CURSOR_API_KEY: key }) },
+    });
+    const check = (expected: string) => `[ "\${CURSOR_API_KEY:-}" = "${expected}" ]`;
+    expect(source(plain + check("inherited"), "inherited").exitCode).toBe(0);
+    for (const credentials of [{ grokApiKey: "managed" }, { env: { CURSOR_API_KEY: "managed" } }]) {
+      await writeCredentials(box, credentials, "managed");
+      const override = readFileSync(vmFile("env"), "utf8") + check("managed") + "\n";
+      expect(source(override + plain + check("inherited"), "inherited").exitCode).toBe(0);
+      expect(source(override + plain + check("")).exitCode).toBe(0);
+    }
+  });
+
+  test("an active T3 keeps control of settings until its replacement starts", async () => {
+    t3Up = true;
+    const path = vmFile("t3/userdata/settings.json");
+    mkdirSync(vmFile("t3/userdata"), { recursive: true });
+    writeFileSync(path, "{}");
+    await prepareVm(box, "1.0.0", { opencodeOnVm: true }, "first");
+    expect(readFileSync(path, "utf8")).toBe("{}");
+    writeFileSync(path, JSON.stringify({ defaultThreadEnvMode: "worktree" }));
+    t3Up = false;
+    expect((await box.run("bash /workspace/.vmbridge/start-t3.sh")).ok).toBe(true);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      defaultThreadEnvMode: "worktree", providerInstances: { opencode: { driver: "opencode", enabled: true } },
+    });
+  });
+
+  test("a VM save during startup survives staging and is used on retry", async () => {
+    const path = vmFile("t3/userdata/settings.json");
+    const save = join(dir, "save.cjs");
+    writeFileSync(save, `
+      const fs = require("node:fs");
+      const write = fs.writeFileSync;
+      fs.writeFileSync = (file, ...args) => {
+        write(file, ...args);
+        if (file === ${JSON.stringify(vmFile("enabled-agents.pending"))}) {
+          write(${JSON.stringify(path)}, JSON.stringify({ defaultThreadEnvMode: "worktree" }));
+        }
+      };
+    `);
+    env.NODE_OPTIONS = `--require="${save}"`;
+    await expect(prepareAndStart({ opencodeOnVm: true }, "first")).rejects.toThrow("settings changed during startup");
+    delete env.NODE_OPTIONS;
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ defaultThreadEnvMode: "worktree" });
+    await prepareAndStart({ opencodeOnVm: true }, "retry");
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      defaultThreadEnvMode: "worktree", providerInstances: { opencode: { driver: "opencode", enabled: true } },
+    });
+  });
+
+  test.each(["before", "after", "resaved", "previously owned"])("interrupted settings publication preserves switch ownership (%s)", async (when) => {
+    const settingsPath = vmFile("t3/userdata/settings.json");
+    mkdirSync(vmFile("t3/userdata"), { recursive: true });
+    const original = { providerInstances: { pi: { driver: "pi", enabled: true } } };
+    writeFileSync(settingsPath, JSON.stringify(original));
+    if (when === "previously owned") writeFileSync(vmFile("enabled-agents"), "pi");
+    const interrupt = join(dir, "interrupt.cjs");
+    writeFileSync(interrupt, `
+      Object.defineProperty(process.versions, "node", { value: "22.19.0" });
+      const fs = require("node:fs");
+      const rename = fs.renameSync;
+      fs.renameSync = (src, dest) => {
+        if (dest !== ${JSON.stringify(settingsPath)}) return rename(src, dest);
+        if ("${when}" !== "before") rename(src, dest);
+        process.exit(73);
+      };
+    `);
+    env.NODE_OPTIONS = `--require="${interrupt}"`;
+    const options: VmCredentials = { opencodeOnVm: true };
+    if (when === "previously owned") options.pi = "vm";
+    await expect(prepareAndStart(options, "first")).rejects.toThrow("exit 73");
+    delete env.NODE_OPTIONS;
+    if (when !== "after") {
+      // The operator enabled OpenCode while the bridge was down.
+      Object.assign(original.providerInstances, { opencode: { driver: "opencode", enabled: true } });
+      if (when === "previously owned") Object.assign(original, { defaultThreadEnvMode: "worktree" });
+      // Re-saving identical bytes must also count as a VM-owned choice.
+      writeFileSync(settingsPath, when === "resaved" ? readFileSync(settingsPath) : JSON.stringify(original));
+    }
+    await prepareAndStart({}, "removed");
+    if (when === "previously owned") Reflect.deleteProperty(original.providerInstances, "pi");
+    expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual(original);
+    expect(existsSync(vmFile("enabled-agents"))).toBe(false);
+    expect(existsSync(vmFile("enabled-agents.pending"))).toBe(false);
+  });
+
+  test("optional drivers keep local sign-ins and clean up only the settings and keys VM Bridge added", async () => {
+    // Simulate a VM with Pi's minimum Node version even when the test runner has an older Node.
+    const version = join(dir, "node-version.cjs");
+    writeFileSync(version, 'Object.defineProperty(process.versions, "node", { value: "22.19.0" });');
+    env.NODE_OPTIONS = `--require="${version}"`;
+    const settingsPath = vmFile("t3/userdata/settings.json");
+    const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
+    const localPi = join(dir, ".pi/agent");
+    mkdirSync(localPi, { recursive: true });
+    writeFileSync(join(localPi, "auth.json"), "local");
+    // `vb pi` keeps its own `/login` sign-in in `.vmbridge/pi/auth.json`, separate from Accounts.
+    mkdirSync(vmFile("pi"), { recursive: true });
+    writeFileSync(vmFile("pi/auth.json"), "vb-pi-login");
+    const envText = () => readFileSync(vmFile("env"), "utf8");
+    await prepareAndStart({ pi: { provider: "openai", key: "pi-test" }, grokApiKey: "grok-test", opencodeOnVm: true }, "first");
+    expect(settings().providerInstances).toEqual({
+      pi: { driver: "pi", enabled: true }, cursor: { driver: "cursor", enabled: true }, opencode: { driver: "opencode", enabled: true },
+    });
+    expect(envText()).toContain("CURSOR_API_KEY='grok-test'");
+    expect(envText()).not.toContain("pi-test");
+    expect(envText()).toContain(`PI_CODING_AGENT_DIR=${vmFile("pi-auth")}`);
+    expect(JSON.parse(readFileSync(vmFile("pi-auth/auth.json"), "utf8"))).toEqual({ openai: { type: "api_key", key: "pi-test" } });
+    expect(log("npm.log").some((line) => line.includes("--ignore-scripts") && line.includes("@earendil-works/pi-coding-agent"))).toBe(true);
+    expect(log("npm.log").some((line) => line.endsWith(`opencode-ai@${agents.dependencies["opencode-ai"]}`))).toBe(true);
+    const changed = settings();
+    changed.providerInstances.cursor.enabled = false;
+    changed.providerInstances.custom = { driver: "pi", enabled: true };
+    writeFileSync(settingsPath, JSON.stringify(changed));
+    await prepareAndStart({ pi: "vm", grokApiKey: "new-key" }, "second");
+    expect(settings().providerInstances.cursor.enabled).toBe(false);
+    expect(settings().providerInstances.opencode).toBeUndefined();
+    expect(envText()).not.toContain("grok-test");
+    expect(envText()).not.toContain("export PI_CODING_AGENT_DIR=");
+    const reload = (path: string) => Bun.spawnSync(["bash", "-c", `. "${vmFile("env")}"; printf %s "$PI_CODING_AGENT_DIR"`], {
+      env: { ...env, PI_CODING_AGENT_DIR: path },
+    }).stdout.toString();
+    expect(reload(vmFile("pi-auth"))).toBe("");
+    expect(reload(localPi)).toBe(localPi);
+    expect(existsSync(vmFile("pi-auth/auth.json"))).toBe(false);
+    await prepareAndStart({}, "last");
+    expect(settings().providerInstances).toEqual({ cursor: { driver: "cursor", enabled: false }, custom: { driver: "pi", enabled: true } });
+    expect(envText()).not.toContain("export CURSOR_API_KEY=");
+    expect(readFileSync(join(localPi, "auth.json"), "utf8")).toBe("local");
+    expect(readFileSync(vmFile("pi/auth.json"), "utf8")).toBe("vb-pi-login");
+  });
   test("finishes without the GitHub CLI when GitHub refuses its download", async () => {
     await prepareVm(box, "1.0.0", {}, "fingerprint");
     expect(runs.at(-1)!.stderr).toContain("Could not install the GitHub CLI");
@@ -570,21 +711,21 @@ exec /bin/mv "$@"
 
   test("switches OpenCode on in T3 with an OpenCode sign-in, keeping what the user set", async () => {
     const settings = () => JSON.parse(readFileSync(vmFile("t3/userdata/settings.json"), "utf8"));
-    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    await prepareAndStart({}, "fingerprint");
     expect(existsSync(vmFile("t3/userdata/settings.json"))).toBe(false);
 
-    await prepareVm(box, "1.0.0", { opencodeApiKey: "opencode-secret" }, "fingerprint");
+    await prepareAndStart({ opencodeApiKey: "opencode-secret" }, "fingerprint");
     expect(settings()).toEqual({ providerInstances: { opencode: { driver: "opencode", enabled: true } } });
 
     // A VM whose user changed other settings, then switched OpenCode off in T3.
     const changed = { defaultThreadEnvMode: "worktree", providerInstances: { opencode: { driver: "opencode", enabled: false } } };
     writeFileSync(vmFile("t3/userdata/settings.json"), JSON.stringify(changed));
-    await prepareVm(box, "1.0.0", { opencodeApiKey: "opencode-secret" }, "fingerprint");
+    await prepareAndStart({ opencodeApiKey: "opencode-secret" }, "fingerprint");
     expect(settings()).toEqual(changed);
 
     // Other settings stay when OpenCode is switched on.
     writeFileSync(vmFile("t3/userdata/settings.json"), JSON.stringify({ defaultThreadEnvMode: "worktree" }));
-    await prepareVm(box, "1.0.0", { opencodeApiKey: "opencode-secret" }, "fingerprint");
+    await prepareAndStart({ opencodeApiKey: "opencode-secret" }, "fingerprint");
     expect(settings()).toEqual({ defaultThreadEnvMode: "worktree", providerInstances: { opencode: { driver: "opencode", enabled: true } } });
   });
 

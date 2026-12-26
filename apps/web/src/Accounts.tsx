@@ -1064,8 +1064,9 @@ export const githubTokenHint = "Choose Only select repositories, then the ones y
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
-export const agentNames: Record<AgentKind, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
+export const agentNames: Record<AgentKind, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode", pi: "Pi", grok: "Grok Build" };
 const methodNames: Record<AgentAuthMethod, string> = {
+  vm: "Use each VM’s configuration",
   chatgpt: "ChatGPT sign-in",
   "setup-token": "Claude account",
   "auth-token": "Auth token",
@@ -1132,11 +1133,18 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
                   onConfirm={() =>
                     void action
                       .run(() => api(`/agents/${profile.id}`, { method: "DELETE" }))
-                      .then((ok) => ok && toast.success(`${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
+                      .then((ok) =>
+                        ok &&
+                        toast.success(
+                          profile.method === "vm"
+                            ? "Profile removed. Local sign-ins stay on each VM."
+                            : `${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`,
+                        ),
+                      )
                   }
                 >
                   {profile.inUse && (profiles.length > 1 ? `VMs switch to another ${agentNames[agent]} sign-in. ` : `VMs can no longer use ${agentNames[agent]}. `)}
-                  To use it again, sign in again.
+                  {profile.method === "vm" ? "Local sign-ins stay on each VM." : "To use it again, sign in again."}
                 </ConfirmButton>
               </ItemActions>
             </Item>
@@ -1148,7 +1156,9 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
         <div className="rise">
           {agent === "codex" && <CodexForm onDone={done} onCancel={cancel} />}
           {agent === "claude" && <ClaudeForm onDone={done} onCancel={cancel} />}
-          {agent === "opencode" && <OpenCodeForm onDone={done} onCancel={cancel} />}
+          {(agent === "opencode" || agent === "pi" || agent === "grok") && (
+            <AgentKeyForm agent={agent} hasVm={profiles.some((profile) => profile.method === "vm")} onDone={done} onCancel={cancel} />
+          )}
         </div>
       )}
     </Section>
@@ -1389,7 +1399,10 @@ export function ClaudeForm({ onDone, onCancel, replaces }: FormProps) {
   );
 }
 
-function OpenCodeForm({ onDone, onCancel }: FormProps) {
+function AgentKeyForm({ agent, hasVm, onDone, onCancel }: FormProps & { agent: "opencode" | "pi" | "grok"; hasVm: boolean }) {
+  const [method, setMethod] = useState("api-key");
+  const vm = agent !== "grok" && !hasVm && method === "vm";
+  const [provider, setProvider] = useState("");
   const [name, setName] = useState("");
   const [token, setToken] = useState("");
   const action = useAction();
@@ -1398,22 +1411,44 @@ function OpenCodeForm({ onDone, onCancel }: FormProps) {
       className="flex flex-col gap-6"
       onSubmit={(event) => {
         event.preventDefault();
-        void action.run(() => api("/agents", { body: { agent: "opencode", method: "api-key", name: name.trim(), token } })).then((ok) => {
-          if (!ok) return;
-          toast.success(savedToast);
+        const body = vm ? { agent, method: "vm" } : { agent, method: "api-key", name: name.trim(), token, provider: agent === "pi" ? provider.trim() : undefined };
+        void action.run(async () => {
+          const profile = await api<AgentProfile>("/agents", { body });
+          toast.success(profile.inUse ? savedToast : "Saved. Select Use to switch to this profile.");
           onDone();
         });
       }}
     >
-      <FieldGroup>
-        <NameField id="opencode-name" value={name} onChange={setName} />
-        <Field data-invalid={Boolean(action.error)}>
-          <FieldLabel htmlFor="opencode-key">API key</FieldLabel>
-          <Input id="opencode-key" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
-        </Field>
-      </FieldGroup>
+      {agent !== "grok" && !hasVm && (
+        <RadioGroup aria-label={`${agentNames[agent]} sign-in`} value={method} onValueChange={setMethod} className="flex flex-wrap gap-4">
+          <FieldLabel htmlFor={`${agent}-api`}><RadioGroupItem value="api-key" id={`${agent}-api`} /> API key</FieldLabel>
+          <FieldLabel htmlFor={`${agent}-vm`}><RadioGroupItem value="vm" id={`${agent}-vm`} /> Use VM configuration</FieldLabel>
+        </RadioGroup>
+      )}
+      {vm ? (
+        <FieldDescription>
+          Use the models and sign-ins already configured for {agentNames[agent]} on each trusted VM. Set up each VM separately.
+          Anyone with access to this environment can use those models.
+        </FieldDescription>
+      ) : (
+        <FieldGroup>
+          <NameField id={`${agent}-name`} value={name} onChange={setName} />
+          {agent === "pi" && (
+            <Field>
+              <FieldLabel htmlFor="pi-provider">Pi provider ID</FieldLabel>
+              <Input id="pi-provider" className="h-9" placeholder="openai" value={provider} onChange={(event) => setProvider(event.target.value)} autoComplete="off" />
+              <FieldDescription>Use a built-in Pi provider. For custom models, use the VM configuration.</FieldDescription>
+            </Field>
+          )}
+          <Field data-invalid={Boolean(action.error)}>
+            <FieldLabel htmlFor={`${agent}-key`}>{agent === "grok" ? "Grok Build key (CURSOR_API_KEY)" : "API key"}</FieldLabel>
+            <Input id={`${agent}-key`} className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
+            {agent !== "opencode" && <FieldDescription>Each trusted VM receives the selected key. {agentNames[agent]} checks it on the VM.</FieldDescription>}
+          </Field>
+        </FieldGroup>
+      )}
       {action.error && <FieldError>{action.error}</FieldError>}
-      <FormButtons busy={action.busy} disabled={!token.trim()} label="Check and save" onCancel={onCancel} />
+      <FormButtons busy={action.busy} disabled={!vm && (!token.trim() || (agent === "pi" && !provider.trim()))} label={vm ? "Add VM configuration" : agent === "opencode" ? "Check and save" : "Save key"} onCancel={onCancel} />
     </form>
   );
 }

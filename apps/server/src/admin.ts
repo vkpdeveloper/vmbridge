@@ -3,6 +3,7 @@ import {
   agentKinds,
   envUndoMs,
   hostPattern,
+  instructionAgents,
   machineNameMaxLength,
   vmNameMaxLength,
   notificationKinds,
@@ -130,7 +131,7 @@ const withCookie = (cookie: string) => new Response(JSON.stringify({ ok: true })
 const addressPreference: AddressKind[] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan"];
 
 /** An agent sign-in as the record of changes names it. */
-const signInName = ({ agent, name }: AgentProfile) => `${{ claude: "Claude", codex: "Codex", opencode: "OpenCode" }[agent]} sign-in "${name}"`;
+const signInName = ({ agent, name }: AgentProfile) => `${{ claude: "Claude", codex: "Codex", opencode: "OpenCode", pi: "Pi", grok: "Grok Build" }[agent]} sign-in "${name}"`;
 
 /** Whether a browser sent this from a page on the address it was sent to. Browsers send Origin with every POST. */
 function sameOrigin(request: Request) {
@@ -288,7 +289,7 @@ export class Admin {
       // One choice for everything this machine has: every local skill and every agent's global instructions file.
       if (sync) {
         skills.setSyncAll(true);
-        for (const agent of agentKinds) skills.instructions.setSync(agent, true);
+        for (const agent of instructionAgents) skills.instructions.setSync(agent, true);
       }
       settings.set("onboarded", true);
       return json({ ok: true });
@@ -727,6 +728,7 @@ export class Admin {
 
     if (path === "/agents" && method === "POST") {
       const input = await body(request);
+      if ((input.agent === "opencode" || input.agent === "pi") && input.method === "vm") return json(agents.useVmConfig(input.agent));
       const name = input.name === undefined ? "" : text(input.name, "The name");
       const token = text(input.token, "The token");
       if (!token) throw new BadRequest("Paste the token.");
@@ -736,7 +738,8 @@ export class Admin {
       else if (input.agent === "claude" && input.method === "auth-token") {
         const baseUrl = input.baseUrl == null ? "" : text(input.baseUrl, "The base URL");
         profile = { agent: "claude", method: "auth-token", name, token, baseUrl: baseUrl || null };
-      } else if (input.agent === "opencode" && input.method === "api-key") profile = { agent: "opencode", method: "api-key", name, token };
+      } else if ((input.agent === "opencode" || input.agent === "grok") && input.method === "api-key") profile = { agent: input.agent, method: "api-key", name, token };
+      else if (input.agent === "pi" && input.method === "api-key") profile = { agent: "pi", method: "api-key", name, token, provider: text(input.provider, "The Pi provider") };
       else throw new BadRequest("Unknown sign-in method.");
       const added = await agents.addToken(profile, null, replaces);
       note("secret-changed", signInName(added));
@@ -934,7 +937,7 @@ export class Admin {
       return json(skills.instructions.saved());
     }
     if (section === "instructions" && id && !action && method === "PUT") {
-      const agent = agentKinds.find((kind) => kind === id);
+      const agent = instructionAgents.find((kind) => kind === id);
       if (!agent) return json({ error: "No such agent." }, 404);
       const input = await body(request);
       if (typeof input.sync !== "boolean") throw new BadRequest("Say whether to sync it.");

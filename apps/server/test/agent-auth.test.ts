@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { AgentAuth, InvalidSignIn } from "../src/agent-auth/profiles.ts";
+import { AgentAuth, InvalidSignIn, onlyAgent } from "../src/agent-auth/profiles.ts";
 import type { CodexAuthFile } from "../src/agent-auth/codex.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
+import { givenBy, heldBy } from "../src/given.ts";
 import { Settings } from "../src/settings.ts";
 import { prepareVm } from "../src/vm/runtime.ts";
 import { recordingBox } from "./vm-program.ts";
@@ -65,6 +66,60 @@ async function signInCodex(auth: AgentAuth, file: CodexAuthFile) {
 }
 
 describe("agent sign-in profiles", () => {
+  test("Pi, Grok Build and OpenCode switch between encrypted keys and VM configuration", async () => {
+    const { auth, db } = setup();
+    const calls = fakeFetch(() => Response.json({ data: [] }));
+    const pi = await auth.addToken({ agent: "pi", method: "api-key", name: "", provider: "openai", token: "pi-secret" });
+    const grok = await auth.addToken({ agent: "grok", method: "api-key", name: "", token: "grok-secret" });
+    const native = auth.useVmConfig("opencode");
+    expect(auth.useVmConfig("opencode").id).toBe(native.id);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify(auth.list())).not.toContain("-secret");
+    for (const profile of [pi, grok]) expect(stored(db, profile.id).profile).not.toContain("-secret");
+    expect(await auth.vmSecrets()).toEqual({ pi: { provider: "openai", key: "pi-secret" }, grokApiKey: "grok-secret", opencodeOnVm: true });
+    const key = await auth.addToken({ agent: "opencode", method: "api-key", name: "", token: "oc-secret" });
+    auth.use(key.id);
+    auth.use(auth.useVmConfig("pi").id);
+    auth.remove(grok.id);
+    expect(await auth.vmSecrets()).toEqual({ pi: "vm", opencodeApiKey: "oc-secret" });
+    for (const profile of auth.list()) auth.remove(profile.id);
+    expect(await auth.vmSecrets()).toEqual({});
+  });
+
+  test("Pi accepts literal keys only and rejects invalid provider IDs", async () => {
+    const { auth } = setup();
+    for (const [provider, token] of [["openai", "!command"], ["../auth", "key"], ["__proto__", "key"], ["openai", "a\nb"]] as const) {
+      await expect(auth.addToken({ agent: "pi", method: "api-key", name: "", provider, token })).rejects.toThrow(InvalidSignIn);
+    }
+    expect(auth.list()).toEqual([]);
+  });
+
+  test("Pi and Grok Build keys support separate-agent filtering, distrust tracking and replacement", async () => {
+    const { auth } = setup();
+    const pi = await auth.addToken({ agent: "pi", method: "api-key", name: "Pi key", provider: "openai", token: "pi-old" });
+    const grok = await auth.addToken({ agent: "grok", method: "api-key", name: "Grok key", token: "grok-old" });
+    auth.useVmConfig("opencode");
+    const secrets = await auth.vmSecrets();
+    expect(onlyAgent(secrets, "pi")).toEqual({ pi: { provider: "openai", key: "pi-old" } });
+    expect(onlyAgent(secrets, "grok")).toEqual({ grokApiKey: "grok-old" });
+    expect(onlyAgent(secrets, "opencode")).toEqual({ opencodeOnVm: true });
+
+    const given = givenBy(secrets, testEncryption);
+    expect(given.map((entry) => entry.kind)).toEqual(["pi", "grok"]);
+    const saved = () => ({ github: undefined, githubOwners: {}, env: {}, agents: auth.values() });
+    expect(heldBy(given, saved(), testEncryption)).toEqual([
+      { kind: "pi", name: "Pi key", method: "api-key", inUse: true, earlier: 0, profileId: pi.id },
+      { kind: "grok", name: "Grok key", method: "api-key", inUse: true, earlier: 0, profileId: grok.id },
+    ]);
+
+    const replacedPi = await auth.addToken({ agent: "pi", method: "api-key", name: "", provider: "openai", token: "pi-new" }, null, pi.id);
+    expect(replacedPi).toMatchObject({ id: pi.id, name: "Pi key", detail: "openai", inUse: true });
+    expect(heldBy(given, saved(), testEncryption)).toEqual([
+      { kind: "pi", name: "", method: "api-key", inUse: false, earlier: 0, profileId: null },
+      { kind: "grok", name: "Grok key", method: "api-key", inUse: true, earlier: 0, profileId: grok.id },
+    ]);
+  });
+
   test("keeps tokens encrypted and never lists them", async () => {
     const { db, auth } = setup();
     fakeFetch(() => Response.json({ data: [] }));

@@ -17,6 +17,8 @@ export function givenBy(credentials: VmCredentials, encryption: Encryption): Giv
     ...entry("claude", "", "setup-token", credentials.claudeOAuthToken),
     ...entry("claude", "", "auth-token", credentials.anthropicAuthToken),
     ...entry("opencode", "", "api-key", credentials.opencodeApiKey),
+    ...entry("pi", "", "api-key", credentials.pi && credentials.pi !== "vm" ? credentials.pi.key : undefined),
+    ...entry("grok", "", "api-key", credentials.grokApiKey),
     ...Object.entries(env).flatMap(([name, value]) => entry("env", name, null, value)),
   ];
 }
@@ -47,6 +49,6 @@ export function heldBy(given: GivenCredential[], saved: SavedCredentials, encryp
       known.earlier++;
     } else held.set(key, { kind, name: profile?.name ?? name, method: method as HeldCredential["method"], inUse: still, earlier: 0, profileId: profile?.id ?? null });
   }
-  const order: HeldCredential["kind"][] = ["github", "github-owner", "codex", "claude", "opencode", "env"];
+  const order: HeldCredential["kind"][] = ["github", "github-owner", "codex", "claude", "opencode", "pi", "grok", "env"];
   return [...held.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
 }
