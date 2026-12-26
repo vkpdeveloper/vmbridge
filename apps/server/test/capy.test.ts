@@ -342,6 +342,28 @@ describe("a start that fails", () => {
     expect(capy.list()).toEqual([]);
   });
 
+  test("keeps the VM when Capy's next try, already waiting, starts it", async () => {
+    provider.startFails = true;
+    const first = spawn();
+    const second = spawn();
+    expect((await first).code).toBe(1);
+    provider.startFails = false;
+    expect((await second).code).toBe(0);
+    await settled();
+    expect(held()).toHaveLength(1);
+    expect(capy.list()[0]?.state).toBe("running");
+  });
+
+  test("leaves no VM behind when Capy asks about it meanwhile, or its next try fails too", async () => {
+    for (const next of [() => call("status"), () => spawn()]) {
+      provider.startFails = true;
+      await Promise.all([spawn(), next()]);
+      await settled();
+      expect(held()).toEqual([]);
+      expect(capy.list()).toEqual([]);
+    }
+  });
+
   test("keeps the VM of a sandbox that has files", async () => {
     await spawn();
     await call("pause");
@@ -387,6 +409,22 @@ test("later sandboxes start from a snapshot with Capy's image, and a new image r
   await settled();
   expect(provider.snapshots.size).toBe(1);
   expect(provider.snapshots.has(first!)).toBe(false);
+});
+
+test("a snapshot from another region is replaced, not used", async () => {
+  settings.set("providers", ["agent37"]);
+  settings.set("capyProvider", "agent37");
+  await spawn();
+  await settled();
+  const [us] = provider.snapshots;
+  settings.set("providerOptions", { ...settings.get("providerOptions"), agent37: { region: "eu" } });
+  await spawn("sandbox-other1");
+  expect(held()[1]?.[1].from).toBeUndefined();
+  await settled();
+  expect(provider.snapshots.size).toBe(1);
+  expect(provider.snapshots.has(us!)).toBe(false);
+  await spawn("sandbox-other2");
+  expect(held()[2]?.[1].from).toBe([...provider.snapshots][0]!);
 });
 
 describe("maintenance", () => {
@@ -435,6 +473,74 @@ describe("maintenance", () => {
     during = () => capy.removeAll();
     await capy.maintain(true);
     expect(capy.list()[0]?.state).toBe("deleting");
+  });
+
+  test("one Capy puts to sleep while the provider is asked stays asleep", async () => {
+    await spawn();
+    const { states } = provider.driver;
+    let asked = false;
+    provider.driver.states = async (labels) => {
+      const before = await states(labels);
+      if (!asked) {
+        asked = true;
+        await call("pause");
+      }
+      return before;
+    };
+    await capy.maintain(true);
+    expect(capy.list()[0]?.state).toBe("asleep");
+    expect(provider.kept).toEqual([]);
+  });
+
+  test("Capy's sleep waits for the command that keeps one awake", async () => {
+    await spawn();
+    const order: string[] = [];
+    const { sleep } = provider.driver;
+    provider.driver.sleep = async (box) => {
+      order.push("sleep");
+      return sleep(box);
+    };
+    let pause: ReturnType<typeof call> | undefined;
+    provider.driver.keepAlive = async () => {
+      pause = call("pause");
+      await Bun.sleep(5);
+      order.push("kept awake");
+    };
+    await capy.maintain(true);
+    await pause;
+    expect(order).toEqual(["kept awake", "sleep"]);
+    expect(capy.list()[0]?.state).toBe("asleep");
+  });
+
+  test("only Agent37's get a command, which its idle timer counts", async () => {
+    settings.set("providers", ["instabox", "agent37"]);
+    await spawn();
+    settings.set("capyProvider", "agent37");
+    await spawn("sandbox-other1");
+    await settled();
+    provider.runs.length = 0;
+    await capy.maintain(true);
+    expect(provider.runs.map(({ id: vm, command }) => [provider.at.get(vm), command])).toEqual([["agent37", "true"]]);
+  });
+
+  test("one Capy starts again before its failed delete is tried again stays", async () => {
+    await spawn();
+    await spawn("sandbox-other1");
+    await settled();
+    provider.destroyFails = true;
+    await capy.removeAll();
+    provider.destroyFails = false;
+    const { destroy } = provider.driver;
+    const [first, second] = capy.list();
+    provider.driver.destroy = async (vm) => {
+      provider.driver.destroy = destroy;
+      expect((await spawn(second!.id)).code).toBe(0);
+      await destroy(vm);
+    };
+    await capy.maintain(true);
+    expect(capy.list().map((sandbox) => [sandbox.id, sandbox.state])).toEqual([[second!.id, "running"]]);
+    expect(first!.id).not.toBe(second!.id);
+    expect(held()).toHaveLength(1);
   });
 
   test("notices one the provider suspended", async () => {
@@ -525,4 +631,19 @@ test("costs count them by name", async () => {
   const [entry] = usage.report(now, now + 60_000, now + 60_000).vms;
   expect(entry).toMatchObject({ provider: "instabox", deleted: false });
   expect(JSON.stringify(entry)).toContain("Capy 123456");
+});
+
+test("one asleep costs only its disk while its delete fails", async () => {
+  provider.driver.machine = async () => ({ name: null, machine: null, runningHourly: 0.03, asleepHourly: 0.002, spotCapacity: null });
+  const usage = new Usage(new Store(db, testEncryption), () => []);
+  await spawn();
+  usage.sync();
+  await call("pause");
+  usage.sync();
+  provider.destroyFails = true;
+  await capy.removeAll();
+  expect(capy.list()[0]?.state).toBe("deleting");
+  usage.sync();
+  expect(usage.hourly().get(id)?.hourly).toBeCloseTo(0.002, 6);
+  expect(db.all<{ state: string }>("SELECT state FROM vm_usage WHERE open = 1")).toEqual([{ state: "asleep" }]);
 });

@@ -112,10 +112,6 @@ export const agent37Provider: ProviderDefinition = {
       ...driver,
       create: (input, from) =>
         input.docker ? withDocker.create({ ...input, size: { ...input.size, diskGb: dockerDiskGb(input.size) } }, from) : driver.create(input, from),
-      // A command counts as traffic too. A Capy sandbox has no other.
-      async keepAlive(box) {
-        await box.run("true");
-      },
       machine: async (id) => machineInfo(await provider.api.request<Instance>("GET", `/instances/${encodeURIComponent(id)}`)),
     };
   },

@@ -119,9 +119,12 @@ export class Usage {
   }
 
   private capySandboxes() {
+    // One whose delete failed costs what it did before, which can go on for long.
     return this.db
-      .all<{ id: string; provider: ProviderId; size: VmSize; state: CapySandbox["state"]; running: number | null; asleep: number | null }>(
-        "SELECT id, provider, size, state, running_hourly AS running, asleep_hourly AS asleep FROM capy_sandboxes WHERE sandbox_id IS NOT NULL",
+      .all<{ id: string; provider: ProviderId; size: VmSize; state: CapySandbox["state"] | "awake" | null; running: number | null; asleep: number | null }>(
+        `SELECT id, provider, size, running_hourly AS running, asleep_hourly AS asleep,
+          CASE state WHEN 'deleting' THEN (SELECT past.state FROM vm_usage past WHERE past.vm_id = capy_sandboxes.id ORDER BY past.id DESC LIMIT 1) ELSE state END AS state
+        FROM capy_sandboxes WHERE sandbox_id IS NOT NULL`,
       )
       .map(({ id, provider, size, state, running, asleep }) =>
         state === "asleep" ? { id, provider, size, state, hourly: asleep } : { id, provider, size, state: "awake" as const, hourly: running },

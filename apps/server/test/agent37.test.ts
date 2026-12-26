@@ -81,16 +81,6 @@ describe("Agent37 VMs", () => {
     }
   });
 
-  test("keeping a VM awake sends it a command, which Agent37 counts as traffic", async () => {
-    const calls = creating();
-    const driver = providers.agent37.open({ values: { apiKey: "sk_live_secret" } });
-    const box = await driver.create({ key: "capy-1", size: sizeOf("agent37", "4x8"), labels: {}, ports: [], docker: true });
-    calls.length = 0;
-    // The fake answers no command the way the SDK reads it, and that a command was sent is all that counts.
-    await driver.keepAlive(box).catch(() => {});
-    expect(calls.some((call) => call.url.host === "sandbox.agent37.app" && call.url.pathname.endsWith("/exec"))).toBe(true);
-  });
-
   test("a VM keeps the price of its own region, whichever one new VMs go to", async () => {
     const shapes = {
       us: { type: "default", region: "us", resources: { cpu: 4, memory: 8, disk: 6 } },
