@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import { flushSync } from "react-dom";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
-import { Analytics01Icon, File01Icon, FlowConnectionIcon, Logout01Icon, MagicWand01Icon, Settings01Icon, UserAccountIcon } from "@hugeicons/core-free-icons";
+import { Analytics01Icon, Cancel01Icon, File01Icon, FlowConnectionIcon, Logout01Icon, MagicWand01Icon, Settings01Icon, UserAccountIcon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -126,6 +126,8 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   );
 }
 
+const dismissedConnectionKey = "vmbridge.dismissed-connection";
+
 function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
   const { overview, traffic, online } = useLive();
   const [chosen, tab, go] = useView();
@@ -136,6 +138,21 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
   // Only failures: a device that is just away, such as a closed laptop, shows on the Devices tab.
   const failing = overview ? failingDevices(overview.clients, traffic, now) : [];
   const trouble = overview?.connectTrouble ?? null;
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return localStorage.getItem(dismissedConnectionKey);
+    } catch {
+      return null;
+    }
+  });
+  const dismissConnection = (since: number) => {
+    setDismissed(String(since));
+    try {
+      localStorage.setItem(dismissedConnectionKey, String(since));
+    } catch {
+      // With storage blocked, the warning stays dismissed for this page.
+    }
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -166,23 +183,16 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
 
         <div className="mx-2 flex min-h-0 min-w-0 flex-1 flex-col sm:mr-3 sm:mb-3 sm:ml-0">
           <Reveal>
-            {trouble && (
-              <div role="status" className="mb-2 flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
+            {trouble && dismissed !== String(trouble.since) && (
+              <div role="status" className="mb-2 grid grid-cols-[1fr_auto] items-center gap-2 rounded-xl border border-warning/40 bg-warning/10 py-2 pr-2 pl-3 text-sm sm:flex">
                 <span className="min-w-0 flex-1">
                   T3 Code reached VM Bridge {trouble.reads} times since {sinceText(trouble.since, now)} but could not connect.
                 </span>
-                <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "addresses" })}>
+                <Button variant="outline" size="sm" className="justify-self-start" onClick={() => go({ view: "settings", tab: "addresses" })}>
                   Test connection
                 </Button>
-              </div>
-            )}
-          </Reveal>
-          <Reveal>
-            {overview?.password.short && !(view === "settings" && tab === "password") && (
-              <div role="status" className="mb-2 flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
-                <span className="min-w-0 flex-1">VM Bridge is on the internet with a password of fewer than {overview.password.minLength} characters.</span>
-                <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "password" })}>
-                  Change it
+                <Button variant="ghost" size="icon-sm" className="col-start-2 row-start-1 self-start" aria-label="Dismiss connection warning" onClick={() => dismissConnection(trouble.since)}>
+                  <HugeiconsIcon icon={Cancel01Icon} strokeWidth={1.75} />
                 </Button>
               </div>
             )}

@@ -161,7 +161,7 @@ export class T3Gateway {
    * Connected clients also read it to check the host still answers, so reads from an address with an open socket
    * do not count. A failing device behind the same address as a connected one goes unnoticed.
    */
-  private unfollowedReads: number[] = [];
+  private unfollowedReads: { at: number; since: number; reads: number }[] = [];
   private troubleCheck?: ReturnType<typeof setTimeout>;
   /** `vb ls` and the other commands on VMs (see vms.ts). Set once the dashboard's side, which lists the VMs, is there. */
   vms?: (request: Request) => Promise<Response>;
@@ -193,14 +193,21 @@ export class T3Gateway {
 
   /** T3 clients that keep reaching VM Bridge without connecting: how many tries, since when. Null when none. */
   connectTrouble(now = Date.now()): { since: number; reads: number } | null {
-    const failed = this.unfollowedReads.filter((at) => now - at >= connectFollowMs && now - at <= connectTroubleWindowMs);
-    return failed.length >= connectTroubleReads ? { since: failed[0]!, reads: failed.length } : null;
+    const failed = this.unfollowedReads.filter(({ at }) => now - at >= connectFollowMs && now - at <= connectTroubleWindowMs);
+    if (failed.length < connectTroubleReads) return null;
+    const { since, reads } = failed.at(-1)!;
+    return { since, reads };
   }
 
   private noteEnvironmentRead(address: string | undefined) {
     if (address && [...this.sockets.keys()].some((socket) => socket.data.address === address)) return;
     const now = Date.now();
-    this.unfollowedReads = [...this.unfollowedReads.filter((at) => now - at <= connectTroubleWindowMs), now];
+    this.unfollowedReads = this.unfollowedReads.filter(({ at }) => now - at <= connectTroubleWindowMs);
+    // Keep the same warning while enough prior failures will still count when this read becomes a failure.
+    // Otherwise start over, even if no dashboard was watching when the old warning expired.
+    const prior = this.unfollowedReads.slice(-connectTroubleReads).filter(({ at }) => now + connectFollowMs - at <= connectTroubleWindowMs);
+    const ongoing = prior.length === connectTroubleReads ? prior.at(-1) : undefined;
+    this.unfollowedReads.push({ at: now, since: ongoing?.since ?? prior[0]?.at ?? now, reads: (ongoing?.reads ?? prior.length) + 1 });
     // The dashboard follows fleet changes; it hears once the read has had its time to be followed.
     if (this.troubleCheck) return;
     this.troubleCheck = setTimeout(() => {

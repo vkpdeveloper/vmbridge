@@ -212,6 +212,22 @@ describe("clients that reach VM Bridge but cannot connect", () => {
     expect(gateway.connectTrouble()).toBeNull();
   });
 
+  test("a continuous failure keeps its start across the rolling window, but a new failure gets a new start", async () => {
+    const { gateway, get } = bridge();
+    const start = Date.now();
+    const read = async (minute: number) => {
+      jest.setSystemTime(start + minute * 60_000);
+      await get("/.well-known/t3/environment");
+    };
+    for (let minute = 0; minute < 15; minute++) await read(minute);
+    expect(gateway.connectTrouble(start + 15 * 60_000)).toEqual({ since: start, reads: 15 });
+
+    // No dashboard needs to be open to see the first warning expire.
+    for (let minute = 25; minute < 30; minute++) await read(minute);
+    expect(gateway.connectTrouble(start + 30 * 60_000)).toEqual({ since: start + 25 * 60_000, reads: 5 });
+    gateway.close();
+  });
+
   test("a read followed by a connection, or the dashboard's own test, is not trouble", async () => {
     const { gateway, pair, get } = bridge();
     const desk = pair("Desk").id;
