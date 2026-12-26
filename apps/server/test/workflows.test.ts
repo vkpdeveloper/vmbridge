@@ -163,6 +163,7 @@ function setup(t3s: Record<string, ReturnType<typeof fakeT3>>, vmName = (n: numb
       moving: () => null,
       reserved: () => null,
       ending: async () => false,
+      atRisk: async () => false,
       stale: () => control.stale,
       restart: async (id: string, idle: (backend: Backend) => Promise<boolean>) => {
         if (await idle(awake.get(id)!)) restarted.push(id);
