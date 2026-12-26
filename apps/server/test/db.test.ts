@@ -8,7 +8,7 @@ import { BunSql, compactDatabase, compactEveryMs, openDatabase } from "../src/bu
 import { Clients } from "../src/auth/clients.ts";
 import { migrate, migrations } from "../src/db.ts";
 import { analyticsReport } from "../src/analytics.ts";
-import { defaultIdleMinutes } from "../src/providers/index.ts";
+import { defaultIdleMinutes, providers } from "../src/providers/index.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
@@ -364,9 +364,21 @@ test("AWS's one size becomes the size new VMs usually get, and a saved choice of
   const settings = new Settings(db);
   expect(store.vm("a")?.size).toBe("4x16");
   expect(db.all("SELECT size FROM vm_events")).toEqual([{ size: "4x16" }]);
-  expect(store.base("aws", "4x16")?.snapshot).toBe("base");
+  // Every size starts from the one snapshot, which is kept under the default size.
+  expect(store.base("aws", providers.aws.defaultSize)?.snapshot).toBe("base");
   expect(settings.get("vmSizes")).toEqual({ boxd: "4x16" });
   expect(settings.get("repoRules").map((rule) => [rule.provider, rule.size])).toEqual([["aws", null], ["boxd", "4x16"]]);
+});
+
+test("an AWS VM keeps the memory its user asked for, and one VM Bridge sized may wake smaller", () => {
+  const db = openBefore("ADD COLUMN asked_gb");
+  for (const [id, provider, reason] of [["asked", "aws", "You asked for this machine."], ["unknown", "aws", null], ["picked", "aws", "This looks like a big project to run."], ["other", "boxd", null]] as const) {
+    insertVm(db, { id, provider, name: id, size: "8x32", state: "sleeping" });
+    db.run("UPDATE vms SET reason = ? WHERE id = ?", reason, id);
+  }
+  migrate(db);
+  const store = new Store(db, testEncryption);
+  expect(["asked", "unknown", "picked", "other"].map((id) => store.vm(id)?.askedGb)).toEqual([32, 32, null, null]);
 });
 
 test("a size saved from before AWS had real ones never comes back as the old one", () => {

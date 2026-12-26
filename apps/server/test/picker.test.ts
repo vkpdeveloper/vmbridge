@@ -77,28 +77,20 @@ describe("how much memory a project needs", () => {
   const sized = (need: ReturnType<typeof projectNeed>, usual = shape(4, 8)) => fit(sizes, usual, need)?.id;
 
   test("the usual size until it was seen to need more, with room to spare and up to 32 GB", () => {
-    expect(sized(projectNeed(null, ["src/index.ts"]))).toBe("4x8");
-    expect(sized(projectNeed({ peakBytes: 5 * gb, settled: true }, []))).toBe("4x8");
-    expect(sized(projectNeed({ peakBytes: 7 * gb, settled: false }, []))).toBe("8x16");
-    expect(sized(projectNeed({ peakBytes: 40 * gb, settled: true }, []))).toBe("16x32");
-    // More where the caller allows it.
-    expect(sized(projectNeed({ peakBytes: 40 * gb, settled: true }, [], 64))).toBe("32x64");
+    expect(sized(projectNeed(null))).toBe("4x8");
+    expect(sized(projectNeed({ peakBytes: 5 * gb, settled: true }))).toBe("4x8");
+    expect(sized(projectNeed({ peakBytes: 7 * gb, settled: false }))).toBe("8x16");
+    expect(sized(projectNeed({ peakBytes: 40 * gb, settled: true }))).toBe("16x32");
   });
 
   test("half the size only after two weeks of low use, and never under 4 GB", () => {
-    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: false }, []))).toBe("4x8");
-    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: true }, []))).toBe("2x4");
-    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: true }, []), shape(2, 4))).toBe("2x4");
-  });
-
-  test("a big Rust project gets 16 GB before it was ever seen, and what was seen then wins", () => {
-    const files = Array.from({ length: 300 }, (_, index) => `crates/a/src/${index}.rs`);
-    expect(sized(projectNeed(null, files))).toBe("8x16");
-    expect(sized(projectNeed({ peakBytes: 4 * gb, settled: false }, files))).toBe("4x8");
+    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: false }))).toBe("4x8");
+    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: true }))).toBe("2x4");
+    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: true }), shape(2, 4))).toBe("2x4");
   });
 
   test("a provider without the usual size gives the next one up, or its biggest", () => {
-    const usual = projectNeed(null, []);
+    const usual = projectNeed(null);
     expect(fit([shape(2, 4), shape(8, 16)], shape(4, 8), usual)?.id).toBe("8x16");
     expect(fit([shape(2, 4)], shape(4, 8), usual)?.id).toBe("2x4");
     expect(fit([], shape(4, 8), usual)).toBeUndefined();
@@ -132,25 +124,9 @@ describe("asking for a machine in a message", () => {
   });
 });
 
-describe("the size for a repository where VM Bridge always picks it", () => {
-  const files = (count: number, ...more: string[]) => [...Array.from({ length: count }, (_, index) => `src/file${index}.ts`), ...more];
-  const need = (paths: string[], seen: Parameters<typeof autoNeed>[0] = null) => autoNeed(seen, paths).minGb;
-
-  test("goes by its files until it was seen running", () => {
-    expect(need([])).toBe(16);
-    expect(need(files(50, "package.json"))).toBe(8);
-    expect(need(files(50, "package.json", "web/package.json"))).toBe(16);
-    expect(need(files(400, "package.json"))).toBe(16);
-    for (const heavy of ["docker-compose.yml", "infra/compose.dev.yaml", "app/build.gradle.kts", "playwright.config.ts"]) expect([heavy, need(files(50, heavy))]).toEqual([heavy, 32]);
-    expect(need(files(10_000))).toBe(32);
-  });
-
-  test("grows with the memory it used, and shrinks only once it was watched for long", () => {
-    const big = files(50, "docker-compose.yml");
-    expect(need(big, { peakBytes: 2 * gb, settled: false })).toBe(32);
-    expect(need(big, { peakBytes: 2 * gb, settled: true })).toBe(8);
-    expect(need(files(50), { peakBytes: 40 * gb, settled: false })).toBeGreaterThan(32);
-    expect(need(files(50), { peakBytes: 500 * gb, settled: true })).toBe(64);
-    expect(autoNeed({ peakBytes: 40 * gb, settled: false }, []).why).toBe("This project has used up to 40.0 GB of memory.");
-  });
+test("where VM Bridge always picks the size, a project gets 8 GB until it was seen using more, with room to spare", () => {
+  expect(autoNeed(null).minGb).toBe(8);
+  expect(autoNeed(2 * gb).minGb).toBe(8);
+  expect(autoNeed(6 * gb).minGb).toBe(8);
+  expect(autoNeed(16 * gb)).toEqual({ minGb: 20, why: "This project has used up to 16.0 GB of memory." });
 });

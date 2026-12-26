@@ -254,7 +254,7 @@ export interface ProviderDefinition {
    */
   idleMinutes?: number;
   /**
-   * VM Bridge picks each VM's size from what its repository needs (see `autoNeed` in picker.ts), whatever the settings
+   * VM Bridge picks each VM's size from the memory its repository was seen to use (see `autoNeed` in picker.ts), whatever the settings
    * say, and offers no size to pick (AWS).
    */
   autoSize?: boolean;

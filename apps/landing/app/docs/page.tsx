@@ -647,9 +647,9 @@ npm install -g --prefix ~/.local vercel`}</Block>
                   </>,
                   <>
                     <strong>AWS</strong> runs VMs on EC2 spot instances in your own account, in one region. Accounts has a command for AWS
-                    CloudShell that makes a key with only the permissions VM Bridge needs. VM Bridge picks the machine for each repository: big
-                    enough for one to three agents on it, then the cheapest type AWS seldom takes back, and a bigger one if it runs out of
-                    memory. New AWS accounts can run 5 vCPUs at once, which is one VM of the usual size, and Accounts can ask AWS for more. Asleep, a VM pays for its disk,
+                    CloudShell that makes a key with only the permissions VM Bridge needs. VM Bridge picks the machine for each repository: 2 vCPU
+                    and 8 GB at first, later as much memory as it was seen to need, and a bigger one if it runs out. It takes the cheapest
+                    type AWS seldom takes back. New AWS accounts can run 5 vCPUs at once, which is two VMs of the usual size, and Accounts can ask AWS for more. Asleep, a VM pays for its disk,
                     and after 24 hours only for a saved image of it. When AWS says it may take a machine back, VM Bridge moves the VM to another
                     once its agents finish their turn. When AWS takes one back, VM Bridge keeps trying to start it, and after 5 minutes starts
                     the VM on another one with its files. It needs the{" "}

@@ -167,7 +167,7 @@ const text = (value: unknown, label: string) => {
 export function vmChoice({ provider, size }: Record<string, unknown>) {
   if (provider !== undefined && !isProvider(provider)) throw new BadRequest("Unknown provider.");
   if (size !== undefined && typeof size !== "string") throw new BadRequest("Pick a size.");
-  return { provider, size };
+  return { provider, size, ...(size !== undefined && { asked: true }) };
 }
 
 /** Environment variables as sent, each with a name and value VMs can have. */

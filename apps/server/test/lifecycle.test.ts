@@ -2119,9 +2119,8 @@ describe("a provider where VM Bridge picks the size", () => {
   function sizing() {
     const context = idleFleet();
     const { fleet, store, settings } = context;
-    const paths: Record<string, string[]> = { small: ["package.json", "src/index.ts"], big: ["docker-compose.yml"] };
-    for (const id of ["small", "big", "unknown"]) store.insertProject({ id, url: `https://github.com/acme/${id}.git`, branch: null, title: id, createdAt: 0 });
-    fleet.paths = async (project) => paths[project.id] ?? [];
+    for (const id of ["small", "big"]) store.insertProject({ id, url: `https://github.com/acme/${id}.git`, branch: null, title: id, createdAt: 0 });
+    store.recordMemory("big", 20 * gb);
     // Neither a size saved before nor a rule's counts.
     settings.set("vmSizes", { boxd: "1x4" });
     settings.set("repoRules", [{ repo: "acme/small", provider: null, size: "4x16" }]);
@@ -2129,18 +2128,14 @@ describe("a provider where VM Bridge picks the size", () => {
     return { ...context, placeThread };
   }
 
-  test("each project gets what its files or the memory it used ask for, and the VM says why", async () => {
+  test("a project starts small, or with room for the most it was seen to use, and the VM says why", async () => {
     for (const [project, size, reason] of [
-      ["small", "2x8", "A small project, so this has room for up to three agents."],
-      ["big", "8x32", "This looks like a big project to run, so it has room for up to three agents."],
-      ["unknown", "4x16", "Room for up to three agents on this project."],
+      ["small", "2x8", "Starts small, and gets more memory if it runs out."],
+      ["big", "8x32", "This project has used up to 20.0 GB of memory."],
     ] as const) {
       const { placeThread } = sizing();
-      expect(await placeThread(project)).toMatchObject({ size, reason });
+      expect(await placeThread(project)).toMatchObject({ size, reason, askedGb: null });
     }
-    const { store, placeThread } = sizing();
-    store.recordMemory("small", 14 * gb);
-    expect(await placeThread("small")).toMatchObject({ size: "8x32", reason: "This project has used up to 14.0 GB of memory." });
   });
 
   test("spare room on a VM with enough memory is used before a new one is made", async () => {
@@ -2159,7 +2154,7 @@ describe("a provider where VM Bridge picks the size", () => {
 
   test("a message can ask for more memory", async () => {
     const { placeThread } = sizing();
-    expect(await placeThread("small", "Use 32 GB. Fix the login page.")).toMatchObject({ size: "8x32" });
+    expect(await placeThread("small", "Use 32 GB. Fix the login page.")).toMatchObject({ size: "8x32", askedGb: 32 });
   });
 
   test("with VMs picked for the user, it is used as the default, and otherwise only when no other can make one", async () => {
@@ -2179,12 +2174,12 @@ describe("a provider where VM Bridge picks the size", () => {
           return context.box;
         },
       })) as unknown as Fleet["driver"];
-      const vm = await placeThread("big");
+      const vm = await placeThread("small");
       return [vm.provider, vm.size];
     };
-    expect(await pick("boxd")).toEqual(["boxd", "8x32"]);
+    expect(await pick("boxd")).toEqual(["boxd", "2x8"]);
     expect((await pick("daytona"))[0]).toBe("daytona");
-    expect(await pick("daytona", true)).toEqual(["boxd", "8x32"]);
+    expect(await pick("daytona", true)).toEqual(["boxd", "2x8"]);
   });
 });
 
@@ -4726,6 +4721,52 @@ describe("a spot VM that can leave its machine", () => {
     } finally {
       setSystemTime();
     }
+  });
+
+  test("saved to disk, it wakes on a smaller machine when it used little, but not below what the user asked for or it needed", async () => {
+    const cases = [
+      { used: 5, size: "2x8" },
+      { used: 5, askedGb: 16, size: "4x16" },
+      { used: 10, size: "4x16" },
+      // By several projects together, which no single one's use shows.
+      { used: 5, together: 10, size: "4x16" },
+      // Nothing is known of what it needs.
+      { size: "4x16" },
+    ];
+    for (const { used, together, askedGb, size } of cases) {
+      const { fleet, store, id, notices, vm, awake } = await spotVm();
+      if (used) store.recordMemory("p1", used * gb);
+      if (together) store.raisePeak(id, { used: together * gb, total: 16 * gb }, null);
+      if (askedGb) store.db.run("UPDATE vms SET asked_gb = ? WHERE id = ?", askedGb, id);
+      await fleet.sleep(id);
+      store.updateVm(id, { checkpoint: "disk of sb1" });
+      await fleet.ensure(id);
+      await awake();
+      expect(vm().size).toBe(size);
+      if (size === "2x8") expect(vm().reason).toBe("Moved down to 8 GB, which is enough for what it used.");
+      expect(notices).toEqual([]);
+    }
+  });
+
+  test("still on its own machine, it keeps its size however little it used", async () => {
+    const { fleet, store, id, events, vm } = await spotVm();
+    store.recordMemory("p1", gb);
+    await fleet.sleep(id);
+    await fleet.ensure(id);
+    expect(events).toEqual(["sleep", "wake 4x16"]);
+    expect(vm().size).toBe("4x16");
+  });
+
+  test("with no smaller machine free it wakes at the size it has, and can still grow", async () => {
+    const { fleet, store, id, state, events, vm } = await spotVm();
+    store.recordMemory("p1", gb);
+    state.noRoomFor = "2x8";
+    await fleet.sleep(id);
+    store.updateVm(id, { checkpoint: "disk of sb1" });
+    await fleet.ensure(id);
+    expect(events).toEqual(["sleep", "wake 2x8 from disk of sb1", "wake 4x16 from disk of sb1"]);
+    expect(vm().size).toBe("4x16");
+    expect(fleet.canGrow(vm())).toBe(true);
   });
 
   test("an account that may not run a bigger machine keeps its work going, and the user is told", async () => {

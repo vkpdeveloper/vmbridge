@@ -1352,7 +1352,7 @@ export const awsProvider: ProviderDefinition = {
     keepsMemory: false,
   },
   sizes: [shape(2, 8), shape(4, 16), shape(8, 32), shape(16, 64)],
-  defaultSize: "4x16",
+  defaultSize: "2x8",
 
   open(config) {
     const provider = aws({
