@@ -100,6 +100,8 @@ interface Row {
   changedAt: number;
   /** Capy's ID of the dock it came through. */
   dock: string | null;
+  /** Its machine's own price. Null where the published one holds, or until it could be read. */
+  runningHourly: number | null;
 }
 
 interface ImageRow {
@@ -110,7 +112,7 @@ interface ImageRow {
   builder: string | null;
 }
 
-const columns = "id, provider, sandbox_id AS sandboxId, size, state, created_at AS createdAt, changed_at AS changedAt, dock";
+const columns = "id, provider, sandbox_id AS sandboxId, size, state, created_at AS createdAt, changed_at AS changedAt, dock, running_hourly AS runningHourly";
 const imageColumns = "provider, size, image, snapshot, builder";
 
 /** The name a sandbox has in the dashboard. Capy does not say which thread it belongs to. */
@@ -208,6 +210,7 @@ export class CapySandboxes {
         for (const row of ours()) {
           // One an operation works on has its state set by that.
           if (!row.sandboxId || row.state === "deleting" || this.locks.has(row.id)) continue;
+          if (row.runningHourly === null) await this.savePrice(row.id, provider, row.sandboxId);
           const state = states.get(row.sandboxId);
           if (state) this.setState(row.id, state === "running" ? "running" : "asleep");
           if (state === "running" && keepAwake) await driver.keepAlive(await this.box(row.provider, row.sandboxId));
@@ -303,7 +306,8 @@ export class CapySandboxes {
         this.db.run("UPDATE capy_sandboxes SET sandbox_id = ?, size = ? WHERE id = ?", box.id, size.id, id);
         this.boxes.set(box.id, box);
         this.fleet.emit("changed");
-        void this.savePrice(id, provider, box.id);
+        // Before anything can put it to sleep, so that its first time awake counts at this price.
+        await this.savePrice(id, provider, box.id);
         if (!prepared) void this.prepare(provider, size, image);
         return box;
       } catch (error) {
@@ -318,12 +322,12 @@ export class CapySandboxes {
     throw new Error(`${providers[provider].label} has no size for Capy.`);
   }
 
-  /** For providers whose published price is not the one of every VM (Agent37). */
+  /** For providers whose published price is not the one of every VM (Agent37). `maintain` tries one that fails again. */
   private async savePrice(id: string, provider: ProviderId, sandboxId: string) {
     try {
       const machine = await this.fleet.driver(provider).machine?.(sandboxId);
       if (!machine) return;
-      this.db.run("UPDATE capy_sandboxes SET running_hourly = ?, asleep_hourly = ? WHERE id = ?", machine.runningHourly, machine.asleepHourly, id);
+      this.db.run("UPDATE capy_sandboxes SET running_hourly = ?, asleep_hourly = ? WHERE id = ? AND sandbox_id = ?", machine.runningHourly, machine.asleepHourly, id, sandboxId);
       this.fleet.emit("changed");
     } catch (error) {
       this.failed("read a Capy sandbox's price", provider, error);

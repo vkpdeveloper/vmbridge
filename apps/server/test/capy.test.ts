@@ -229,9 +229,25 @@ describe("the provider", () => {
     await settled();
     expect(held()[0]![1].input.docker).toBe(true);
     const usage = new Usage(new Store(db, testEncryption), () => []);
-    expect(usage.hourly().get("sandbox-a")?.hourly).toBeCloseTo(0.03);
+    expect(usage.hourly().get("sandbox-a")?.hourly).toBeCloseTo(0.03, 6);
     await call("pause", "sandbox-a");
-    expect(usage.hourly().get("sandbox-a")?.hourly).toBeCloseTo(0.002);
+    expect(usage.hourly().get("sandbox-a")?.hourly).toBeCloseTo(0.002, 6);
+  });
+
+  test("is asked for the price again when it did not answer, and the sandbox starts all the same", async () => {
+    let answers = false;
+    provider.driver.machine = async () => {
+      if (!answers) throw new Error("The provider is down.");
+      return { name: null, machine: null, runningHourly: 0.03, asleepHourly: 0.002, spotCapacity: null };
+    };
+    settings.set("providers", ["agent37"]);
+    settings.set("capyProvider", "agent37");
+    expect((await spawn("sandbox-a")).code).toBe(0);
+    await settled();
+    answers = true;
+    await capy.maintain(true);
+    const usage = new Usage(new Store(db, testEncryption), () => []);
+    expect(usage.hourly().get("sandbox-a")?.hourly).toBeCloseTo(0.03, 6);
   });
 
   test("has to be chosen, and still be added", async () => {
