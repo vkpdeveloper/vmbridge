@@ -3,6 +3,7 @@ import { cn } from "@/lib/utils";
 import claude from "./assets/agents/claude.svg";
 import codex from "./assets/agents/codex.svg";
 import opencode from "./assets/agents/opencode.svg";
+import capy from "./assets/capy.svg";
 import agent37 from "./assets/providers/agent37.svg";
 import aws from "./assets/providers/aws.svg";
 import bead from "./assets/providers/bead.svg";
@@ -65,6 +66,8 @@ export function ProviderLogo({ id, className }: { id: ProviderId | string; class
     </span>
   );
 }
+
+export const CapyLogo = ({ className }: { className?: string }) => <img src={capy} alt="" className={cn("size-4 shrink-0", className)} draggable={false} />;
 
 /** Each agent's own mark: OpenAI for Codex, Anthropic's Claude mark, and OpenCode. */
 const agentLogos: Record<AgentKind, { src: string; tile: string; inset: string }> = {

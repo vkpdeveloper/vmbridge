@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -7,7 +7,8 @@ import { NavIndicator, useSlidingNav } from "./nav.tsx";
 export interface Tab<T extends string> {
   id: T;
   label: string;
-  icon: IconSvgElement;
+  /** Or a logo. */
+  icon: IconSvgElement | ReactElement;
   /** Shows a small dot, for something that still needs doing. */
   attention?: boolean;
 }
@@ -71,7 +72,11 @@ function Tabs<T extends string>({ tabs, tab, onTab }: { tabs: Tab<T>[]; tab?: T;
             entry.id === tab && "text-foreground",
           )}
         >
-          <HugeiconsIcon icon={entry.icon} className={cn("size-5 transition-colors max-md:hidden", entry.id === tab && "text-primary")} strokeWidth={1.75} />
+          {isValidElement(entry.icon) ? (
+            entry.icon
+          ) : (
+            <HugeiconsIcon icon={entry.icon} className={cn("size-5 transition-colors max-md:hidden", entry.id === tab && "text-primary")} strokeWidth={1.75} />
+          )}
           {entry.label}
           {entry.attention && <span className="size-1.5 rounded-full bg-warning" />}
         </Button>

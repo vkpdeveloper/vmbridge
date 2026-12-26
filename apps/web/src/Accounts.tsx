@@ -27,7 +27,8 @@ import { githubTokenRisks } from "@/lib/github-token";
 import { cn } from "@/lib/utils";
 import { interrupts } from "@/lib/vm-status";
 import { ago, api, elapsed, useTick } from "./api.ts";
-import { AgentLogo, ProviderLogo } from "./brand.tsx";
+import { AgentLogo, CapyLogo, ProviderLogo } from "./brand.tsx";
+import { Capy } from "./Capy.tsx";
 import { CopyButton, CopyTextButton } from "./CopyButton.tsx";
 import { GitHubApps } from "./GitHubApps.tsx";
 import { Row, useList } from "./motion.tsx";
@@ -36,7 +37,7 @@ import { sizePrice } from "./price.tsx";
 import { Private } from "./Private.tsx";
 import { sendEach } from "./Vms.tsx";
 
-type AccountsTab = "provider" | "github" | "agents";
+type AccountsTab = "provider" | "github" | "agents" | "capy";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
@@ -73,6 +74,7 @@ export function Accounts({ overview }: { overview: Overview }) {
     { id: "provider", label: "Providers", icon: Plug01Icon, attention: !overview.setup.provider },
     { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github || risky },
     { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
+    ...(overview.capy ? [{ id: "capy" as const, label: "Capy", icon: <CapyLogo className="size-5 max-md:hidden" />, attention: overview.capy.state === "failed" }] : []),
   ];
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
   return (
@@ -85,6 +87,7 @@ export function Accounts({ overview }: { overview: Overview }) {
         </>
       )}
       {tab === "agents" && <Agents profiles={overview.agents} />}
+      {tab === "capy" && overview.capy && <Capy capy={overview.capy} />}
     </Page>
   );
 }
