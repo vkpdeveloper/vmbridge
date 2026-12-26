@@ -44,7 +44,8 @@ they run, and light moves along them when Capy starts, checks, sleeps or deletes
   2.5 times as much as for your other VMs there, and each has a 20 GB disk or larger (12 GB with 2 vCPU).
   VMs that are awake share 32 GB of memory until your first top-up there, then 40 GB. A sandbox that does not fit fails to
   start.
-- **Keep VM Bridge running**: while it is off, sandboxes that run keep working, but Capy cannot start, wake or delete any.
+- **Keep VM Bridge running**: while it is off, Capy cannot start, wake or delete a sandbox. Those that run go on for a
+  while, but the provider can put them to sleep, after 30 minutes on Instabox and an hour on the others.
 - **Size**: the one Capy asks for, or the next larger one the provider has. If your plan does not offer it, the largest
   one it does.
 - **The first sandbox is slow**: Capy's image is a 1.7 GB download. VM Bridge then saves a snapshot with it for each

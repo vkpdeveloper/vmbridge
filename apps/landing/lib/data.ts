@@ -403,6 +403,11 @@ export const faq = [
       "Yes. Run `vb opencode` in a repository and OpenCode opens in your terminal while the agent works in a new worktree on a VM. Close it and the session stays, and `vb resume` opens it again. You can also connect any OpenCode app to a repository from the dashboard.",
   },
   {
+    question: "Does VM Bridge work with Capy?",
+    answer:
+      "Yes. Paste a dock token from Capy in the dashboard, and each Capy thread runs in a VM of its own at Instabox, Agent37, boxd or Daytona. Capy puts the VM to sleep when the thread stops working and wakes it on your next message. Capy's docks need a paid Capy plan.",
+  },
+  {
     question: "Which cloud providers does VM Bridge support?",
     answer:
       "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead, ComputeSDK and AWS spot instances. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",

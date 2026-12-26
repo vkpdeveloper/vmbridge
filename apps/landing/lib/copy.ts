@@ -12,7 +12,7 @@ export const copy = {
       "Run T3 Code and OpenCode agents on VMs from your own provider. Repositories share VMs with room, and idle VMs sleep until your next message.",
   },
 
-  nav: { how: "Setup", opencode: "OpenCode", providers: "Providers", docs: "Docs", github: "GitHub" },
+  nav: { how: "Setup", opencode: "OpenCode", capy: "Capy", providers: "Providers", docs: "Docs", github: "GitHub" },
 
   hero: {
     /** 48. One line on desktop, two on a phone. */
@@ -80,6 +80,25 @@ export const copy = {
     ],
     /** 120 */
     alt: "OpenCode in a terminal, with the VM Bridge sidebar showing the repository, branch, VM and its state",
+  },
+
+  /** Capy threads on the home page, beside the dashboard's canvas with three of them running. */
+  capyHome: {
+    /** 40 */
+    title: "Capy threads, each on its own VM",
+    /** 160 */
+    body: "Connect Capy once with a token. Start a thread there, and VM Bridge makes a VM for it at your own provider.",
+    /** Each 110. */
+    points: [
+      "Works with Instabox, Agent37, boxd and Daytona.",
+      "Threads run side by side, whatever their project.",
+      "A VM sleeps about 5 minutes after its thread stops working. Your next message wakes it with its files.",
+      "The dashboard marks Capy's VMs and shows what each one costs.",
+    ],
+    /** 20 */
+    guide: "Set up Capy",
+    /** 120 */
+    alt: "The VM Bridge canvas with Capy connected to three running VMs, each marked Managed by Capy",
   },
 
   /** The life of one VM, drawn as a timeline with four states. */
@@ -290,6 +309,8 @@ export const copy = {
     license: "MIT license",
     /** 20. Label above the sponsor badges. */
     supporters: "Supported by",
+    /** 20. The last line of every page. A link to x.com/Screeendev follows it. */
+    designedBy: "Designed by",
     /** The two link-column labels. */
     site: "Site",
     project: "Project",
@@ -297,6 +318,7 @@ export const copy = {
     links: {
       setup: "Setup",
       opencode: "OpenCode",
+      capy: "Capy",
       sleepWake: "Sleep and wake",
       providers: "Providers",
       dashboard: "Dashboard",
