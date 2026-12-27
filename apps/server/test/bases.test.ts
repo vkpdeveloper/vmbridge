@@ -572,6 +572,47 @@ describe("a repository's own snapshot", () => {
     expect(events).toEqual(["create sb2 from snap1", "create sb3 from plain"]);
   });
 
+  test("the setup script for new VMs is in every snapshot, and none made with another one is used again", async () => {
+    const { fleet, store, events, ran, prepare, setScript } = opened();
+    setScript("install meteor");
+    await prepare();
+    events.length = ran.length = 0;
+
+    fleet.setSetupScript("install nix");
+    // No VM is created before the new snapshot is there.
+    expect(store.base("boxd", "2x8")?.snapshot).toBeNull();
+    expect(fleet.setup("boxd").state).toBe("building");
+    await expect(fleet.create()).rejects.toThrow(SettingUp);
+    await until(() => Boolean(own(store)?.snapshot));
+    await fleet.bases.settled();
+    expect(ran).toEqual(["sb2: install nix", "sb3: install nix", "sb3: install meteor"]);
+    expect(events).toContain("create sb3 from snap2");
+    expect(events).toContain("delete plain");
+    expect(events).toContain("delete snap1");
+
+    events.length = 0;
+    fleet.setSetupScript("install nix");
+    await fleet.create();
+    expect(events).toEqual(["create sb4 from snap2"]);
+    fleet.setSetupScript(null);
+    expect(store.base("boxd", "2x8")?.snapshot).toBeNull();
+    await fleet.bases.settled();
+  });
+
+  test("a change to the setup script for new VMs stops a build with the one before", async () => {
+    const { fleet, store, ran, script } = opened();
+    let release = () => {};
+    script.running = new Promise<void>((resolve) => (release = resolve));
+    fleet.setSetupScript("install nix");
+    await until(() => ran.length === 1);
+    fleet.setSetupScript("install nix 2");
+    release();
+    await until(() => Boolean(store.base("boxd", "2x8")?.snapshot));
+    await fleet.bases.settled();
+    expect(ran).toEqual(["sb1: install nix", "sb2: install nix 2"]);
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
+  });
+
   /** Every program the build runs on its VM, in order. `fail` makes the clone fail. */
   function programs(context: ReturnType<typeof opened>, fail = false) {
     const { driver } = context;
@@ -892,6 +933,10 @@ describe("a repository that runs on ARM machines, where those are cheaper", () =
     fleet.readWorkflow = read;
     expect(await cpu("app")).toBe("arm64");
     settings.set("repoRules", [{ repo: "acme/app", provider: null, size: null, setupScript: "apt-get install -y ffmpeg" }]);
+    expect(await cpu("app")).toBe("x86_64");
+    settings.set("repoRules", []);
+    expect(await cpu("app")).toBe("arm64");
+    settings.set("setupScript", "install nix");
     expect(await cpu("app")).toBe("x86_64");
   });
 

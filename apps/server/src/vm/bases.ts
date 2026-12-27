@@ -4,7 +4,7 @@ import { providers, sizeOf, type Driver } from "../providers/index.ts";
 import { isNoCapacity } from "../providers/types.ts";
 import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
-import { initHash, InitScriptFailed, runInitScript, snapshotOwner, type InitScript } from "./init-script.ts";
+import { initHash, initLimitMs, InitScriptFailed, runInitScript, runVmScript, snapshotOwner, type InitScript } from "./init-script.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
 import { saveCheckout } from "./saved-checkout.ts";
 
@@ -108,6 +108,8 @@ export class Bases {
     private readonly githubToken: (repository: string) => Promise<string | undefined>,
     /** Called when a build starts, ends, or is given up. */
     private readonly changed: () => void,
+    /** The script every new VM gets. Once it changes, `move` drops the snapshots made with the one before. */
+    private readonly vmScript: () => string | null,
   ) {}
 
   /**
@@ -210,8 +212,8 @@ export class Bases {
   }
 
   /**
-   * A region or template changed. Snapshots keep the old region and OS, so none is used again. A build
-   * under way stops at its next step and deletes whatever it made.
+   * A region, a template or the script every new VM gets changed. Snapshots keep the old region, OS and tools, so none is
+   * used again. A build under way stops at its next step and deletes whatever it made.
    */
   move(provider: ProviderId) {
     const own = (key: string) => key.startsWith(`${provider}:`);
@@ -308,7 +310,7 @@ export class Bases {
     const took = () => `${Math.round((Date.now() - startedAt) / 1000)} s`;
     console.log(`[base ${key}] build started`);
     const abort = new AbortController();
-    const limitMs = init ? repoSetupLimitMs : providers[provider].spot ? spotSetupLimitMs : baseSetupLimitMs;
+    const limitMs = (init ? repoSetupLimitMs : providers[provider].spot ? spotSetupLimitMs : baseSetupLimitMs) + (this.vmScript() ? initLimitMs : 0);
     const limit = setTimeout(() => this.giveUp(provider, size, abort, limitMs, special), limitMs);
     const done = this.build(provider, size, t3Version, abort.signal, special)
       .then(
@@ -398,6 +400,8 @@ export class Bases {
       this.store.saveBase(provider, size, { builder: box.id }, repo);
       let snapshot: string;
       try {
+        const vmScript = this.vmScript();
+        if (vmScript) await runVmScript(box, vmScript, undefined, signal);
         await prepareBase(box, t3Version, async () => {
           if (!init) return;
           await runInitScript(box, init, undefined, signal);

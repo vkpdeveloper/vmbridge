@@ -140,3 +140,10 @@ export async function runInitScript(
   // Only what tells that it ran stays, so a snapshot carries no log.
   await runProgram(box, `cd ${dir} && rm -rf script run log pid exit bin`, `Clearing up after the ${what}`, 30_000);
 }
+
+/**
+ * Runs the script every new VM gets, whichever repository it is for, before VM Bridge's own setup. On a VM made from a
+ * snapshot that holds what it installs, this only checks that. No repository is named "", so it never takes one's place.
+ */
+export const runVmScript = (box: Box, script: string, started?: () => void, signal?: AbortSignal) =>
+  runInitScript(box, { repo: "", script, what: "setup script for new VMs" }, started, signal);

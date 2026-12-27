@@ -28,6 +28,7 @@ import { PeakUse } from "./PeakUse.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
 import { optionNotes, RepoOptionsDialog } from "./RepoOptions.tsx";
 import { SetupScriptDialog, SetupStatus } from "./RepoSetup.tsx";
+import { VmSetupScriptDialog } from "./VmSetupScript.tsx";
 
 export type SettingsTab = "vms" | "repos" | "env" | "devices" | "notifications" | "addresses" | "password";
 
@@ -59,6 +60,7 @@ export function Settings({ overview, traffic, onLoggedOut }: { overview: Overvie
 function VmSettings({ overview }: { overview: Overview }) {
   const [form, setForm] = useState<BridgeSettings>(overview.settings);
   const [shownAccess, setShownAccess] = useState(form.fleetAccess);
+  const [editingScript, setEditingScript] = useState(false);
   const action = useAction();
   const save = async () => {
     // Sent only when changed here, so a save from a tab left open cannot turn it back on.
@@ -147,6 +149,15 @@ function VmSettings({ overview }: { overview: Overview }) {
               <PeakUse vms={overview.vms.filter((vm) => overview.providers.some((provider) => provider.id === vm.provider && hasSizes(provider)))} projects={overview.projects} />
             </Field>
           )}
+          <Field orientation="horizontal">
+            <FieldContent>
+              <FieldLabel htmlFor="vm-setup-script">Setup script</FieldLabel>
+              <FieldDescription>Installs tools on every new VM, whichever repository it is for.</FieldDescription>
+            </FieldContent>
+            <Button id="vm-setup-script" type="button" variant="outline" onClick={() => setEditingScript(true)}>
+              Edit
+            </Button>
+          </Field>
           <Field>
             <FieldLabel htmlFor="t3-version">T3 version</FieldLabel>
             <Input id="t3-version" className="h-9" value={form.t3Version ?? ""} placeholder="Automatic" onChange={(event) => setForm({ ...form, t3Version: event.target.value || null })} />
@@ -194,6 +205,7 @@ function VmSettings({ overview }: { overview: Overview }) {
           </Button>
         </div>
       </form>
+      {editingScript && <VmSetupScriptDialog onClose={() => setEditingScript(false)} />}
     </Section>
   );
 }

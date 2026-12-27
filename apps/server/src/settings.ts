@@ -32,6 +32,8 @@ export interface SettingValues {
   vmSizes: Partial<Record<ProviderId, VmSize>>;
   /** Minutes each provider's VMs sit idle before they sleep. Missing: `defaultIdleMinutes`. */
   providerIdleMinutes: Partial<Record<ProviderId, number>>;
+  /** Installs tools on every new VM, before anything else is set up there (see `runVmScript`). */
+  setupScript: string | null;
   /** VM Bridge picks the provider and size of new VMs (see picker.ts). Off until the user turns it on. */
   pickVms: boolean;
   /** Where Capy's sandboxes run (see capy.ts). */
@@ -134,6 +136,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   providerOptions: () => ({}),
   vmSizes: () => ({}),
   providerIdleMinutes: () => ({}),
+  setupScript: () => null,
   pickVms: () => false,
   capyProvider: () => null,
   t3Version: () => null,
