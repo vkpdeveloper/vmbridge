@@ -170,6 +170,14 @@ export function vmChoice({ provider, size }: Record<string, unknown>) {
   return { provider, size, ...(size !== undefined && { asked: true }) };
 }
 
+/** A setup script as sent, or null for a blank one. Kept as typed, spaces at the end included: bash can give them a meaning. */
+function setupScript(value: unknown) {
+  if (value !== undefined && value !== null && typeof value !== "string") throw new BadRequest("The setup script must be text.");
+  const script = (value ?? "").replaceAll("\r\n", "\n");
+  if (Buffer.byteLength(script) > initMaxBytes) throw new BadRequest(`Keep the setup script under ${initMaxBytes / 1024} KB.`);
+  return script.trim() ? script : null;
+}
+
 /** Environment variables as sent, each with a name and value VMs can have. */
 function checkedVars(vars: unknown): Record<string, string> {
   if (!vars || typeof vars !== "object" || Array.isArray(vars)) throw new BadRequest("Send the variables.");
@@ -625,10 +633,7 @@ export class Admin {
         const size = rule.size;
         const known = typeof size === "string" && (rule.provider ? hasSize(rule.provider, size) : providerIds.some((id) => hasSize(id, size)));
         if (size !== null && !known) throw new BadRequest("Pick one of the provider's sizes.");
-        // Kept as typed, spaces at the end included: bash can give them a meaning.
-        if (rule.setupScript !== undefined && typeof rule.setupScript !== "string") throw new BadRequest("The setup script must be text.");
-        const script = (rule.setupScript ?? "").replaceAll("\r\n", "\n");
-        if (Buffer.byteLength(script) > initMaxBytes) throw new BadRequest(`Keep the setup script under ${initMaxBytes / 1024} KB.`);
+        const script = setupScript(rule.setupScript);
         const separate = rule.separate;
         if (separate !== undefined && (typeof separate?.github !== "boolean" || (separate.agent !== null && !agentKinds.includes(separate.agent)))) {
           throw new BadRequest("Say which sign-ins a repository kept separate gets.");
@@ -645,7 +650,7 @@ export class Admin {
           repo,
           provider: rule.provider,
           size: rule.size,
-          ...(script.trim() ? { setupScript: script } : {}),
+          ...(script ? { setupScript: script } : {}),
           ...(separate ? { separate: { github: separate.github, agent: separate.agent } } : {}),
           ...(rule.vmPerThread === true ? { vmPerThread: true } : {}),
           ...(hosts ? { limitInternet: { hosts } } : {}),
@@ -820,6 +825,12 @@ export class Admin {
       }
     }
 
+    // Apart from the other settings, which every dashboard event carries.
+    if (path === "/setup-script" && method === "GET") return json({ script: settings.get("setupScript") });
+    if (path === "/setup-script" && method === "PUT") {
+      fleet.setSetupScript(setupScript((await body(request)).script));
+      return json({ script: settings.get("setupScript") });
+    }
     if (path === "/settings" && method === "PUT") {
       const input = await body(request);
       if (input.vmSizes !== undefined) {

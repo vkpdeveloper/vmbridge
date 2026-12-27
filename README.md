@@ -24,6 +24,7 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
 - Repositories share VMs with room, and VM Bridge makes a new one only when none has room.
 - Add a `vb-init.sh` to a repository and its new VMs start with the tools it installs, the code and its packages.
+- Save a setup script in Settings to install tools such as Nix on every new VM, whichever repository it is for.
 - VM Bridge can [pick each VM's provider and size](docs/PROVIDERS.md#pick-the-vm-for-me) by price, speed and what the
   project needs. Off until you turn it on in Settings.
 - [Capy](docs/capy.md) threads can run in VMs at your own Instabox, Daytona, boxd or Agent37 account.

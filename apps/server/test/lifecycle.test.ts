@@ -3054,6 +3054,39 @@ describe("placing new threads", () => {
     expect(steps).toEqual(["install meteor", "clone acme/meteor", "clone acme/web"]);
   });
 
+  test("the setup script for new VMs runs once on each, before its sign-ins and a repository's own script, and never on one from before", async () => {
+    const { primary, fleet, steps, files } = await withScript();
+    fleet.setSetupScript("install nix");
+    delete files[envPath];
+    const signedIn: boolean[] = [];
+    fleet.on("changed", () => {
+      if (steps.length === 1) signedIn.push(envPath in files);
+    });
+    const own = await fleet.place("p2");
+    expect(steps).toEqual(["install nix", "install meteor", "clone acme/meteor"]);
+    expect(signedIn[0]).toBe(false);
+    for (const vm of [primary, own]) {
+      await fleet.sleep(vm);
+      await fleet.ensure(vm);
+    }
+    expect(steps).toHaveLength(3);
+  });
+
+  test("a new VM whose setup script fails says why, and opens once the script is fixed", async () => {
+    const context = await withScript();
+    const { fleet, store, steps, script } = context;
+    fleet.setSetupScript("install nxi");
+    script.exit = 100;
+    const vm = await fleet.create();
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("The setup script for new VMs failed (exit 100): E: no such package");
+    expect(store.vm(vm.id)?.lastConnectedAt).toBeNull();
+    script.exit = 0;
+    fleet.setSetupScript("install nix");
+    await fleet.ensure(vm.id);
+    expect(store.vm(vm.id)?.state).toBe("ready");
+    expect(steps).toEqual(["install nxi", "install nix"]);
+  });
+
   test("a checkout the VM's snapshot came with is brought up to date before anything is cloned", async () => {
     const { fleet, box } = await withScript();
     const commands: string[] = [];

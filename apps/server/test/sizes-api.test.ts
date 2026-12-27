@@ -164,6 +164,17 @@ test("a repository's setup script is saved with its rule and listed, and a blank
   expect(await rules("x".repeat(64 * 1024 + 1))).toEqual({ status: 400, body: { error: "Keep the setup script under 64 KB." } });
 });
 
+test("the setup script for new VMs is saved as typed, and a blank one is removed", async () => {
+  const save = (script: unknown) => put("/setup-script", { script });
+  const saved = async () => (await fetch(`http://127.0.0.1:${bridge.port}/admin/api/setup-script`, { headers: { cookie } })).json();
+  expect(await saved()).toEqual({ script: null });
+  expect(await save("install nix\r\nnix --version\n")).toEqual({ status: 200, body: { script: "install nix\nnix --version\n" } });
+  expect(await saved()).toEqual({ script: "install nix\nnix --version\n" });
+  expect((await save(42)).status).toBe(400);
+  expect((await save("x".repeat(64 * 1024 + 1))).status).toBe(400);
+  expect(await save("  \n")).toEqual({ status: 200, body: { script: null } });
+});
+
 test("picking VMs is off until it is turned on", async () => {
   expect(await put("/settings", { pickVms: "yes" })).toEqual({ status: 400, body: { error: "Turn picking VMs on or off." } });
   expect(await put("/settings", {})).toMatchObject({ body: { pickVms: false } });

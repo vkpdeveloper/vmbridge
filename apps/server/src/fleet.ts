@@ -40,7 +40,7 @@ import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { armBase, baseRepo, Bases, type SpecialBase } from "./vm/bases.ts";
 import { deleteFolder, DiskFull, isDiskFull, largestFolders } from "./vm/disk.ts";
-import { initFileName, runInitScript, snapshotOwner, type InitScript } from "./vm/init-script.ts";
+import { initFileName, runInitScript, runVmScript, snapshotOwner, type InitScript } from "./vm/init-script.ts";
 import { newToken } from "./auth/tokens.ts";
 import { GitHubApps, type OwnerToken } from "./github-app.ts";
 import { givenBy } from "./given.ts";
@@ -514,6 +514,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       (provider) => this.settings.get("providers").includes(provider),
       (repository) => this.githubToken(repository),
       () => this.emit("changed"),
+      () => this.settings.get("setupScript"),
     );
   }
 
@@ -798,9 +799,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
   }
 
-  /** Whether a project was shown to run on ARM machines. One with a setup script was not: nobody says what that installs runs there. */
+  /** Whether a project was shown to run on ARM machines. With a setup script it was not: nobody says what that installs runs there. */
   private runsOnArm(project: ProjectRow) {
-    return this.armProjects.get(project.id)?.runs === true && !this.initScript(project.url);
+    return this.armProjects.get(project.id)?.runs === true && !this.initScript(project.url) && !this.settings.get("setupScript");
   }
 
   /** Reads whether a project runs on ARM machines (see arm.ts), unless that was read lately. Not known in time, it does not. */
@@ -1026,6 +1027,16 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** `prepareBase` for every added provider, as on start or once the default size or T3 version changes. */
   prepareBases(retry = false) {
     for (const provider of this.settings.get("providers")) this.prepareBase(provider, retry);
+  }
+
+  /** Saves the script every new VM gets, null for none. No new VM starts from a snapshot made with the one before. */
+  setSetupScript(script: string | null) {
+    if (script === this.settings.get("setupScript")) return;
+    this.settings.set("setupScript", script);
+    for (const provider of this.settings.get("providers")) if (this.bases.supported(provider)) this.bases.move(provider);
+    this.prepareBases(true);
+    void this.prepareRepos().catch(() => {});
+    this.emit("changed");
   }
 
   /**
@@ -1670,6 +1681,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (codexAuth) await this.agents.adoptCodex(codexAuth, vm.id);
       watch.lap("read Codex sign-in");
     }
+    // Before the VM gets any sign-in, and until it once connected: a VM keeps the setup it was made with.
+    const script = vm.lastConnectedAt === null ? this.settings.get("setupScript") : null;
+    if (script) {
+      await runVmScript(box, script, () => this.step(vm.id, "vm", "Running your setup script"), signal);
+      this.step(vm.id, "vm", "Preparing the VM");
+      watch.lap("run setup script for new VMs");
+    }
     const credentials = await this.credentialsFor(vm.id);
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     signal?.throwIfAborted();
@@ -2192,6 +2210,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const { provider } = this.store.vm(newVmId)!;
     if (vm.own?.internet) await this.checkInternet(provider, this.driver(provider), box.id, vm.own.internet.hosts);
     const version = this.t3Update(vm)?.version ?? vm.t3Version ?? (await this.t3Version());
+    const script = this.settings.get("setupScript");
+    if (script) await runVmScript(box, script, undefined, signal);
     const credentials = await this.credentialsFor(vm.id);
     signal?.throwIfAborted();
     this.noteGiven(newVmId, credentials);
