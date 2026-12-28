@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
-import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Notification01Icon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
+import { Add01Icon, Cancel01Icon, CommandLineIcon, Delete02Icon, GithubIcon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
+import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -23,34 +23,26 @@ import { CopyButton } from "./CopyButton.tsx";
 import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
 import { Notifications } from "./Notifications.tsx";
-import { Page, Section, type Tab } from "./Page.tsx";
+import { defaultTabs, settingsTabs as tabs } from "./navigation.tsx";
+import { Page, Section } from "./Page.tsx";
 import { PeakUse } from "./PeakUse.tsx";
-import { SizeOption } from "./price.tsx";
+import { hasSizes, SizeOption } from "./price.tsx";
 import { optionNotes, RepoOptionsDialog } from "./RepoOptions.tsx";
 import { SetupScriptDialog, SetupStatus } from "./RepoSetup.tsx";
-
-export type SettingsTab = "vms" | "repos" | "env" | "devices" | "notifications" | "addresses" | "password";
-
-const tabs: Tab<SettingsTab>[] = [
-  { id: "vms", label: "VMs", icon: ComputerIcon },
-  { id: "repos", label: "Repositories", icon: GitBranchIcon },
-  { id: "env", label: "Environment", icon: CommandLineIcon },
-  { id: "devices", label: "Devices", icon: LaptopIcon },
-  { id: "notifications", label: "Notifications", icon: Notification01Icon },
-  { id: "addresses", label: "Addresses", icon: GlobalIcon },
-  { id: "password", label: "Password", icon: Key01Icon },
-];
+import { Updates } from "./Updates.tsx";
 
 export function Settings({ overview, traffic, onLoggedOut }: { overview: Overview; traffic: TrafficEvent[]; onLoggedOut: () => void }) {
-  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault("vms"));
+  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(defaultTabs(overview).settings));
+  const attention: Partial<Record<typeof tab, boolean>> = { updates: overview.bridge.update !== null, password: overview.password.short };
   return (
-    <Page title="Settings" tabs={tabs.map((entry) => (entry.id === "password" ? { ...entry, attention: overview.password.short } : entry))} tab={tab} onTab={setTab}>
+    <Page title="Settings" tabs={tabs.map((entry) => ({ ...entry, attention: attention[entry.id] }))} tab={tab} onTab={setTab}>
       {tab === "vms" && <VmSettings overview={overview} />}
       {tab === "repos" && <RepoRules overview={overview} />}
       {tab === "env" && <Environment overview={overview} />}
       {tab === "devices" && <Devices overview={overview} traffic={traffic} />}
       {tab === "notifications" && <Notifications address={overview.notifications} />}
       {tab === "addresses" && <Addresses />}
+      {tab === "updates" && <Updates overview={overview} />}
       {tab === "password" && <Password source={overview.passwordSource} rules={overview.password} onLoggedOut={onLoggedOut} />}
     </Page>
   );
@@ -58,14 +50,23 @@ export function Settings({ overview, traffic, onLoggedOut }: { overview: Overvie
 
 function VmSettings({ overview }: { overview: Overview }) {
   const [form, setForm] = useState<BridgeSettings>(overview.settings);
+  const [shownAccess, setShownAccess] = useState(form.fleetAccess);
   const action = useAction();
+  const save = async () => {
+    // Sent only when changed here, so a save from a tab left open cannot turn it back on.
+    const fleetAccess = form.fleetAccess === shownAccess ? undefined : form.fleetAccess;
+    // Automatic updates have a switch of their own.
+    const saved = await api<BridgeSettings>("/settings", { method: "PUT", body: { ...form, fleetAccess, autoUpdate: undefined } });
+    setForm(saved);
+    setShownAccess(saved.fleetAccess);
+  };
   return (
     <Section title="VMs">
       <form
         className="flex flex-col gap-6"
         onSubmit={(event) => {
           event.preventDefault();
-          void action.run(async () => setForm(await api<BridgeSettings>("/settings", { method: "PUT", body: form }))).then((ok) => ok && toast.success("Settings saved."));
+          void action.run(save).then((ok) => ok && toast.success("Settings saved."));
         }}
       >
         <FieldGroup>
@@ -116,7 +117,7 @@ function VmSettings({ overview }: { overview: Overview }) {
                       </SelectContent>
                     </Select>
                   ) : (
-                    <span className="truncate text-sm text-muted-foreground">{provider.sizes[0]?.label}</span>
+                    <span className="truncate text-sm text-muted-foreground">{provider.autoSize ? "Automatic" : provider.sizes[0]?.label}</span>
                   )}
                   <Input
                     aria-label={`${provider.label} idle minutes before sleep`}
@@ -160,6 +161,24 @@ function VmSettings({ overview }: { overview: Overview }) {
             </Select>
             <FieldDescription>{feedbackDescriptions[form.agentFeedback]}</FieldDescription>
           </Field>
+          {form.fleetAccess !== null && (
+            <Field>
+              <FieldLabel htmlFor="fleet-access">Agent access to other VMs</FieldLabel>
+              <Select value={form.fleetAccess} onValueChange={(value) => setForm({ ...form, fleetAccess: value as FleetAccess })}>
+                <SelectTrigger id="fleet-access" className="w-full data-[size=default]:h-9">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {fleetAccessLevels.map((level) => (
+                    <SelectItem key={level} value={level}>
+                      {fleetAccessLabels[level]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <FieldDescription>{fleetAccessDescriptions[form.fleetAccess]}</FieldDescription>
+            </Field>
+          )}
         </FieldGroup>
         {action.error && <FieldError>{action.error}</FieldError>}
         <div>
@@ -177,9 +196,6 @@ const fallback = "default";
 /** A provider's name, size and idle minutes, with the name on its own line on phones. */
 const providerRow = "grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-x-3 gap-y-1.5 sm:grid-cols-[8rem_minmax(0,1fr)_9rem]";
 
-/** Whether there are sizes to pick from. AWS VMs are the user's own machines, and some providers have one size. */
-const hasSizes = (provider: ProviderInfo) => !provider.existingMachines && provider.sizes.length > 1;
-
 /** T3's own names for its agent feedback modes. */
 const feedbackLabels: Record<AgentFeedbackMode, string> = { off: "Off", "on-request": "When I ask", auto: "Automatic" };
 
@@ -189,9 +205,30 @@ const feedbackDescriptions: Record<AgentFeedbackMode, string> = {
   auto: "Agents also offer a report on their own when T3 Code fails them.",
 };
 
+/** T3's own names for its access levels. */
+const fleetAccessLabels: Record<FleetAccess, string> = {
+  off: "Off",
+  "read-only": "Read only",
+  "approval-required": "Supervised",
+  "auto-accept-edits": "Auto-accept edits",
+  auto: "Auto",
+  "full-access": "Full access",
+};
+
+const startThere = (asks: string) => `Agents can read the threads on your other VMs, and start and message their own there. Those ${asks}. A harmful instruction in one repository could reach the others.`;
+
+const fleetAccessDescriptions: Record<FleetAccess, string> = {
+  off: "Agents see only the projects and threads on their own VM.",
+  "read-only": "Agents can read the threads on your other VMs, so a harmful instruction in one repository could see the others.",
+  "approval-required": startThere("ask before commands and file changes"),
+  "auto-accept-edits": startThere("change files without asking, but ask before other actions"),
+  auto: startThere("approve routine actions by themselves if their agent supports it"),
+  "full-access": "Agents can read, start, message and change threads on your other VMs, so a harmful instruction in one repository could reach the others.",
+};
+
 /**
- * Provider and size pickers for one repository rule. "Default" leaves the choice to the VM settings. A provider of the
- * user's own machines (AWS), or with one size, gets no size picker. A size the provider does not have, as after the
+ * Provider and size pickers for one repository rule. "Default" leaves the choice to the VM settings. A provider
+ * without sizes to pick from (see `hasSizes`) gets no size picker. A size the provider does not have, as after the
  * default provider changed, shows as the default, which is what new VMs get.
  */
 function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: RepoRule; onChange: (change: Partial<RepoRule>) => void }) {

@@ -37,6 +37,8 @@ export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; fleet: Fl
     { name: "retry waiting VMs", everyMs: 1_000, run: async () => fleet.retryWaiting() },
     // One small query once every saved thread is encrypted, which is after the first minutes on this version.
     { name: "encrypt saved threads", everyMs: 1_000, run: async () => hub.store.sealProjections() },
+    // An idle disk costs more than a copy of it. A VM that could not be stored away is tried again in the next run.
+    { name: "archive sleeping VMs", everyMs: 30 * 60_000, run: () => fleet.archiveSleeping() },
     // Finds machines started outside VM Bridge, and VMs waiting for one whose machine runs, within half a minute.
     {
       name: "watch machines",
@@ -58,12 +60,12 @@ export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; fleet: Fl
           traffic.record({ kind: "system", operation: "watch reclaims", status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
     },
-    // Thread images kept for sleeping VMs that no device asked for in a day, and uploads past their day.
+    // Thread files kept for sleeping VMs that no device asked for in a day, and uploads past their day.
     {
       name: "clear kept files",
       everyMs: 60 * 60_000,
       run: async () => {
-        hub.images.sweep();
+        hub.assets.sweep();
         hub.attachments.sweep();
       },
     },
@@ -95,6 +97,7 @@ export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; fleet: Fl
     { name: "OpenCode sessions", everyMs: 15_000, run: () => openCodeSessions.refreshAll().catch(() => {}) },
     // A changed setting, and what is left of the budget, reach agents within a minute.
     { name: "VM facts", everyMs: 60_000, run: () => facts.refresh() },
+    { name: "agents' links to the other VMs", everyMs: 60_000, run: async () => hub.fleetLinks?.refresh() },
     {
       name: "usage heartbeat",
       everyMs: heartbeatMs,

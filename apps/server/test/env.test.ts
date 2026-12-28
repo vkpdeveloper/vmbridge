@@ -181,4 +181,33 @@ describe("environment variables", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Codex goes to the address of its key when the login shell puts the image's own Codex first", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vmbridge-env-"));
+    try {
+      const vm = (text: string) => text.replaceAll("/workspace", dir);
+      const script = (path: string, text: string) => {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), text);
+        chmodSync(join(dir, path), 0o755);
+      };
+      for (const [path, text] of Object.entries(await vmFiles({ codexAuthJson: "{}", codexApiKey: "key", codexBaseUrl: "https://proxy.example/v1" }))) script(vm(path).slice(dir.length + 1), vm(text));
+      script(".vmbridge/node/bin/node", "#!/bin/sh\necho v22.0.0\n");
+      script(".vmbridge/npm/bin/t3", `#!/bin/sh\nPATH="$(setsid -w bash -ilc 'printf %s "$PATH"' 2>/dev/null </dev/null | tail -n 1)"\ncodex app-server\n`);
+      script("image/codex", "#!/bin/sh\necho \"$@\"\n");
+      const profile = join(dir, ".profile");
+      writeFileSync(profile, `PATH="${dir}/image:$PATH"\n`);
+      const start = () => Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")], { env: { HOME: dir, PATH: "/usr/bin:/bin" } }).stdout.toString().trim();
+
+      expect(start()).toBe('-c openai_base_url="https://proxy.example/v1" app-server');
+      const repaired = readFileSync(profile, "utf8");
+      expect(start()).toBe('-c openai_base_url="https://proxy.example/v1" app-server');
+      expect(readFileSync(profile, "utf8")).toBe(repaired);
+      // Without a key's address the image's Codex runs as it is.
+      rmSync(join(dir, ".vmbridge/github-bin/codex"));
+      expect(start()).toBe("app-server");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

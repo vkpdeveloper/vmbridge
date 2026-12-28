@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
-import { Analytics01Icon, File01Icon, FlowConnectionIcon, Logout01Icon, MagicWand01Icon, Settings01Icon, UserAccountIcon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { Cancel01Icon, Logout01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -21,40 +20,12 @@ import { MoveDialog } from "./MoveVm.tsx";
 import { Reveal, shake, Swap, transition } from "./motion.tsx";
 import { boxStyle, NavIndicator, useSlidingNav } from "./nav.tsx";
 import { Onboarding } from "./Onboarding.tsx";
-import { Settings, type SettingsTab } from "./Settings.tsx";
+import { Settings } from "./Settings.tsx";
 import { Skills } from "./Skills.tsx";
-import { Usage, type UsageTab } from "./Usage.tsx";
-import { VmMenu } from "./VmMenu.tsx";
+import { Usage } from "./Usage.tsx";
+import { CommandMenu } from "./CommandMenu.tsx";
+import { useView, views, type View } from "./navigation.tsx";
 import { Vms } from "./Vms.tsx";
-
-const views = [
-  { id: "canvas", label: "VMs", icon: FlowConnectionIcon },
-  { id: "logs", label: "Logs", icon: File01Icon },
-  { id: "usage", label: "Usage", icon: Analytics01Icon },
-  { id: "accounts", label: "Accounts", icon: UserAccountIcon },
-  { id: "skills", label: "Skills", icon: MagicWand01Icon },
-  { id: "settings", label: "Settings", icon: Settings01Icon },
-] as const satisfies readonly { id: string; label: string; icon: IconSvgElement }[];
-
-type View = (typeof views)[number]["id"];
-
-/** Tabs that other pages link straight to. */
-interface ViewTabs {
-  usage: UsageTab;
-  settings: SettingsTab;
-}
-
-type Place = { [V in View]: { view: V; tab?: V extends keyof ViewTabs ? ViewTabs[V] : never; vm?: V extends "canvas" ? string : never } }[View];
-
-/**
- * The view, its page's tab and the open VM (see Vms.tsx) live in the URL so a reload keeps your place. A new view starts on its first tab unless the link names one.
- * Links from before pages were merged are rewritten in main.tsx.
- */
-function useView() {
-  // `q` is the search in Logs, which a link can fill in (see VmLogsLink). It does not outlast the visit.
-  const [{ view, tab }, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString, vm: parseAsString });
-  return [view, tab, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: null, vm: next.vm ?? null })] as const;
-}
 
 interface AuthState {
   authenticated: boolean;
@@ -126,9 +97,12 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   );
 }
 
+const dismissedConnectionKey = "vmbridge.dismissed-connection";
+
 function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
   const { overview, traffic, online } = useLive();
-  const [chosen, tab, go] = useView();
+  const [route, go] = useView();
+  const { view: chosen, tab } = route;
   const view: View = chosen ?? (overview && !overview.setup.provider ? "accounts" : "canvas");
   const setupDone = overview && overview.setup.provider && overview.setup.github && overview.setup.agents;
   const current = views.find((entry) => entry.id === view)!;
@@ -136,6 +110,28 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
   // Only failures: a device that is just away, such as a closed laptop, shows on the Devices tab.
   const failing = overview ? failingDevices(overview.clients, traffic, now) : [];
   const trouble = overview?.connectTrouble ?? null;
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return localStorage.getItem(dismissedConnectionKey);
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    const syncDismissal = (event: StorageEvent) => {
+      if (event.key === dismissedConnectionKey || event.key === null) setDismissed(event.newValue);
+    };
+    window.addEventListener("storage", syncDismissal);
+    return () => window.removeEventListener("storage", syncDismissal);
+  }, []);
+  const dismissConnection = (since: number) => {
+    setDismissed(String(since));
+    try {
+      localStorage.setItem(dismissedConnectionKey, String(since));
+    } catch {
+      // With storage blocked, the warning stays dismissed for this page.
+    }
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -152,7 +148,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
           <Swap on={online}>{online ? "Live" : "Reconnecting"}</Swap>
         </div>
       </header>
-      {overview && <VmMenu overview={overview} onOpen={(vm) => go({ view: "canvas", vm })} />}
+      {overview && <CommandMenu key={overview.bridge.id} overview={overview} route={{ ...route, view }} onGo={go} />}
       {overview && <MoveDialog overview={overview} />}
       <Reveal>{overview && overview.budget.level !== "ok" && <BudgetBanner budget={overview.budget} onView={() => go({ view: "usage", tab: "costs" })} />}</Reveal>
 
@@ -166,23 +162,16 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
 
         <div className="mx-2 flex min-h-0 min-w-0 flex-1 flex-col sm:mr-3 sm:mb-3 sm:ml-0">
           <Reveal>
-            {trouble && (
-              <div role="status" className="mb-2 flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
+            {trouble && dismissed !== String(trouble.since) && (
+              <div role="status" className="mb-2 grid grid-cols-[1fr_auto] items-center gap-2 rounded-xl border border-warning/40 bg-warning/10 py-2 pr-2 pl-3 text-sm sm:flex">
                 <span className="min-w-0 flex-1">
                   T3 Code reached VM Bridge {trouble.reads} times since {sinceText(trouble.since, now)} but could not connect.
                 </span>
-                <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "addresses" })}>
+                <Button variant="outline" size="sm" className="justify-self-start" onClick={() => go({ view: "settings", tab: "addresses" })}>
                   Test connection
                 </Button>
-              </div>
-            )}
-          </Reveal>
-          <Reveal>
-            {overview?.password.short && !(view === "settings" && tab === "password") && (
-              <div role="status" className="mb-2 flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
-                <span className="min-w-0 flex-1">VM Bridge is on the internet with a password of fewer than {overview.password.minLength} characters.</span>
-                <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "password" })}>
-                  Change it
+                <Button variant="ghost" size="icon-sm" className="col-start-2 row-start-1 self-start" aria-label="Dismiss connection warning" onClick={() => dismissConnection(trouble.since)}>
+                  <HugeiconsIcon icon={Cancel01Icon} strokeWidth={1.75} />
                 </Button>
               </div>
             )}
@@ -203,7 +192,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
               </div>
             )}
           </Reveal>
-          <main className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
+          <main tabIndex={-1} aria-label={current.label} className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
             {overview && (
               <Arrive key={view} view={view}>
                 {view === "canvas" && <Vms overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}

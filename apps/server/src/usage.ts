@@ -1,5 +1,6 @@
 import type { Sql } from "./sql.ts";
-import { providerIds, type Estimate, type HoursElsewhere, type PastProviderId, type ProviderId, type SnapshotUsage, type ThreadUsage, type UsageReport, type VmCost, type VmSize, type VmUsage } from "@vmbridge/contracts";
+import { providerIds, type CapySandbox, type Estimate, type HoursElsewhere, type PastProviderId, type ProviderId, type SnapshotUsage, type ThreadUsage, type UsageReport, type VmCost, type VmSize, type VmUsage } from "@vmbridge/contracts";
+import { capyName } from "./capy.ts";
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
 import { asleepDiskOnly, comparable, cost, estimate, pricing } from "./pricing.ts";
@@ -117,34 +118,56 @@ export class Usage {
     return vm.state !== "gone" && mayBeAwake(vm) ? "awake" : null;
   }
 
-  /** What each VM costs per hour now. */
-  hourly(): Map<string, Pick<VmCost, "hourly" | "diskOnly">> {
+  private capySandboxes() {
+    // One whose delete failed costs what it did before, which can go on for long.
+    return this.db
+      .all<{ id: string; provider: ProviderId; size: VmSize; state: CapySandbox["state"] | "awake" | null; running: number | null; asleep: number | null }>(
+        `SELECT id, provider, size, running_hourly AS running, asleep_hourly AS asleep,
+          CASE state WHEN 'deleting' THEN (SELECT past.state FROM vm_usage past WHERE past.vm_id = capy_sandboxes.id ORDER BY past.id DESC LIMIT 1) ELSE state END AS state
+        FROM capy_sandboxes WHERE sandbox_id IS NOT NULL`,
+      )
+      .map(({ id, provider, size, state, running, asleep }) =>
+        state === "asleep" ? { id, provider, size, state, hourly: asleep } : { id, provider, size, state: "awake" as const, hourly: running },
+      );
+  }
+
+  /** What each VM costs per hour now, Capy's too. */
+  hourly(): Map<string, Omit<VmCost, "month">> {
     const awake = new Set(this.awake());
-    return new Map(
-      this.store.vms().map((vm) => {
+    const perHour = (provider: ProviderId, size: VmSize, own: number | null, state: VmUsageState) => {
+      const { amount, partial } = intervalCost({ provider, size, hourly: own }, state === "awake" ? hourMs : 0, state === "asleep" ? hourMs : 0);
+      return { hourly: partial ? null : amount, diskOnly: state === "asleep" && (own !== null || asleepDiskOnly(provider)) };
+    };
+    return new Map([
+      ...this.capySandboxes().map(({ id, provider, size, state, hourly }) => [id, perHour(provider, size, hourly, state)] as const),
+      ...this.store.vms().map((vm): [string, Omit<VmCost, "month">] => {
         // Its machine starts, and bills, before VM Bridge connects.
         const starting = vm.state === "provisioning" || vm.state === "starting";
         const state = this.stateOf(vm, awake) ?? (starting ? "awake" : "asleep");
         // Never created, so there is nothing to bill.
         if (!vm.sandboxId && !starting) return [vm.id, { hourly: 0, diskOnly: false }];
         const own = state === "awake" ? vm.runningHourly : vm.asleepHourly;
-        const { amount, partial } = intervalCost({ provider: vm.provider, size: vm.size, hourly: own }, state === "awake" ? hourMs : 0, state === "asleep" ? hourMs : 0);
-        return [vm.id, { hourly: partial ? null : amount, diskOnly: state === "asleep" && (own !== null || asleepDiskOnly(vm.provider)) }];
+        const onDemand = state === "awake" && own !== null ? vm.onDemandHourly : null;
+        return [vm.id, { ...perHour(vm.provider, vm.size, own, state), ...(onDemand !== null && { onDemand }) }];
       }),
-    );
+    ]);
   }
 
   /** Opens and closes intervals to match the fleet now. `heartbeat` also saves `now` on the ones still open. */
   sync(now = Date.now(), heartbeat = false) {
     const awake = new Set(this.awake());
     const projects = this.store.projects();
-    const wanted = new Map<string, { name: string; provider: ProviderId; size: VmSize; state: VmUsageState; repos: string[]; hourly: number | null; machine: string | null }>();
+    const wanted = new Map<string, { name: string; provider: ProviderId; size: VmSize; state: VmUsageState; repos: string[]; hourly: number | null; machine: string | null; archived: boolean }>();
     for (const vm of this.store.vms()) {
       const state = this.stateOf(vm, awake);
       if (!state) continue;
       const repos = projects.filter((project) => project.vms.some((entry) => entry.vmId === vm.id)).map((project) => project.url);
       const hourly = state === "awake" ? vm.runningHourly : vm.asleepHourly;
-      wanted.set(vm.id, { name: vm.name, provider: vm.provider, size: vm.size, state, repos, hourly, machine: vm.machine });
+      wanted.set(vm.id, { name: vm.name, provider: vm.provider, size: vm.size, state, repos, hourly, machine: vm.machine, archived: state === "asleep" && vm.checkpoint !== null && hourly === 0 });
+    }
+
+    for (const { id, provider, size, state, hourly } of this.capySandboxes()) {
+      wanted.set(id, { name: capyName(id), provider, size, state, repos: [], hourly, machine: null, archived: false });
     }
 
     this.db.transaction(() => {
@@ -155,7 +178,9 @@ export class Usage {
         const known: string[] = JSON.parse(row.repos);
         const repos = [...new Set([...known, ...(next?.repos ?? [])])];
         if (repos.length !== known.length) this.db.run("UPDATE vm_usage SET repos = ? WHERE id = ?", JSON.stringify(repos), row.id);
-        if (next?.state !== row.state) {
+        // Its disk was stored away while it slept (see Fleet.archiveSleeping), so from here on it costs less.
+        // What it cost before stays as it was, also when that is not known.
+        if (next?.state !== row.state || (next.archived && row.hourly !== 0)) {
           this.db.run("UPDATE vm_usage SET ended_at = ?, open = 0 WHERE id = ?", now, row.id);
           continue;
         }
@@ -188,6 +213,9 @@ export class Usage {
     for (const { provider, snapshot } of retired) {
       const key = spanKey(provider, snapshot);
       if (!live.has(key)) live.set(key, { provider, kind: "base", snapshot, size: null, vmId: null, startedAt: now });
+    }
+    for (const { provider, snapshot, size } of this.db.all<{ provider: ProviderId; snapshot: string; size: VmSize }>("SELECT provider, snapshot, size FROM capy_images WHERE snapshot IS NOT NULL")) {
+      live.set(spanKey(provider, snapshot), { provider, kind: "base", snapshot, size, vmId: null, startedAt: now });
     }
     for (const vm of this.store.vms()) {
       if (vm.checkpoint) live.set(spanKey(vm.provider, vm.checkpoint), { provider: vm.provider, kind: "checkpoint", snapshot: vm.checkpoint, size: vm.size, vmId: vm.id, startedAt: now });
@@ -260,7 +288,7 @@ export class Usage {
       vmId,
       ...vm,
       sizeLabel: machineLabel(vm),
-      deleted: !this.store.vm(vmId),
+      deleted: !this.store.vm(vmId) && !this.db.one("SELECT 1 FROM capy_sandboxes WHERE id = ?", vmId),
       estimate: combine(estimates),
     }));
 

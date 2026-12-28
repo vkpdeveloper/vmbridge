@@ -432,7 +432,7 @@ export class CloudflareTunnel {
   }
 }
 
-async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void) {
+export async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void) {
   const decoder = new TextDecoder();
   let buffer = "";
   for await (const chunk of stream) {

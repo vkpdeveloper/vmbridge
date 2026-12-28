@@ -26,6 +26,7 @@ const FILES: &[(&str, &[u8])] = logos! {
     "ssh" => "providers/ssh.svg",
     "superserve" => "providers/superserve.svg",
     "vast" => "providers/vast.svg",
+    "capy" => "capy.svg",
     "claude" => "agents/claude.svg",
     "codex" => "agents/codex.svg",
     "opencode" => "agents/opencode.svg",

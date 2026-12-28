@@ -1,12 +1,14 @@
 # Builds VM Bridge for macOS and Linux, and its menu bar app for macOS, and attaches the files to a GitHub release.
 # install.sh, `vmbridge update` and `vmbridge menubar` download from it and check against SHA256SUMS.
 #
-# Every merge to main is released: once checks pass, the patch version in
-# package.json goes up by one (1.1.14 -> 1.1.15), a "chore: release X.Y.Z"
-# commit and a vX.Y.Z tag are pushed to main, and that tag is built and published
-# in this same run. Pushing a v* tag by hand still releases that tag as is, but
-# `vmbridge update` refuses it: it only installs what this workflow built on main
-# (see apps/cli/src/provenance.ts, which also names this file).
+# To release what is on main, press "Run workflow" on this workflow's page under
+# Actions, or run `gh workflow run release.yml`. Once checks pass, the patch
+# version in package.json goes up by one (1.1.14 -> 1.1.15), a
+# "chore: release X.Y.Z" commit and a vX.Y.Z tag are pushed to main, and that tag
+# is built and published in this same run. Pushing a v* tag by hand still releases
+# that tag as is, but `vmbridge update` refuses it: it only installs what this
+# workflow built on main (see apps/cli/src/provenance.ts, which also names this
+# file).
 #
 # Repository setup:
 # - Secret VMBRIDGE_BOAT_CLIENT_ID: baked into release builds (may be empty).
@@ -22,27 +24,24 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
-    branches: [main]
     tags: ["v*"]
 
 # Jobs that run package code (install, tests, build) only get a read token.
 permissions:
   contents: read
 
-# One release at a time. A merge that lands while a release runs waits for it.
+# One release at a time.
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
   # A release must pass the same checks as CI before anything is built or published.
-  # Release commits are skipped so they don't release again.
+  # "Run workflow" can pick any branch, and only main gets released.
   check:
-    if: >-
-      github.ref_type == 'tag' ||
-      (github.actor != 'github-actions[bot]' &&
-      !startsWith(github.event.head_commit.message, 'chore: release '))
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: instabox-large
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,7 +55,7 @@ jobs:
 
   # Bumps the version and pushes the release commit and tag. It has write access,
   # so it only runs git, jq and sed, never package code. If main moved since this
-  # run started, the push is rejected and the newer merge's run releases instead.
+  # run started, the push is rejected and nothing is released: run it again.
   version:
     needs: check
     runs-on: instabox-medium
@@ -87,7 +86,7 @@ jobs:
           test "$(jq -r .version package.json)" = "$new"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Unlike the Actions token's, a deploy key's push starts workflows: this commit and its tag would release twice.
+          # Unlike the Actions token's, a deploy key's push starts workflows: this tag would release twice.
           git commit -am "chore: release $new" -m "[skip actions]"
           git tag "v$new"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$new"

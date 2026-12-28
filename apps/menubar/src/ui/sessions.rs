@@ -109,6 +109,7 @@ fn pull_request(session: &str, pull: &PullRequest) -> El {
         .key(format!("pull-{session}"))
         .role("link")
         .label(format!("{label} pull request #{}", pull.number))
+        .h(24.0)
         .gap(4.0)
         .items_center()
         .radius(4.0)

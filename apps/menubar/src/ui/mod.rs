@@ -12,14 +12,18 @@ mod signin;
 mod vms;
 
 use rune::tok::motion;
-use rune::{Align, Color, Cursor, Cx, El, ScrollSpec, Side, Tx, col, el, row, spacer};
+use rune::{Align, Color, Cursor, Cx, El, FocusGroupAxis, ScrollSpec, Side, Tx, col, el, row, spacer};
+use rune_kit::ScrollBar;
 
 use crate::alerts::{Goes, Highlight};
 use crate::format::{count, now_ms};
 use crate::state::{Menu, State, Status, Tab};
 use kit::{BODY, Look, SMALL, SMALL_STRONG, STRONG, button, glyph, icon_button, say};
 
+/// The width never changes. The height is the most the panel takes until it knows its screen: it is as tall as its page.
 pub const SIZE: (f32, f32) = (400.0, 620.0);
+/// Room for an open menu or a question over a short page.
+const MIN_HEIGHT: f32 = 360.0;
 const RADIUS: f32 = 12.0;
 
 const TABS: [(Tab, &str, &str); 5] = [
@@ -29,6 +33,10 @@ const TABS: [(Tab, &str, &str); 5] = [
     (Tab::Devices, "tab-devices", "Devices"),
     (Tab::Settings, "tab-settings", "Settings"),
 ];
+
+pub fn tab_key(tab: Tab) -> &'static str {
+    TABS[tab as usize].1
+}
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let now = now_ms();
@@ -51,15 +59,19 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     // When a page goes, its focus would move to whatever comes next, such as Quit, where a second Enter would press it.
     cx.no_focus_rescue();
+    // Enter presses what has the focus, as Space does.
+    cx.press_on_return();
 
     let mut panel = col()
         .key("panel")
         .w_full()
-        .h_full()
+        .min_h(MIN_HEIGHT.min(state.room))
+        .max_h(state.room)
         .radius(RADIUS)
         .clip_rounded(RADIUS)
         .fill(kit::background())
         .border(1.0, kit::input_line())
+        .directional_focus()
         .on_escape(back)
         .child(header(state));
     if ready {
@@ -68,7 +80,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         panel = panel.child(signin::view(state));
     }
     if let Some(menu) = state.menu {
-        panel = panel.child(backdrop()).child(menu_card(state, menu));
+        panel = panel.child(menu_card(state, menu));
     }
     if let Some(confirm) = &state.confirm {
         panel = panel.child(confirm_card(&confirm.title, &confirm.text, confirm.action));
@@ -121,6 +133,7 @@ fn header(state: &State) -> El {
         .shrink()
         .radius(8.0)
         .focusable(true)
+        .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
         .cursor(Cursor::Pointer)
         .hover_fill(kit::accent())
         .on_press(|state: &mut State| state.menu = Some(Menu::Servers))
@@ -158,7 +171,8 @@ fn tabs(state: &State) -> El {
     const PAD: f32 = 12.0;
     let width = (SIZE.0 - 2.0 * PAD) / TABS.len() as f32;
     let current = TABS.iter().position(|(tab, ..)| *tab == state.tab).unwrap_or(0);
-    let mut bar = row().h(32.0).role("tablist").child(
+    // One Tab stop: Left and Right switch tabs, and Down goes into the page.
+    let mut bar = row().h(32.0).role("tablist").focus_group().focus_group_axis(FocusGroupAxis::Horizontal).child(
         el().key("tab-current")
             .size(width, 32.0)
             .radius(8.0)
@@ -214,14 +228,14 @@ fn page(state: &State, now: i64) -> El {
             state.list_at = Some(at.offset[1]);
         });
     }
-    moves::page(page, state.came)
+    moves::page(page.scroll_bar_styled(kit::scroll_bar()), state.came)
 }
 
-/// The scrolling body of a page, under the tabs.
+/// The scrolling body of a page, under the tabs: as tall as its content, or what is left of the panel.
 fn scroller(key: &str, content: El) -> El {
     col()
         .key(format!("{key}-page"))
-        .grow(1.0)
+        .shrink()
         .min_h(0.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
         .scroll(ScrollSpec::default())
@@ -268,6 +282,7 @@ fn highlight(index: usize, line: Highlight) -> El {
         .press_scale(0.985)
         .role("button")
         .focusable(true)
+        .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
         .cursor(Cursor::Pointer)
         .hover_fill(color.alpha(0.16))
         .child(glyph(&icons::ALERT, 15.0, color))
@@ -279,10 +294,6 @@ fn highlight(index: usize, line: Highlight) -> El {
         })
 }
 
-fn backdrop() -> El {
-    el().key("menu-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|state: &mut State| state.menu = None)
-}
-
 fn menu_card(state: &State, menu: Menu) -> El {
     let item = |key: String, before: Option<El>, label: &str, detail: Option<&str>, on: bool| {
         let mut item = row().key(key).role("menuitem").label(label).h(32.0).px(8.0).gap(8.0).items_center().radius(6.0).children(before);
@@ -290,7 +301,7 @@ fn menu_card(state: &State, menu: Menu) -> El {
         if let Some(detail) = detail {
             item = item.child(say(detail, SMALL, kit::muted_text()));
         }
-        if on { item.focusable(true).cursor(Cursor::Pointer).hover_fill(kit::accent()) } else { item.opacity(0.5) }
+        if on { item.focusable(true).cursor(Cursor::Pointer).focus_highlight(kit::accent()) } else { item.opacity(0.5) }
     };
     let card = col()
         .key("menu")
@@ -301,10 +312,13 @@ fn menu_card(state: &State, menu: Menu) -> El {
         .fill(kit::popover())
         .border(1.0, kit::input_line())
         .shadow(8.0, 24.0, Color::BLACK.alpha(0.6))
-        .on_escape(|state: &mut State, _: &mut Tx| state.menu = None);
-    match menu {
+        // Up and Down move through it, and the focus goes back to its button.
+        .focus_group()
+        .modal(true, |state: &mut State| state.menu = None);
+    let mut items = col().key("menu-items").shrink().min_h(0.0).scroll(ScrollSpec::default());
+    // A menu longer than the room beside its button scrolls.
+    let card = match menu {
         Menu::Servers => {
-            let mut card = moves::menu(card, 0.12).anchored("servers", Side::Bottom, Align::Start, 4.0);
             for (index, server) in state.servers.iter().enumerate() {
                 let color = if server.status == Status::Online { kit::success() } else { kit::faint() };
                 let waiting = server.highlights(now_ms()).len();
@@ -313,16 +327,15 @@ fn menu_card(state: &State, menu: Menu) -> El {
                 if index == state.current && !state.adding {
                     entry = entry.child(glyph(&icons::TICK, 14.0, kit::foreground()));
                 }
-                card = card.child(entry.on_press(move |state: &mut State| state.show_server(index)));
+                items = items.child(entry.on_press(move |state: &mut State| state.show_server(index)));
             }
-            card.child(el().h(1.0).my(4.0).fill(kit::line())).child(
+            items = items.child(el().h(1.0).my(4.0).fill(kit::line())).child(
                 item("server-add".into(), Some(glyph(&icons::ADD, 14.0, kit::muted_text())), "Add a deployment", None, true)
                     .on_press(|state: &mut State| state.start_adding()),
-            )
+            );
+            moves::menu(card, 0.12).anchored_fit("servers", Side::Bottom, Align::Start, 4.0).anchored_in("panel")
         }
         Menu::NewVm | Menu::DefaultProvider => {
-            let (anchor, align) = if menu == Menu::NewVm { ("new-vm", Align::End) } else { ("default-provider", Align::End) };
-            let mut card = moves::menu(card, 0.88).anchored(anchor, Side::Bottom, align, 4.0);
             for provider in state.overview().into_iter().flat_map(|overview| &overview.providers) {
                 let ready = menu == Menu::DefaultProvider || provider.setup.state != "building";
                 let mut entry = item(
@@ -342,11 +355,13 @@ fn menu_card(state: &State, menu: Menu) -> El {
                         state.call(if menu == Menu::NewVm { vms::create(Some(&id)) } else { settings::make_default(&id) });
                     });
                 }
-                card = card.child(entry);
+                items = items.child(entry);
             }
-            card
+            let anchor = if menu == Menu::NewVm { "new-vm" } else { "default-provider" };
+            moves::menu(card, 0.88).anchored_fit(anchor, Side::Bottom, Align::End, 4.0).anchored_in("panel")
         }
-    }
+    };
+    card.child(items.scroll_bar_styled(kit::scroll_bar()))
 }
 
 fn confirm_card(title: &str, words: &str, action: &str) -> El {
@@ -421,7 +436,7 @@ mod tests {
         let mut panel = Runtime::new(State::new(None), view, SIZE, Env::new(true, 2.0));
         panel.frame(0.0);
         assert!(panel.next_wake().is_none());
-        panel.update(|state, _| state.opened());
+        panel.update(|state, tx| state.opened(tx));
         panel.frame(0.0);
         assert!(panel.next_wake().is_some());
     }
@@ -430,7 +445,7 @@ mod tests {
     fn the_password_has_the_caret_whenever_the_panel_opens() {
         let caret = |panel: &Runtime<State>| panel.elements().into_iter().find(|part| part.focused).and_then(|part| part.key);
         let mut panel = Runtime::new(State::new(None), view, SIZE, Env::new(true, 2.0));
-        panel.update(|state, _| state.opened());
+        panel.update(|state, tx| state.opened(tx));
         panel.frame(0.0);
         assert_eq!(caret(&panel), None, "it still connects");
         panel.update(|state, _| state.servers[0].status = Status::SignedOut(None));
@@ -440,7 +455,7 @@ mod tests {
         panel.update(|_, tx| tx.focus("quit", true));
         panel.frame(0.0);
         assert_eq!(caret(&panel).as_deref(), Some("quit"));
-        panel.update(|state, _| state.opened());
+        panel.update(|state, tx| state.opened(tx));
         panel.frame(0.0);
         assert_eq!(caret(&panel).as_deref(), Some("password"));
     }
@@ -531,6 +546,35 @@ mod tests {
     }
 
     #[test]
+    fn an_update_notification_opens_where_the_update_is() {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
+        // The click may start the app, which has no answer from VM Bridge yet.
+        for starts_the_app in [false, true] {
+            let mut panel = Runtime::new(State::new(None), view, SIZE, Env::new(true, 2.0));
+            let answer = |panel: &mut Runtime<State>| {
+                let overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+                panel.update(move |state, tx| state.receive(state.servers[0].id, crate::link::Event::Overview(Box::new(overview)), tx));
+            };
+            let settle = |panel: &mut Runtime<State>| {
+                for _ in 0..90 {
+                    panel.frame(1.0 / 60.0);
+                }
+            };
+            if !starts_the_app {
+                answer(&mut panel);
+            }
+            panel.update(|state, tx| state.show_notice(crate::state::LOCAL, crate::model::UPDATE, tx));
+            settle(&mut panel);
+            if starts_the_app {
+                answer(&mut panel);
+                settle(&mut panel);
+            }
+            let button = panel.elements().into_iter().find(|part| part.key.as_deref() == Some("update")).unwrap();
+            assert!((0.0..SIZE.1 - 30.0).contains(&button.rect[1]), "starts the app: {starts_the_app}, {:?}", button.rect);
+        }
+    }
+
+    #[test]
     fn a_value_that_gets_longer_stays_inside_the_panel() {
         let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
         let mut state = State::new(None);
@@ -556,6 +600,118 @@ mod tests {
             panel.frame(1.0 / 60.0);
             assert!((end(&panel, "12.5%") - edge).abs() < 0.5);
         }
+    }
+
+    /// The open panel on `tab` of the sample server, in a window it does not have to fill.
+    fn sample(tab: Tab) -> Runtime<State> {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
+        let mut state = State::new(None);
+        state.servers[0].overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+        state.tab = tab;
+        let mut panel = Runtime::new(state, |state, cx| col().child(view(state, cx)), SIZE, Env::new(true, 2.0));
+        panel.update(|state, tx| state.opened(tx));
+        settle(&mut panel);
+        panel
+    }
+
+    fn settle(panel: &mut Runtime<State>) {
+        for _ in 0..60 {
+            panel.frame(1.0 / 60.0);
+        }
+    }
+
+    fn press(panel: &mut Runtime<State>, key: Key) {
+        panel.key(KeyEvent { key, mods: Default::default() });
+        settle(panel);
+    }
+
+    fn focus(panel: &Runtime<State>) -> Option<String> {
+        panel.elements().into_iter().find(|part| part.focused).and_then(|part| part.key)
+    }
+
+    #[test]
+    fn the_panel_is_as_tall_as_its_page_up_to_its_room() {
+        let height =
+            |panel: &Runtime<State>| panel.elements().into_iter().find(|part| part.key.as_deref() == Some("panel")).unwrap().rect[3];
+        assert_eq!(height(&sample(Tab::Settings)), SIZE.1);
+        let mut panel = sample(Tab::Devices);
+        let short = height(&panel);
+        assert!((MIN_HEIGHT..SIZE.1).contains(&short), "{short}");
+        panel.update(|state, _| state.room = 300.0);
+        settle(&mut panel);
+        assert_eq!(height(&panel), 300.0);
+    }
+
+    #[test]
+    fn the_arrow_keys_reach_everything_from_the_moment_the_panel_opens() {
+        let mut panel = sample(Tab::Vms);
+        assert_eq!(focus(&panel).as_deref(), Some("tab-vms"));
+        press(&mut panel, Key::Right);
+        assert_eq!((panel.state.tab, focus(&panel).as_deref()), (Tab::Sessions, Some("tab-sessions")));
+        press(&mut panel, Key::Down);
+        assert!(focus(&panel).unwrap().starts_with("session-"), "{:?}", focus(&panel));
+        press(&mut panel, Key::Enter);
+        assert!(panel.state.vm.is_some());
+    }
+
+    #[test]
+    fn a_vms_page_scrolls_with_the_arrow_keys() {
+        let mut panel = sample(Tab::Vms);
+        panel.update(|state, _| state.show_vm("vm1".into()));
+        settle(&mut panel);
+        let provider =
+            |panel: &Runtime<State>| panel.elements().into_iter().find(|part| part.text.as_deref() == Some("Provider")).unwrap().rect[1];
+        let resting = provider(&panel);
+        for _ in 0..4 {
+            press(&mut panel, Key::Down);
+        }
+        assert!(provider(&panel) < resting, "{:?}", focus(&panel));
+    }
+
+    #[test]
+    fn an_open_menu_takes_the_focus_and_gives_it_back() {
+        let mut panel = sample(Tab::Settings);
+        panel.update(|_, tx| tx.focus("default-provider", true));
+        settle(&mut panel);
+        press(&mut panel, Key::Enter);
+        let first = focus(&panel).unwrap();
+        assert!(first.starts_with("provider-"), "{first}");
+        press(&mut panel, Key::Down);
+        assert_ne!(focus(&panel).unwrap(), first);
+        press(&mut panel, Key::Escape);
+        assert!(panel.state.menu.is_none());
+        assert_eq!(focus(&panel).as_deref(), Some("default-provider"));
+    }
+
+    #[test]
+    fn a_long_menu_over_a_short_page_scrolls_inside_the_panel() {
+        let mut panel = sample(Tab::Vms);
+        panel.update(|state, _| {
+            state.servers[0].notices.clear();
+            let overview = state.servers[0].overview.as_mut().unwrap();
+            overview.vms.clear();
+            let provider = overview.providers[0].clone();
+            overview.providers = vec![provider; 14];
+            for (index, provider) in overview.providers.iter_mut().enumerate() {
+                provider.id = format!("p{index}");
+            }
+        });
+        settle(&mut panel);
+        panel.update(|_, tx| tx.focus("new-vm", true));
+        settle(&mut panel);
+        press(&mut panel, Key::Enter);
+        assert_eq!(focus(&panel).as_deref(), Some("provider-p0"));
+        let bottom = |panel: &Runtime<State>, key: &str| {
+            let [_, top, _, height] = panel.elements().into_iter().find(|part| part.key.as_deref() == Some(key)).unwrap().rect;
+            top + height
+        };
+        assert!(bottom(&panel, "menu") < bottom(&panel, "panel"));
+        assert!(bottom(&panel, "provider-p13") > bottom(&panel, "menu"));
+        for _ in 0..13 {
+            press(&mut panel, Key::Down);
+        }
+        assert_eq!(focus(&panel).as_deref(), Some("provider-p13"));
+        assert!(bottom(&panel, "provider-p13") <= bottom(&panel, "menu"));
     }
 
     #[test]

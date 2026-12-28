@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ClientInfo, TrafficEvent } from "@vmbridge/contracts";
 import { trimTraffic } from "../api.ts";
-import { accessLabel, failingDevices, failingMs, failingReason } from "./devices.ts";
+import { accessLabel, failingDevices, failingMs, failingReason, t3PairLink } from "./devices.ts";
 
 const now = 1_800_000_000_000;
 const event = (over: Partial<TrafficEvent>): TrafficEvent => ({ id: 1, at: now, kind: "http", operation: "GET /api/projects", clientId: "desk", status: "ok", ...over });
@@ -36,4 +36,10 @@ test("requests of other devices' busy sessions do not clear a device's warning",
   const failed = event({ at: now - 60_000, status: "error", reason: "expired ticket" });
   const busy = Array.from({ length: 1000 }, (_, i) => event({ id: i + 2, kind: "rpc", operation: "Codex session", clientId: "mac" }));
   expect(failingReason("desk", trimTraffic([failed, ...busy]), now)).toBe("expired ticket");
+});
+
+test("the link that opens T3 Code carries the whole pairing link, with its code", () => {
+  const pairingUrl = "https://vm.example.com/pair#token=ABC+1&x=y";
+  expect(new URL(t3PairLink(pairingUrl)).searchParams.get("pairingUrl")).toBe(pairingUrl);
+  expect(t3PairLink(pairingUrl)).toStartWith("t3code://pair?");
 });

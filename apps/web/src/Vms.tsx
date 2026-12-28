@@ -3,7 +3,7 @@ import { useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { FlowConnectionIcon, ListViewIcon } from "@hugeicons/core-free-icons";
-import { releaseWarning, type Overview, type ProjectInfo, type TrafficEvent, type VmInfo } from "@vmbridge/contracts";
+import { deleteLoss, releaseWarning, type Overview, type ProjectInfo, type TrafficEvent, type VmInfo } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -205,6 +205,7 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
         // One panel for every VM: picking another changes what is in it, and the panel stays.
         <aside
           ref={panel}
+          data-command-focus={vm ? "" : undefined}
           tabIndex={-1}
           aria-label={vmTitle(details.shown, overview.projects)}
           inert={details.leaving}
@@ -314,8 +315,8 @@ export function Confirm({
 function deleteWarning(vm: VmInfo, projects: ProjectInfo[]) {
   if (vm.movedTo && !vm.existingMachine) return `Everything in /workspace moved to ${vm.movedTo}. Files elsewhere on this VM are lost.`;
   // Its next VM would get the current sign-ins on the same machine.
-  if (vm.existingMachine) return `${releaseWarning(vm.provider)}${vm.distrusted ? " A new VM can then use this machine. If you do not trust it, take it off your list in Accounts first." : ""}`;
-  const lost = "Its disk and any work that is not pushed are lost.";
+  if (vm.existingMachine) return `${releaseWarning()}${vm.distrusted ? " A new VM can then use this machine. If you do not trust it, take it off your list in Accounts first." : ""}`;
+  const lost = deleteLoss(vm.workflows);
   if (projects.length === 0) return lost;
   // Two repositories with the same name, from different owners, get their owner's name too.
   const label = (project: ProjectInfo) => {
@@ -328,7 +329,8 @@ function deleteWarning(vm: VmInfo, projects: ProjectInfo[]) {
 }
 
 function deleteManyWarning(vms: VmInfo[]) {
-  if (vms.every((vm) => vm.existingMachine)) return [...new Set(vms.map((vm) => vm.provider))].map((provider) => releaseWarning(provider, true)).join(" ");
+  if (vms.every((vm) => vm.existingMachine)) return releaseWarning(true);
   const kept = vms.some((vm) => vm.existingMachine) ? ", except on your own machines, which keep their disks but not these VMs' threads" : "";
-  return `Their disks and any work that is not pushed are lost${kept}.`;
+  const workflows = vms.some((vm) => !vm.existingMachine && vm.workflows.length > 0) ? "Their T3 workflows, their" : "Their";
+  return `${workflows} disks and any work that is not pushed are lost${kept}.`;
 }

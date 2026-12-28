@@ -1,7 +1,8 @@
 import { legacySizes, type LegacySize } from "./db.ts";
 import type { Sql } from "./sql.ts";
-import { machineNameMaxLength, providerIds, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
+import { machineNameMaxLength, providerIds, type AgentFeedbackMode, type AgentKind, type FleetAccess, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
+import type { FleetLink } from "./gateway/fleet-links.ts";
 import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
 import type { KeybindingRule } from "./gateway/keybindings.ts";
 import type { PortBinding } from "./gateway/local-servers.ts";
@@ -33,6 +34,8 @@ export interface SettingValues {
   providerIdleMinutes: Partial<Record<ProviderId, number>>;
   /** VM Bridge picks the provider and size of new VMs (see picker.ts). Off until the user turns it on. */
   pickVms: boolean;
+  /** Where Capy's sandboxes run (see capy.ts). */
+  capyProvider: ProviderId | null;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
   /** The GitHub account VM Bridge's token belongs to. The token itself is the `github.token` secret. */
@@ -45,8 +48,17 @@ export interface SettingValues {
   keybindings: KeybindingRule[];
   /** T3 settings saved from T3's settings screen, set on every VM (see gateway/fleet-settings.ts). */
   t3Settings: Wire;
+  /**
+   * Those of them an older VM Bridge can't handle, which it may have to when an update is undone: it would send them to
+   * every VM, or show clients a price removed as null. It does not know this one (see `apartKeys`).
+   */
+  t3SettingsApart: Wire;
+  /** Settings of one project saved from T3, by project ID. Null is one whose settings were cleared (see gateway/project-settings.ts). */
+  projectOverrides: Record<string, Wire | null>;
   /** T3's agent feedback mode on every VM. T3 ships it off. */
   agentFeedback: AgentFeedbackMode;
+  /** What agents on one VM may do on the others (see gateway/fleet-links.ts). Off until the user turns it on. */
+  fleetAccess: FleetAccess;
   /** The sign-in profile each agent uses on every VM (see agent-auth/profiles.ts). */
   agentProfiles: Partial<Record<AgentKind, string>>;
   /** Agents whose global instructions file on this machine every VM gets. */
@@ -67,8 +79,12 @@ export interface SettingValues {
   budget: { monthlyUsd: number | null; stopAtLimit: boolean };
   /** The start of the month T3 last got a budget notice in, so it gets one a month. */
   budgetNoticeMonth: number | null;
-  /** The latest VM Bridge release seen on GitHub, for the dashboard's update notice. Checked every few hours. */
+  /** The latest VM Bridge release seen on GitHub, for the dashboard's update notice. */
   latestRelease: { version: string; checkedAt: number } | null;
+  /** Install new releases without asking, where VM Bridge can install them. */
+  autoUpdate: boolean;
+  /** The release the user was last told of, with " failed" after it once they know it was not installed. */
+  updateNotified: string | null;
   /**
    * The version that last took requests with this database, how many migrations the database had, and when it stopped:
    * null while it runs, or when it was killed. An update that fails is undone by it (see apps/cli/src/undo.ts).
@@ -85,7 +101,12 @@ export interface SettingValues {
   terminalOwners: DraftOwner[];
   peerOwners: { source: string; environmentId: string; label: string; linkId?: string }[];
   previewClears: { vmId: string; profileId: string }[];
+  /** When VM Bridge first saw each agent release it may install by itself, by agent instance and version. */
+  agentReleases: Record<string, number>;
+  /** Codex tool approvals revoked in T3 that a VM has not been told of yet (see gateway/codex-approvals.ts). */
+  approvalRevokes: { vmId: string; approval: Wire }[];
   inboundPeers: InboundPeer[];
+  fleetLinks: FleetLink[];
   incomingRuns: (Pin & { launchProjectId?: string; requestedGrant?: string; manager: string; expiresAt: number; environmentId: string })[];
   peerRoutes: { source: string; target: string; environmentId: string; port: number; bearerHash?: string }[];
   provisionedLinks: Record<string, string>;
@@ -118,13 +139,17 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   vmSizes: () => ({}),
   providerIdleMinutes: () => ({}),
   pickVms: () => false,
+  capyProvider: () => null,
   t3Version: () => null,
   github: () => null,
   shellSequence: () => 0,
   agentPreferences: () => ({}),
   keybindings: () => [],
   t3Settings: () => ({}),
+  t3SettingsApart: () => ({}),
+  projectOverrides: () => ({}),
   agentFeedback: () => "off",
+  fleetAccess: () => "off",
   agentProfiles: () => ({}),
   instructionSync: () => ({}),
   syncLocalSkills: () => false,
@@ -134,6 +159,8 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   budget: () => ({ monthlyUsd: null, stopAtLimit: false }),
   budgetNoticeMonth: () => null,
   latestRelease: () => null,
+  autoUpdate: () => true,
+  updateNotified: () => null,
   served: () => null,
   failedUpdate: () => null,
   compactedAt: () => null,
@@ -141,7 +168,10 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   previewPorts: () => [],
   terminalOwners: () => [],
   previewClears: () => [],
+  approvalRevokes: () => [],
+  agentReleases: () => ({}),
   inboundPeers: () => [],
+  fleetLinks: () => [],
   incomingRuns: () => [],
   peerOwners: () => [],
   peerRoutes: () => [],
@@ -168,7 +198,11 @@ export class Settings {
    * provider keeps it as its own, and each rule's size becomes its provider's (see `legacySizes`).
    */
   private moveLegacySizes() {
-    const sizeOn = (provider: ProviderId | null, size: LegacySize) => (provider && legacySizes[provider]?.[size]) || null;
+    const sizeOn = (provider: ProviderId | null, size: LegacySize) => {
+      const moved = provider && legacySizes[provider]?.[size];
+      // AWS's one size back then, which a later migration moved on too. This runs after all of them.
+      return moved === "instance" ? "4x16" : moved || null;
+    };
     const setting = this.db.one<{ value: string }>("SELECT value FROM settings WHERE key = 'vmSize'");
     if (setting) {
       const size = JSON.parse(setting.value) as LegacySize | null;

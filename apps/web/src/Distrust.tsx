@@ -156,6 +156,8 @@ function revokeLink({ kind, method }: HeldCredential, profile?: AgentProfile): {
   // OpenAI has no page for one sign-in: "Log out all" under Active sessions ends them together.
   if (method === "chatgpt") return { url: "https://chatgpt.com/#settings/Security", label: "Log out all in ChatGPT" };
   if (method === "setup-token") return { url: "https://claude.ai/settings/claude-code", label: "Revoke on claude.ai" };
+  // A key's detail is the address it goes to, when that is not OpenAI's own.
+  if (kind === "codex" && method === "api-key") return profile && !profile.detail ? { url: "https://platform.openai.com/api-keys", label: "Revoke at OpenAI" } : null;
   if (kind === "opencode" && method === "api-key") return { url: "https://opencode.ai/auth", label: "Revoke at OpenCode" };
   // Its detail is the address it goes to, when that is not Anthropic's own.
   if (method === "auth-token" && profile && !profile.detail) return { url: "https://platform.claude.com/settings/keys", label: "Revoke at Anthropic" };

@@ -150,8 +150,10 @@ export const daytonaProvider: ProviderDefinition = {
         return connect(vm.sandboxId);
       },
 
-      // VM Bridge's idle sweep reads the T3 shell through the preview, and preview traffic resets Daytona's auto-stop.
-      async keepAlive() {},
+      // Preview traffic resets auto-stop too, but a Capy sandbox has none.
+      async keepAlive(box) {
+        await api.request("POST", "/sandbox/{sandboxId}/last-activity", { params: { sandboxId: box.id } });
+      },
 
       async destroy(sandboxId) {
         const remove = () => api.request("DELETE", "/sandbox/{sandboxId}", { params: { sandboxId } });

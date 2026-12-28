@@ -7,6 +7,7 @@ use crate::alerts::failing;
 use crate::format::{ago, clock};
 use crate::model::{Device, Overview, PairingUrl};
 use crate::state::{Call, Confirm, State};
+use crate::t3;
 
 pub fn view(state: &State, overview: &Overview, now: i64) -> El {
     let devices = &overview.clients;
@@ -59,7 +60,7 @@ fn line(device: &Device, failing: Option<&str>, now: i64) -> El {
 fn pair(state: &State) -> El {
     let content =
         match &state.pairing {
-            Some(link) => paired(link),
+            Some(link) => paired(link, state.server().loopback()),
             None => {
                 let named = !state.fields.device.text.trim().is_empty();
                 let name = field(
@@ -79,11 +80,23 @@ fn pair(state: &State) -> El {
     kit::section("Pair a device", None, content)
 }
 
-fn paired(link: &PairingUrl) -> El {
+/// `here`: this Mac reaches VM Bridge at a local address.
+fn paired(link: &PairingUrl, here: bool) -> El {
     let url = link.url.clone();
-    let copy = button("pairing-copy", "Copy link", Some(&icons::COPY), Look::Primary, true, move |state: &mut State, tx: &mut Tx| {
+    let copy = button("pairing-copy", "Copy link", Some(&icons::COPY), Look::Outline, true, move |state: &mut State, tx: &mut Tx| {
         tx.copy(url.clone());
         state.say("Link copied", false);
+    });
+    // An address only its own machine can open is no use to T3 Code here when that is another one.
+    let connect = (here || link.kind != "local").then(|| {
+        let url = link.url.clone();
+        button("pairing-connect", "Connect", None, Look::Primary, true, move |state: &mut State, tx: &mut Tx| {
+            if t3::open(&url) {
+                tx.close_window();
+            } else {
+                state.say("Could not open T3 Code. Is it installed?", true);
+            }
+        })
     });
     let address = link.url.split('#').next().unwrap_or_default().to_owned();
     moves::joins(col())
@@ -93,13 +106,14 @@ fn paired(link: &PairingUrl) -> El {
         .radius(10.0)
         .fill(kit::card())
         .border(1.0, kit::line())
-        .child(say("Paste it into T3 Code as a remote environment. It works once, for 15 minutes.", BODY, kit::muted_text()).wrap())
+        .child(say("Open it in T3 Code on this Mac, or paste it into T3 Code elsewhere as a remote environment. It works once, for 15 minutes.", BODY, kit::muted_text()).wrap())
         .child(say(format!("{}  {address}", link.label), MONO, kit::foreground()).truncate())
         .child(
             row()
                 .gap(8.0)
                 .justify_end()
                 .child(button("pairing-done", "Done", None, Look::Ghost, true, |state: &mut State| state.pairing = None))
-                .child(copy),
+                .child(copy)
+                .children(connect),
         )
 }

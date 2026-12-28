@@ -4,6 +4,7 @@ import type { AgentKind, LaunchKind, MoveStep, PastProviderId, ProviderId, Separ
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { ScheduledTasks } from "./gateway/types.ts";
 import type { MemorySeen } from "./picker.ts";
+import type { CpuArch, MachineTrouble } from "./providers/types.ts";
 import type { Plaintext } from "./settings.ts";
 
 const dayMs = 86_400_000;
@@ -51,6 +52,10 @@ export interface VmRow {
   machine: string | null;
   runningHourly: number | null;
   asleepHourly: number | null;
+  /** The rest of `MachineInfo`: what a spot machine would cost as an ordinary one, and where and on what CPU it runs. */
+  onDemandHourly: number | null;
+  zone: string | null;
+  arch: CpuArch;
   /** For VMs on spot machines, the provider's spot capacity for the machine (see `MachineInfo.spotCapacity`). */
   spotCapacity: SpotCapacity | null;
   /** Left behind by a move to another provider (see moves.ts): the VM that has its work now. */
@@ -61,6 +66,8 @@ export interface VmRow {
   own: OwnVm | null;
   /** Why VM Bridge picked its provider and size. Null: the user or their settings did. */
   reason: string | null;
+  /** The memory the user asked for, in GB: it never wakes with less. Null: VM Bridge picked the size. */
+  askedGb: number | null;
 }
 
 /** A move of a VM to another provider (see moves.ts), kept so a restart of VM Bridge can put things right. */
@@ -136,7 +143,8 @@ export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, named, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, sleep_when_done AS sleepWhenDone, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
-  spot_capacity AS spotCapacity, own, reason, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
+  on_demand_hourly AS onDemandHourly, zone, arch,
+  spot_capacity AS spotCapacity, own, reason, asked_gb AS askedGb, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
   (SELECT at FROM distrusted_vms WHERE vm_id = vms.id AND trusted_at IS NULL) AS distrustedAt`;
 
 const moveColumns = "vm_id AS vmId, new_vm_id AS newVmId, provider, size, step, note, started_at AS startedAt";
@@ -144,7 +152,7 @@ const moveFields = { newVmId: "new_vm_id", step: "step", note: "note" } as const
 
 /** What belongs to the machine a VM runs on, rather than to the work on it. */
 const machineColumns =
-  "provider, sandbox_id, size, state, error, checkpoint, t3_version, t3_credentials, last_connected_at, last_slept_at, machine, running_hourly, asleep_hourly, spot_capacity, reason";
+  "provider, sandbox_id, size, state, error, checkpoint, t3_version, t3_credentials, last_connected_at, last_slept_at, machine, running_hourly, asleep_hourly, on_demand_hourly, zone, arch, spot_capacity, reason";
 /** Tables whose rows about a VM are about its machine, such as what it cost. */
 const machineHistory = ["vm_usage", "snapshot_usage", "vm_events", "vm_peaks", "errors"];
 
@@ -169,6 +177,9 @@ const vmFields = {
   machine: "machine",
   runningHourly: "running_hourly",
   asleepHourly: "asleep_hourly",
+  onDemandHourly: "on_demand_hourly",
+  zone: "zone",
+  arch: "arch",
   spotCapacity: "spot_capacity",
   size: "size",
   reason: "reason",
@@ -193,10 +204,10 @@ export interface BaseSnapshot {
 const baseFields = { snapshot: "snapshot", stamp: "stamp", createdAt: "created_at", builder: "builder" } as const;
 
 /** `start` is a new VM's first start, `wake` a start from sleep. */
-export type VmEventKind = VmStart["kind"] | `${VmStart["kind"]}_failed` | "sleep" | "sleep_failed" | "delete" | "reclaim" | "no_capacity";
+export type VmEventKind = VmStart["kind"] | `${VmStart["kind"]}_failed` | "sleep" | "sleep_failed" | "delete" | "reclaim" | "at_risk" | "no_capacity";
 
 /** The VM an event is about. */
-type VmOfEvent = Pick<VmRow, "id" | "provider" | "size"> & Partial<Pick<VmRow, "machine">>;
+type VmOfEvent = Pick<VmRow, "id" | "provider" | "size"> & Partial<Pick<VmRow, "machine" | "zone">>;
 
 /** How a start, wake or sleep went. `failed` is any of them, or a create, that did not work. */
 export interface VmResult {
@@ -345,10 +356,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     ];
   }
 
-  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & Partial<Pick<VmRow, "own" | "machine" | "reason">>) {
+  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & Partial<Pick<VmRow, "own" | "machine" | "reason" | "askedGb">>) {
     this.db.run(
-      "INSERT INTO vms (id, provider, name, size, state, created_at, own, machine, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.own ? JSON.stringify(vm.own) : null, vm.machine ?? null, vm.reason ?? null,
+      "INSERT INTO vms (id, provider, name, size, state, created_at, own, machine, reason, asked_gb) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.own ? JSON.stringify(vm.own) : null, vm.machine ?? null, vm.reason ?? null, vm.askedGb ?? null,
     );
   }
 
@@ -783,6 +794,40 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     this.saveSnapshot(vmId, "scheduled_tasks", { tasks: [], sealed: this.encryption.seal(JSON.stringify(schedules), `vm:${vmId}:schedules`) });
   }
 
+  /** Part of what a VM's T3 last said of its workflows. Null when it is not kept, or cannot be opened. */
+  workflowCopy<T>(vmId: string, name: string): T | null {
+    const parts = this.db.all<{ data: string }>("SELECT data FROM workflow_copies WHERE vm_id = ? AND name = ? ORDER BY seq", vmId, name);
+    if (!parts.length) return null;
+    try {
+      return JSON.parse(parts.map(({ data }, seq) => this.encryption.open(data, `workflow:${vmId}:${name}:${seq}`)).join("")) as T;
+    } catch (error) {
+      if (error instanceof EncryptionKeyError) return null;
+      throw error;
+    }
+  }
+
+  /** The stamp each copy of a VM's workflows was saved with, by name. */
+  workflowStamps(vmId: string): Map<string, string> {
+    const rows = this.db.all<{ name: string; stamp: string }>("SELECT name, stamp FROM workflow_copies WHERE vm_id = ? AND seq = 0", vmId);
+    return new Map(rows.map((row) => [row.name, row.stamp]));
+  }
+
+  /** Sealed: a workflow's source and results can hold anything, and whoever has its webhook address can start it. */
+  saveWorkflowCopy(vmId: string, name: string, stamp: string, value: unknown) {
+    const parts = textParts(JSON.stringify(value), projectionPartChars);
+    const save = () => {
+      this.dropWorkflowCopy(vmId, name);
+      parts.forEach((part, seq) =>
+        this.db.run("INSERT INTO workflow_copies (vm_id, name, seq, stamp, data) VALUES (?, ?, ?, ?, ?)", vmId, name, seq, stamp, this.encryption.seal(part, `workflow:${vmId}:${name}:${seq}`)),
+      );
+    };
+    this.db.unsynced(() => this.db.transaction(save));
+  }
+
+  dropWorkflowCopy(vmId: string, name: string) {
+    this.db.run("DELETE FROM workflow_copies WHERE vm_id = ? AND name = ?", vmId, name);
+  }
+
   threadVm(threadId: string): string | null {
     return (
       this.db.one<{ vmId: string }>("SELECT vm_id AS vmId FROM threads WHERE id = ?", threadId)?.vmId ??
@@ -896,15 +941,19 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     const save = () => {
       const saved = this.db.run(
         `INSERT INTO projections (thread_id, vm_id, updated_at, stamp, data) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT (thread_id) DO UPDATE SET vm_id = excluded.vm_id, updated_at = excluded.updated_at, stamp = excluded.stamp, data = excluded.data
+           ON CONFLICT (thread_id) DO UPDATE SET vm_id = excluded.vm_id, updated_at = excluded.updated_at, data = excluded.data,
+             -- A newer device snapshot invalidates search results without marking a VM's file save complete.
+             stamp = CASE WHEN excluded.stamp IS NULL AND projections.vm_id = excluded.vm_id AND projections.updated_at = excluded.updated_at
+                          THEN projections.stamp ELSE COALESCE(excluded.stamp, excluded.updated_at) END
            WHERE projections.vm_id != excluded.vm_id OR projections.updated_at IS NULL OR excluded.updated_at IS NULL
              OR excluded.updated_at >= projections.updated_at`,
         threadId, vmId, updatedAt, stamp, first,
       );
       if (saved) this.setLaterParts(threadId, rest);
+      return saved > 0;
     };
     // A copy: the VM has the thread, and its sleep is noted after this.
-    this.db.unsynced(() => this.db.transaction(save));
+    return this.db.unsynced(() => this.db.transaction(save));
   }
 
   clones<T>(): T[] {
@@ -925,8 +974,17 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
 
   recordVmEvent(vm: VmOfEvent, kind: VmEventKind, durationMs: number | null = null, at = Date.now()) {
     this.db.run(
-      "INSERT INTO vm_events (at, vm_id, provider, size, machine, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      at, vm.id, vm.provider, vm.size, vm.machine ?? null, kind, durationMs,
+      "INSERT INTO vm_events (at, vm_id, provider, size, machine, zone, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      at, vm.id, vm.provider, vm.size, vm.machine ?? null, vm.zone ?? null, kind, durationMs,
+    );
+  }
+
+  /** What the provider did to its spot machines in the last month, newest first, for picking the next ones (see `rankOffers` in aws-spot.ts). */
+  machineTrouble(provider: ProviderId, now = Date.now()): MachineTrouble[] {
+    return this.db.all<MachineTrouble>(
+      `SELECT at, machine, zone, kind FROM vm_events
+         WHERE provider = ? AND at >= ? AND kind IN ('reclaim', 'at_risk', 'no_capacity') AND machine IS NOT NULL AND zone IS NOT NULL ORDER BY at DESC, id DESC`,
+      provider, now - monthMs,
     );
   }
 

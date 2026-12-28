@@ -72,6 +72,8 @@ if [ "${1:-}" = --install ]; then
   mkdir -p "$HOME/Applications"
   osascript -e 'quit app id "dev.vmbridge.menubar"' >/dev/null 2>&1 || true
   rm -rf "$HOME/Applications/VM Bridge.app"
+  # Without it the app does not replace itself with a release (see src/updater.rs).
+  rm -f "$HOME/Library/Application Support/dev.vmbridge.menubar/program"
   cp -R "$app" "$HOME/Applications/"
   open "$HOME/Applications/VM Bridge.app"
 fi

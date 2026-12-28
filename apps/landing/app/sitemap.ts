@@ -6,6 +6,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   return [
     { url: site.url },
     { url: `${site.url}/docs` },
+    { url: `${site.url}/docs/capy` },
     { url: `${site.url}/docs/railway` },
     { url: `${site.url}/docs/api` },
     { url: `${site.url}/faq` },

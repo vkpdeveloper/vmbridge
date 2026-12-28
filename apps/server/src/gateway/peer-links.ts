@@ -39,8 +39,10 @@ export class PeerLinks {
   private async refresh(source: string, method: string, signal: AbortSignal) {
     const backend = this.hub.fleet.backend(source);
     if (!backend) return [];
-    const { links } = await backend.call<{ links: PeerName[] }>(method, {}, 30_000, signal);
+    const answer = await backend.call<{ links: PeerName[] }>(method, {}, 30_000, signal);
     signal.throwIfAborted();
+    // VM Bridge's own link follows its setting. To clients it would be a link from this environment to itself.
+    const links = answer.links.filter((link) => !this.hub.fleetLinks?.owns(source, link.environmentId));
     const saved = this.hub.settings.get("peerOwners");
     const previous = saved.filter((entry) => entry.source === source);
     const current = links.map(({ environmentId, label }) => ({

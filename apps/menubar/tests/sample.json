@@ -15,7 +15,7 @@
       { "id": "a3", "agent": "claude", "method": "auth-token", "name": "Claude, work", "detail": "https://gateway.example.com", "inUse": false, "error": null }
     ],
     "env": ["DATABASE_URL", "NPM_TOKEN", "OPENAI_API_KEY", "SENTRY_AUTH_TOKEN"],
-    "settings": { "machineName": "VM Bridge", "vmSizes": {}, "idleMinutes": 15, "t3Version": null, "agentFeedback": "off" },
+    "settings": { "machineName": "VM Bridge", "vmSizes": {}, "idleMinutes": 15, "t3Version": null, "agentFeedback": "off", "autoUpdate": true },
     "clients": [
       { "id": "c1", "name": "MacBook Air", "createdAt": -2592000000, "lastConnectedAt": -60000, "connected": true },
       { "id": "c2", "name": "Mac mini", "createdAt": -5184000000, "lastConnectedAt": -60000, "connected": true },
@@ -51,7 +51,7 @@
         "openCodeSessions": [], "t3Version": "0.1.17", "t3Update": { "version": "0.1.18", "installing": false }, "problem": null, "spotRisk": null, "stats": null
       },
       {
-        "id": "vm4", "name": "build-box", "provider": "aws", "providerLabel": "AWS", "sandboxId": "i-0abc", "sizeLabel": "t3.large, spot", "existingMachine": true,
+        "id": "vm4", "name": "build-box", "provider": "aws", "providerLabel": "AWS", "sandboxId": "i-0abc", "sizeLabel": "m6a.xlarge, spot", "existingMachine": false,
         "state": "starting", "error": null, "createdAt": -172800000, "lastActivityAt": -7200000, "sleepsAt": null, "projects": [], "sessions": [], "openCodeSessions": [],
         "t3Version": "0.1.18", "updatePending": true, "problem": null, "spotRisk": { "level": "medium", "reasons": ["AWS took it back once in the last week."] }, "stats": null
       }
@@ -61,6 +61,13 @@
       { "id": "p2", "title": "atlas", "icon": { "kind": "monogram", "text": "AT", "color": "sky" }, "url": "https://github.com/acme/atlas", "branch": "main", "vmIds": ["vm1", "vm3"], "createdAt": -2592000000 },
       { "id": "p3", "title": "billing", "icon": { "kind": "monogram", "text": "BI", "color": "emerald" }, "url": "https://github.com/acme/billing", "branch": "develop", "vmIds": ["vm2"], "createdAt": -2592000000 }
     ],
+    "capy": {
+      "connected": true, "state": "running", "error": null, "provider": "instabox", "canUse": [{ "id": "instabox", "label": "Instabox", "added": true }],
+      "sandboxes": [
+        { "id": "01JAAAAAAAAAAAAAAAAAFERN01", "name": "Capy FERN01", "provider": "instabox", "providerLabel": "Instabox", "sizeLabel": "8 vCPU, 16 GB", "state": "running", "dock": "dock_01jaaaaaaaaaaaaaaaaaaaaaaa", "createdAt": -900000 },
+        { "id": "01JAAAAAAAAAAAAAAAAALAKE02", "name": "Capy LAKE02", "provider": "daytona", "providerLabel": "Daytona", "sizeLabel": "4 vCPU, 8 GB", "state": "asleep", "dock": null, "createdAt": -7200000 }
+      ]
+    },
     "passwordSource": null,
     "budget": { "monthlyUsd": 50, "stopAtLimit": false, "spent": { "amount": 18.42, "partial": false }, "monthStart": 0, "level": "ok" }
   },

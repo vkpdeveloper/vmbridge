@@ -136,7 +136,7 @@ export function RepoOptionsDialog({
                 ? separate
                   ? cannotKeep
                   : `Not available on ${provider.label}, which reuses your own machines.`
-                : "New threads get a VM no other repository uses, without the environment variables every VM gets."
+                : "New threads get a VM no other repository uses, without the environment variables and MCP servers every VM gets."
             }
             checked={separate !== undefined}
             disabled={busy || (reused && !separate)}
@@ -170,7 +170,7 @@ export function RepoOptionsDialog({
             label="Limit internet access"
             description={
               limits
-                ? "New threads reach only GitHub, npm, PyPI, system packages and the agents' own services."
+                ? "New threads reach only GitHub, npm, PyPI, system packages and the agents' own services, and no MCP servers."
                 : limitInternet
                   ? `New threads cannot start: ${provider?.label ?? "the provider"} cannot limit it.`
                   : `Not available on ${provider?.label ?? "this provider"}.`

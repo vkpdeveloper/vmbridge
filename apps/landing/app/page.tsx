@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Backdrop } from "@/components/Backdrop";
+import { Capy } from "@/components/Capy";
 import { Footer, Nav } from "@/components/Chrome";
 import { Cli } from "@/components/Cli";
 import { Faq } from "@/components/Faq";
@@ -70,6 +71,7 @@ export default function Home() {
         <Hero />
         <Steps />
         <OpenCode />
+        <Capy />
         <Lifecycle />
         <Routing />
         <Providers />

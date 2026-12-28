@@ -3,14 +3,22 @@
 name: Menu bar app
 
 on:
-  push:
-    branches: [main]
-    paths: &paths
+  pull_request:
+    paths:
       - apps/menubar/**
       - apps/web/src/assets/**
       - .github/workflows/menubar.yml
-  pull_request:
-    paths: *paths
+  # Pull requests already checked the app. This fills the cache they start from, so it only runs when the cache key
+  # below changes.
+  push:
+    branches: [main]
+    paths:
+      - apps/menubar/Cargo.lock
+      - apps/menubar/Cargo.toml
+      - apps/menubar/rust-toolchain.toml
+      - .github/workflows/menubar.yml
+  # To fill the cache by hand: GitHub deletes one that goes unused for a week.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -40,7 +48,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             apps/menubar/target
-          key: menubar-no-lto-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/menubar/Cargo.lock', 'apps/menubar/Cargo.toml', 'apps/menubar/rust-toolchain.toml') }}
+          key: menubar-one-arch-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/menubar/Cargo.lock', 'apps/menubar/Cargo.toml', 'apps/menubar/rust-toolchain.toml') }}
       # Installs the toolchain rust-toolchain.toml names.
       - run: |
           command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
@@ -49,4 +57,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: ./bundle.sh --release
+      # For this Mac's own processor only, which is quicker. A release builds for both kinds.
+      - run: ./bundle.sh

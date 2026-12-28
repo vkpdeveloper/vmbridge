@@ -9,15 +9,16 @@ mod saved;
 #[cfg(debug_assertions)]
 mod scenes;
 mod state;
+mod t3;
 mod ui;
+mod updater;
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rune::{
-    App, AppHandle, AppSpec, ColorScheme, Display, DisplayTarget, Key, KeyEvent, OverlayPlacement, Tray, TrayEvent, TrayIcon, TrayItem,
-    TraySpec, Tx, WindowOptions,
+    App, AppHandle, AppSpec, ColorScheme, Display, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowOptions,
 };
 
 use format::now_ms;
@@ -65,8 +66,8 @@ fn main() {
         let (server, vm) = (click.get("server").unwrap_or_default().to_owned(), click.get("vm").unwrap_or_default().to_owned());
         // Clicks may arrive on any thread, and the panel is placed from the main one.
         let (app, tray) = (clicked.clone(), clicked_tray.clone());
-        clicked.update(move |state, _| {
-            state.show_notice(&server, &vm);
+        clicked.update(move |state, tx| {
+            state.show_notice(&server, &vm, tx);
             open(&app, &tray);
         });
     });
@@ -77,6 +78,7 @@ fn main() {
         .keep_running()
         .accessory()
         .color_scheme(ColorScheme::Dark)
+        .fit_content_height()
         .window_options(WindowOptions::launcher_panel().macos(|mac| mac.shadow(true)))
         .on_focus(|_, focused, tx| {
             if !focused {
@@ -143,17 +145,23 @@ fn start(app: &AppHandle<State>, tray: &SharedTray) {
 
 fn open(app: &AppHandle<State>, tray: &SharedTray) {
     let icon = lock(tray).as_ref().and_then(Tray::rect);
-    if let Some(placement) = under(icon) {
-        app.place(DisplayTarget::Primary, placement);
+    let place = under(icon);
+    if let Some((left, top, _)) = place {
+        app.set_logical_position((left.into(), top.into()));
     }
-    app.update(|state, _| state.opened());
+    app.update(move |state, tx| {
+        if let Some((.., room)) = place {
+            state.room = room;
+        }
+        state.opened(tx);
+    });
     app.open();
     read_permission(app);
 }
 
-/// The panel's place under the icon, whose rectangle is in desktop pixels, kept on the icon's screen. Where macOS does
-/// not say where the icon is, that is the right end of the main screen's menu bar.
-fn under(icon: Option<[i32; 4]>) -> Option<OverlayPlacement> {
+/// The panel's left and top under the icon, whose rectangle is in desktop pixels, kept on the icon's screen, and the height
+/// there is below that. Where macOS does not say where the icon is, that is the right end of the main screen's menu bar.
+fn under(icon: Option<[i32; 4]>) -> Option<(f32, f32, f32)> {
     let displays = rune::displays();
     let below_icon = |[x, y, width, height]: [i32; 4]| {
         let (middle, row) = (x + width / 2, y + height / 2);
@@ -170,14 +178,12 @@ fn under(icon: Option<[i32; 4]>) -> Option<OverlayPlacement> {
     };
     let (screen, middle, top) = icon.and_then(below_icon).or_else(below_menu_bar)?;
     let points = |pixels: i32| pixels as f32 / screen.scale as f32;
-    let (panel_width, panel_height) = ui::SIZE;
+    let panel_width = ui::SIZE.0;
     let (left, right) = (points(screen.position.0) + GAP, points(screen.position.0 + screen.size.0 as i32) - GAP - panel_width);
-    Some(OverlayPlacement::Rect {
-        x: (points(middle) - panel_width / 2.0).clamp(left, right.max(left)),
-        y: points(top) + GAP,
-        width: panel_width,
-        height: panel_height,
-    })
+    let ((_, work_top), (_, work_height)) = screen.work_area();
+    let top = points(top) + GAP;
+    let room = points(work_top + work_height as i32) - GAP - top;
+    Some(((points(middle) - panel_width / 2.0).clamp(left, right.max(left)), top, room))
 }
 
 fn on_key(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {

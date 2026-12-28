@@ -167,8 +167,9 @@ describe("machine name", () => {
     expect(new Settings(openDatabase(":memory:")).get("machineName")).toBe("VM Bridge");
     expect(machineName("  Cloud ")).toBe("Cloud");
     expect(machineName("   ")).toBe("VM Bridge");
-    expect(machineName("x".repeat(40))).toBe("x".repeat(40));
-    expect(machineName("x".repeat(41))).toBeNull();
+    // As long as T3 lets an environment's name be.
+    expect(machineName("x".repeat(64))).toBe("x".repeat(64));
+    expect(machineName("x".repeat(65))).toBeNull();
   });
 
   test("is the label T3 gets, and reaches clients already watching the config", async () => {

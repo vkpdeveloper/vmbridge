@@ -60,7 +60,7 @@ function fakeVm(answer: (tag: string, payload: Wire) => unknown = (tag) => ({ fr
   const backend = {
     request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
       requests.push({ tag, payload });
-      if (tag.includes("subscribe")) {
+      if (/subscribe/i.test(tag) || tag === "server.getStorageCleanupReport") {
         const push = (values: unknown[]) => handler({ _tag: "Chunk", values });
         streams.add(push);
         return () => streams.delete(push);
@@ -316,6 +316,161 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     await rpc.handle(rpcClient, request(3, "subscribeDiscoveredLocalServers", {}));
     expect(sent.at(-1)).toMatchObject({ _tag: "Chunk", requestId: 3, values: [{ servers: [] }] });
     expect(rpcClient.cancels.has("3")).toBe(true);
+    hub.close();
+  });
+});
+
+describe("client activity", () => {
+  const report = { environmentId: "bridge", clientId: "web", clientKind: "web", visible: true, focused: true, recentlyInteracted: true, observedAt: "2026-12-25T00:00:00Z" };
+
+  test("each awake VM hears that someone is looking, and at which of its own folders and threads", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm(() => {
+      throw new Error("busy");
+    });
+    const { rpc, woken } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    const scopes = [
+      { type: "provider-status" },
+      { type: "vcs-status", cwd: "/projects/p1/app1" },
+      { type: "vcs-status", cwd: "/vms/vm2/workspace/wt" },
+      { type: "vcs-status", cwd: "/projects/p3/app3" },
+      { type: "thread", threadId: "t2" },
+    ];
+    await rpc.handle(rpcClient, { _tag: "Request", id: 1, tag: "server.reportClientActivity", payload: { ...report, scopes } });
+    const { environmentId: _, ...native } = report;
+    expect(sent).toEqual([{ _tag: "Exit", requestId: 1, exit: { _tag: "Success", value: null } }]);
+    expect(vm1.requests).toEqual([{ tag: "server.reportClientActivity", payload: { ...native, scopes: [scopes[0], { type: "vcs-status", cwd: "/workspace/app1" }] } }]);
+    expect(vm2.requests[0]!.payload.scopes).toEqual([scopes[0], { type: "vcs-status", cwd: "/workspace/wt" }, scopes[4]]);
+    expect(woken).toEqual([]);
+  });
+
+  test("a device for some projects says nothing about the others", async () => {
+    const vm1 = fakeVm();
+    const { rpc } = setup({ vm1: vm1.backend });
+    const { rpcClient } = client();
+    const limited = { ...rpcClient, access: { level: "full" as const, projects: ["p2"] } };
+    const scopes = [{ type: "provider-status" }, { type: "vcs-status", cwd: "/projects/p1/app1" }, { type: "thread", threadId: "t1" }];
+    await rpc.handle(limited, { _tag: "Request", id: 1, tag: "server.reportClientActivity", payload: { ...report, scopes } });
+    expect(vm1.requests[0]!.payload.scopes).toEqual([scopes[0]]);
+  });
+});
+
+describe("storage cleanup", () => {
+  const entry = (path: string | null, outcome = "removed", reason = "Merged") => ({ kind: "worktree", outcome, reason, path, projectPath: null, threadId: null, threadTitle: null, bytes: 10, files: null });
+  const report = (finishedAt: string, entries: Wire[], bytesFreed: number) => ({
+    trigger: "manual", startedAt: "2026-12-25T00:00:00Z", finishedAt, entries, omittedCount: 1, bytesFreed,
+    counts: { removed: entries.filter(({ outcome }) => outcome === "removed").length, kept: 0, failed: 0 },
+  });
+
+  test("a run cleans the awake VMs, adds up what they did, and says which VMs it left out", async () => {
+    const vm1 = fakeVm(() => report("2026-12-25T00:00:05Z", [entry("/workspace/wt/a")], 100));
+    const vm2 = fakeVm(() => {
+      throw new Error("busy");
+    });
+    const { rpc, woken, hub } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "server.runStorageCleanup"));
+    const result = valueOf(sent, 1);
+    expect(result).toMatchObject({ trigger: "manual", finishedAt: "2026-12-25T00:00:05Z", counts: { removed: 1, kept: 1, failed: 1 }, omittedCount: 1, bytesFreed: 100 });
+    expect((result.entries as Wire[]).map(({ path, outcome, reason }) => [path, outcome, reason])).toEqual([
+      ["/vms/vm1/workspace/wt/a", "removed", "Merged"],
+      [null, "failed", "The cleanup on vm2 did not finish."],
+      [null, "kept", "vm3 is asleep, so nothing was cleaned up there. T3 on it checks every hour while it is awake."],
+    ]);
+    expect(woken).toEqual([]);
+    hub.close();
+  });
+
+  test("a run leaves out a VM whose T3 would still delete unpushed work", async () => {
+    const vm1 = fakeVm((tag) => {
+      if (tag === "server.updateSettings") throw new Error("timed out");
+      return report("2026-12-25T00:00:05Z", [entry("/workspace/wt/a")], 100);
+    });
+    const vm2 = fakeVm(() => report("2026-12-25T00:00:05Z", [entry("/workspace/wt/b")], 20));
+    const { rpc, hub } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    hub.store.updateVm("vm3", { state: "gone" });
+    const cleanup = { worktreeKeepWhen: "uncommitted-changes", worktreeOnDelete: false };
+    await hub.fleet.onConnect("vm1", { ...vm1.backend, call: async () => ({ environment: { orchestrationProtocolVersion: 2 }, settings: { storageCleanup: cleanup } }) } as never);
+    hub.nativeConfig("vm1")!.settings = { storageCleanup: { ...cleanup, worktreeOnDelete: true } };
+    const { sent, rpcClient } = client();
+    vm1.requests.length = 0;
+    await rpc.handle(rpcClient, request(1, "server.runStorageCleanup"));
+    expect(vm1.requests.map(({ tag }) => tag)).not.toContain("server.runStorageCleanup");
+    expect(valueOf(sent, 1)).toMatchObject({ counts: { removed: 1, kept: 0, failed: 1 } });
+    expect((valueOf(sent, 1).entries as Wire[]).at(-1)!.reason).toBe("vm1 did not take VM Bridge's cleanup settings, so nothing was cleaned up there.");
+    hub.close();
+  });
+
+  test("the last run shown is every awake VM's last one, and moves on with each", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const { rpc, hub } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "server.getStorageCleanupReport"));
+    vm1.push([null]);
+    vm1.push([report("2026-12-25T01:00:00Z", [entry("/workspace/wt/a")], 100)]);
+    vm2.push([report("2026-12-25T02:00:00Z", [entry("/workspace/wt/b")], 20)]);
+    const values = sent.map((frame) => (frame.values as (Wire | null)[])[0]);
+    expect(values[0]).toBeNull();
+    expect(values.at(-1)).toMatchObject({ finishedAt: "2026-12-25T02:00:00Z", bytesFreed: 120, counts: { removed: 2, kept: 0, failed: 0 } });
+    // With no VM awake, T3's page would wait for an answer for good.
+    const asleep = client();
+    await setup({}).rpc.handle(asleep.rpcClient, request(1, "server.getStorageCleanupReport"));
+    expect(asleep.sent).toEqual([{ _tag: "Chunk", requestId: 1, values: [null] }]);
+    hub.close();
+  });
+});
+
+describe("diagnostics", () => {
+  const processes = (pid: number) => ({
+    serverPid: 1, processCount: 2,
+    processes: [{ pid, startTimeMs: 5, depth: 0, command: "/usr/bin/codex app-server", name: "codex" }, { pid: pid + 1, startTimeMs: 6, depth: 1, command: "bash" }],
+  });
+  const names = (value: Wire) => (value.processes as Wire[]).map(({ name, command }) => [name, command]);
+  const vm = (pid: number) => fakeVm((tag) => (tag === "server.signalProcess" ? { pid, signaled: true } : processes(pid)));
+
+  test("the page describes the VM of the thread this device last opened, and says so", async () => {
+    const [vm1, vm2] = [vm(10), vm(20)];
+    const { rpc, hub } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    hub.store.updateVm("vm1", { lastActivityAt: 1 });
+    hub.store.updateVm("vm2", { lastActivityAt: 2 });
+    const { sent, rpcClient } = client();
+    const ask = async (id: number, tag: string, payload: Wire = {}) => {
+      await rpc.handle(rpcClient, request(id, tag, payload));
+      return valueOf(sent, id);
+    };
+    // No thread opened yet: the VM used last, and still that one when another is used while the page is open.
+    expect(names(await ask(1, "server.getProcessDiagnostics"))).toEqual([["vm2: codex", "vm2: /usr/bin/codex app-server"], [undefined, "bash"]]);
+    hub.store.updateVm("vm1", { lastActivityAt: 3 });
+    expect(names(await ask(2, "server.getProcessDiagnostics"))[0]).toEqual(["vm2: codex", "vm2: /usr/bin/codex app-server"]);
+    await rpc.handle(rpcClient, request(3, "subscribeResourceTelemetry"));
+
+    await rpc.handle(rpcClient, request(4, "orchestration.dispatchCommand", { type: "thread.visit", commandId: "v1", threadId: "t1", visitedAt: "2026-12-25T00:00:00Z" }));
+    expect(names(await ask(5, "server.getProcessDiagnostics"))[0]).toEqual(["vm1: codex", "vm1: /usr/bin/codex app-server"]);
+    // The live part of the page moves with it, rather than showing two VMs at once.
+    vm2.push([processes(20)]);
+    vm1.push([processes(10)]);
+    const live = sent.filter((frame) => frame.requestId === 3).map((frame) => names((frame.values as Wire[])[0]!)[0]);
+    expect(live).toEqual([["vm1: codex", "vm1: /usr/bin/codex app-server"]]);
+
+    await ask(6, "server.signalProcess", { pid: 10, startTimeMs: 5, signal: "SIGINT" });
+    expect(vm1.requests.at(-1)).toEqual({ tag: "server.signalProcess", payload: { pid: 10, startTimeMs: 5, signal: "SIGINT" } });
+    expect(vm2.requests.some(({ tag }) => tag === "server.signalProcess")).toBe(false);
+    hub.close();
+  });
+
+  test("wakes no VM, and never signals a process nobody was shown", async () => {
+    const vm1 = vm(10);
+    const { rpc, woken, hub } = setup({ vm1: vm1.backend });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "server.signalProcess", { pid: 10, startTimeMs: 5, signal: "SIGKILL" }));
+    expect(exitOf(sent, 1)._tag).toBe("Failure");
+    expect(vm1.requests).toEqual([]);
+    const asleep = setup({});
+    await asleep.rpc.handle(rpcClient, request(2, "server.getProcessDiagnostics"));
+    expect(JSON.stringify(exitOf(sent, 2))).toContain("No VM is awake");
+    expect([...woken, ...asleep.woken]).toEqual([]);
     hub.close();
   });
 });

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { isValidElement, useLayoutEffect, useRef, type ReactElement, type ReactNode } from "react";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -7,7 +7,8 @@ import { NavIndicator, useSlidingNav } from "./nav.tsx";
 export interface Tab<T extends string> {
   id: T;
   label: string;
-  icon: IconSvgElement;
+  /** Or a logo. */
+  icon: IconSvgElement | ReactElement;
   /** Shows a small dot, for something that still needs doing. */
   attention?: boolean;
 }
@@ -25,20 +26,25 @@ export function Page<T extends string>({
   title: string;
   /** Shown beside the title, for state that applies to every tab. */
   actions?: ReactNode;
-  tabs?: Tab<T>[];
+  tabs?: readonly Tab<T>[];
   tab?: T;
   onTab?: (tab: T) => void;
   /** Use the full width, for reports with charts and tables side by side. */
   wide?: boolean;
   children: ReactNode;
 }) {
+  const scroller = useRef<HTMLDivElement>(null);
+  // A keyboard jump can change tabs while the old one is scrolled far below its heading.
+  useLayoutEffect(() => {
+    if (scroller.current) scroller.current.scrollTop = 0;
+  }, [tab]);
   return (
     <div className="flex h-full flex-col">
       <header className="flex shrink-0 items-center justify-between gap-3 border-b px-5 py-6 sm:px-10 sm:py-8">
         <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
         {actions}
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
         <div className="flex flex-col gap-6 px-5 py-6 sm:px-10 sm:py-8 md:flex-row md:gap-12">
           {tabs && <Tabs tabs={tabs} tab={tab} onTab={onTab} />}
           {/* A new tab's sections come in one after the other. */}
@@ -51,7 +57,7 @@ export function Page<T extends string>({
   );
 }
 
-function Tabs<T extends string>({ tabs, tab, onTab }: { tabs: Tab<T>[]; tab?: T; onTab?: (tab: T) => void }) {
+function Tabs<T extends string>({ tabs, tab, onTab }: { tabs: readonly Tab<T>[]; tab?: T; onTab?: (tab: T) => void }) {
   const { hover, current, navProps, itemProps } = useSlidingNav(tab);
   // On phones the tabs wrap instead of scrolling sideways: a scrolling row has no visible scrollbar there, so the last tabs looked cut off.
   return (
@@ -71,7 +77,11 @@ function Tabs<T extends string>({ tabs, tab, onTab }: { tabs: Tab<T>[]; tab?: T;
             entry.id === tab && "text-foreground",
           )}
         >
-          <HugeiconsIcon icon={entry.icon} className={cn("size-5 transition-colors max-md:hidden", entry.id === tab && "text-primary")} strokeWidth={1.75} />
+          {isValidElement(entry.icon) ? (
+            <span className="max-md:hidden">{entry.icon}</span>
+          ) : (
+            <HugeiconsIcon icon={entry.icon} className={cn("size-5 transition-colors max-md:hidden", entry.id === tab && "text-primary")} strokeWidth={1.75} />
+          )}
           {entry.label}
           {entry.attention && <span className="size-1.5 rounded-full bg-warning" />}
         </Button>

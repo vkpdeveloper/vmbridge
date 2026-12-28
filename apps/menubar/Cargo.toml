@@ -9,7 +9,9 @@ publish = false
 [dependencies]
 libc = "0.2"
 rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", default-features = false }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
+rune-objc = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", features = ["app-kit", "foundation"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "3"

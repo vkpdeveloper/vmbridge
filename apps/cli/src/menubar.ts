@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { childEnv, compiled, version } from "@vmbridge/server";
+import { childEnv, compiled, isNewer, latestVersion, version } from "@vmbridge/server";
 import { stopProcess } from "./process.ts";
 import { downloadRelease } from "./release.ts";
 
@@ -9,6 +9,8 @@ import { downloadRelease } from "./release.ts";
 const releaseFile = "vmbridge-menubar-darwin.zip";
 const appName = "VM Bridge.app";
 const installedApp = () => join(homedir(), "Applications", appName);
+/** Where the app finds the program that installed it, to update itself with. bundle.sh removes it for an app it builds. */
+const programFile = () => join(homedir(), "Library", "Application Support", "dev.vmbridge.menubar", "program");
 
 function run(command: string[]) {
   const result = Bun.spawnSync(command, { env: childEnv() });
@@ -51,6 +53,8 @@ async function installApp(zipped: Uint8Array) {
     writeFileSync(zip, zipped);
     run(["ditto", "-x", "-k", zip, work]);
     const next = join(work, appName);
+    mkdirSync(dirname(programFile()), { recursive: true });
+    writeFileSync(programFile(), process.execPath);
     const source = sourceOf(next);
     if (source && source === sourceOf(app)) return { changed: false, wasRunning: false };
 
@@ -71,26 +75,54 @@ async function installApp(zipped: Uint8Array) {
   }
 }
 
-/** `vmbridge menubar`: installs the app from the release this VM Bridge came from, and opens it. */
-export async function menubar() {
+/** Installs the app from the release this VM Bridge came from, and opens it. */
+async function installAndOpen() {
+  const { changed } = await installApp(await downloadRelease(version, releaseFile));
+  if (!openApp()) throw new Error(notOpened);
+  return changed;
+}
+
+/** For the dashboard's Install button. Undefined where the app can't be installed from a release. */
+export const menubarInstall =
+  process.platform === "darwin" && compiled
+    ? {
+        installed: () => existsSync(installedApp()),
+        install: async () => void (await installAndOpen()),
+      }
+    : undefined;
+
+/**
+ * `vmbridge menubar`. The app runs it with `--update` and the release of a VM Bridge it follows on another machine. That
+ * can be newer than the `vmbridge` here, so this takes the latest app, and does not open one that is up to date.
+ */
+export async function menubar({ update }: { update: string | undefined }) {
   if (process.platform !== "darwin") throw new Error("The menu bar app runs on macOS only.");
   if (!compiled) {
     return console.log(`VM Bridge ${version} runs from source here (with Bun). Build the app from it with \`apps/menubar/bundle.sh --install\`.`);
   }
+  if (update) {
+    if (!existsSync(installedApp())) throw new Error("The menu bar app is not installed. Install it with `vmbridge menubar`.");
+    const latest = await latestVersion();
+    // One on Cloudflare can run a release a few minutes before it is out.
+    if (isNewer(update, latest)) throw new Error(`VM Bridge ${update} is not out yet.`);
+    return replaceApp(latest);
+  }
   console.log("Downloading the menu bar app...");
-  const { changed } = await installApp(await downloadRelease(version, releaseFile));
-  if (!openApp()) throw new Error(notOpened);
-  if (!changed) return console.log("The menu bar app was up to date already.");
+  if (!(await installAndOpen())) return console.log("The menu bar app was up to date already.");
   console.log("VM Bridge is in your menu bar. `vmbridge update` keeps it up to date.");
+}
+
+async function replaceApp(release: string) {
+  const { changed, wasRunning } = await installApp(await downloadRelease(release, releaseFile));
+  if (changed) console.log("Updated the menu bar app.");
+  if (wasRunning && !openApp()) console.log(notOpened);
 }
 
 /** Updates the app where it is installed. VM Bridge itself is updated by now, so a failure here is only told. */
 export async function updateMenubar(release: string) {
   if (process.platform !== "darwin" || !existsSync(installedApp())) return;
   try {
-    const { changed, wasRunning } = await installApp(await downloadRelease(release, releaseFile));
-    if (changed) console.log("Updated the menu bar app.");
-    if (wasRunning && !openApp()) console.log(notOpened);
+    await replaceApp(release);
   } catch (error) {
     console.log(`The menu bar app was not updated. ${error instanceof Error ? error.message : String(error)}`);
     console.log("Try again with `vmbridge menubar`.");

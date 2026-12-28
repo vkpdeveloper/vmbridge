@@ -11,7 +11,7 @@ import type { DocsGroup } from "@/components/DocsNav";
 import { DocsAside, DocsContents, DocsSection, sectionNumbers } from "@/components/DocsPage";
 import { Topology } from "@/components/Topology";
 import { copy } from "@/lib/copy";
-import { agent37PricingUrl, commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
+import { agent37PricingUrl, commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providerList, providers, vmLatency } from "@/lib/data";
 import { agentPrompt } from "@/lib/prompt";
 import { openGraph, site } from "@/lib/site";
 import { cloudflareButton, innerPad, primaryButton, railShell, railwayButton, secondaryButton } from "@/lib/styles";
@@ -40,6 +40,7 @@ const groups: DocsGroup[] = [
       { id: "pair", title: "Pair T3 Code" },
       { id: "notifications", title: "Notifications" },
       { id: "opencode", title: copy.opencode.title },
+      { id: "capy", title: "Use with Capy" },
       { id: "terminal", title: "VMs from a terminal" },
       { id: "exec", title: "Run a command on a VM" },
     ],
@@ -62,6 +63,7 @@ const groups: DocsGroup[] = [
       { id: "env", title: "Environment variables" },
       { id: "skills", title: "Skills" },
       { id: "instructions", title: "Instructions" },
+      { id: "mcp", title: "MCP servers" },
     ],
   },
   {
@@ -142,25 +144,26 @@ export default function Docs() {
                 items={[
                   "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
                   "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
-                  "Several providers at once: Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead and ComputeSDK. Pick one per repository, or let new VMs use the default.",
+                  `Use several providers at once. VM Bridge supports ${providerList}. Pick one per repository, or let new VMs use the default.`,
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
+                  "Capy threads can run here too, each in a VM of its own.",
                 ]}
               />
             </Section>
 
             <Section id="install" title="Install">
               <p>
-                VM Bridge runs on macOS and Linux. You need an account with one of the supported providers (we recommend{" "}
+                VM Bridge runs on macOS and Linux. You need an account with one of the supported providers. We recommend{" "}
                 <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
                   Instabox
                 </a>
-                , and{" "}
+                . ComputeSDK gives you one balance across 34 providers,{" "}
                 <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
                   Agent37
                 </a>{" "}
-                is the cheapest), and T3 Code on the devices you want to
+                is the cheapest, and Boat runs VMs in the environment you choose. You also need T3 Code on the devices you want to
                 pair, or OpenCode 2 on the computers you run <Code>vb opencode</Code> from. One command installs the server, the dashboard and the
                 command line, as one file in <Code>~/.local/bin</Code> with <Code>vb</Code> as a short name:
               </p>
@@ -168,6 +171,12 @@ export default function Docs() {
               <p>
                 Then run <Code>vmbridge</Code> and open the setup link it prints. To update later, run <Code>vmbridge update</Code>. It
                 only installs programs that GitHub confirms were built by VM Bridge&apos;s own release workflow.
+              </p>
+              <p>
+                VM Bridge notifies you about a new release. When it runs as a background service it also installs the release itself, once no
+                command or terminal is running, and the menu bar app updates with it. It does not while its public address is a random
+                trycloudflare.com one, which a restart changes. Turn automatic updates off, or update by hand, under{" "}
+                <strong>Settings</strong>, <strong>Updates</strong>. On a Mac, you can install the menu bar app there too.
               </p>
               <p>
                 If the new version does not start within about a minute, the version before comes back with its data, and the update says why. The
@@ -283,7 +292,8 @@ bun run compile        # dist/vmbridge
             <Section id="pair" title="Pair T3 Code">
               <p>
                 The last step of onboarding shows a pairing link and its QR code. For more devices, name each one under{" "}
-                <strong>Settings</strong>, <strong>Devices</strong> and create a link. In T3 Code, add a remote environment and paste the link.
+                <strong>Settings</strong>, <strong>Devices</strong> and create a link. Press <strong>Connect</strong> to open T3 Code
+                on the same computer and pair it. On another device, scan the QR code, or add a remote environment in T3 Code and paste the link.
               </p>
               <List
                 items={[
@@ -336,6 +346,25 @@ bun run compile        # dist/vmbridge
               <p>{copy.opencode.terminal}</p>
               <Command text={copy.opencode.command} />
               <List items={[...copy.opencode.notes]} />
+            </Section>
+
+            <Section id="capy" title="Use with Capy">
+              <p>
+                <a href="https://capy.ai" className="text-foreground underline underline-offset-4">
+                  Capy
+                </a>{" "}
+                can run its cloud threads in VMs at your own Instabox, Agent37, boxd or Daytona account. Each thread gets a VM of its own, and Capy
+                puts it to sleep, wakes it and deletes it.
+              </p>
+              <p>
+                Add a dock in Capy and copy its token. Then paste it in the dashboard, under <strong>Accounts</strong>, <strong>Capy</strong>.
+              </p>
+              <p>
+                <Link href="/docs/capy" className="text-foreground underline underline-offset-4">
+                  The Capy guide
+                </Link>{" "}
+                has each step, how sleep works and the limits of each provider.
+              </p>
             </Section>
 
             <Section id="terminal" title="VMs from a terminal">
@@ -469,9 +498,9 @@ bun run compile        # dist/vmbridge
                   "A thread's worktree, branch and unpushed changes live on its VM, so a thread stays there unless you move the whole VM. A new thread from a branch only one VM has starts on that VM.",
                   "Give a repository another provider or size under Settings, and its new threads go to a VM like that. Older threads and automations stay on the VM they are on.",
                   "A repository with a setup script gets VMs of its own, and shares one only when no VM can be added.",
-                  "Turn on Keep separate for a repository you do not trust. Its new threads get a new VM that no other repository ever joins, without your GitHub token or environment variables, and with one agent sign-in. You can allow the token or every sign-in. If no VM can be added, its threads fail instead of sharing one. Its VMs cannot be linked to others.",
+                  "Turn on Keep separate for a repository you do not trust. Its new threads get a new VM that no other repository ever joins, without your GitHub token, environment variables or MCP servers, and with one agent sign-in. You can allow the token or every sign-in. If no VM can be added, its threads fail instead of sharing one. Its VMs cannot be linked to others.",
                   "Turn on New VM for each thread for a repository whose threads must not share ports, databases or tools. VM Bridge deletes a thread's VM, with its conversation, once the thread is archived and the VM itself confirms that every commit is pushed and no file is left uncommitted. In doubt it keeps the VM and its card says why. Files Git ignores do not count and go with the VM. OpenCode worktrees, automations and threads in the project's own folder share the repository's VM.",
-                  "Limit internet access lets a repository's new VMs reach only GitHub, npm, PyPI, system packages, the agents' own services and the hosts you add. It works on E2B, Superserve and boxd (not when VM Bridge runs on Cloudflare), and VM Bridge asks the provider on every wake whether the limit still holds. It narrows what a tricked agent can send away but does not close it, since GitHub can also receive data. A missing host can make an install fail.",
+                  "Limit internet access lets a repository's new VMs reach only GitHub, npm, PyPI, system packages, the agents' own services and the hosts you add. It works on E2B, Superserve and boxd (not when VM Bridge runs on Cloudflare), and VM Bridge asks the provider on every wake whether the limit still holds. Those VMs get no MCP servers. It narrows what a tricked agent can send away but does not close it, since GitHub can also receive data. A missing host can make an install fail.",
                   "Give a repository environment variables of its own, and only its VMs get them, on top of the ones every VM gets. Its new threads then go to VMs no other repository uses.",
                   "Deleting a VM on the dashboard names every repository on it first.",
                 ]}
@@ -493,7 +522,7 @@ npm install -g --prefix ~/.local vercel`}</Block>
               </p>
               <List
                 items={[
-                  "On providers with snapshots, VM Bridge runs the script once, clones the repository, installs its packages, saves the result, and starts the repository's new VMs from it. A new VM then only fetches newer commits. A snapshot over a week old is made again when the repository next needs a VM. On providers without them, such as Vast.ai and AWS, it runs once on each new VM, before the first thread starts.",
+                  "On providers with snapshots, VM Bridge runs the script once, clones the repository, installs its packages, saves the result, and starts the repository's new VMs from it. A new VM then only fetches newer commits. A snapshot over a week old is made again when the repository next needs a VM. On providers without them, such as Vast.ai, it runs once on each new VM, before the first thread starts.",
                   "It runs before the repository is cloned, so it cannot use its files, and it is not given your sign-ins or environment variables. Leave passwords and keys out of it.",
                   "Packages are installed when the repository has a bun, pnpm, Yarn or npm lockfile in its root and the VM has that package manager, so install bun, pnpm or Yarn in the script. They are left out when the lockfile has changed since. For those, for worktrees and for other languages, use a project script in T3 Code.",
                   "The snapshot holds the repository's code but not your GitHub token, and only this repository's VMs start from it. It is kept in your account at the provider, where members of the same organization may be able to use it.",
@@ -522,6 +551,12 @@ npm install -g --prefix ~/.local vercel`}</Block>
                 T3 Code&apos;s webhook automations work at VM Bridge&apos;s address, also while their VM sleeps: VM Bridge answers the sender, wakes the
                 VM and passes the request on. The sender has to reach that address, so GitHub needs a public one that stays the same, such as a{" "}
                 <a href="#cloudflare">Cloudflare Tunnel</a> on your own domain.
+              </p>
+              <p>
+                A working run of T3 Code&apos;s Workflows keeps its VM awake, until nothing in the run has changed for 6 hours. A VM with a schedule
+                sleeps in between and wakes shortly before the next run, so one with a schedule every few minutes hardly sleeps. For new issues and
+                pull requests, and for an agent on a linked machine, a sleeping VM wakes once an hour to look, and once a day for a run that has
+                waited over a week. It does not look once the month&apos;s budget is used up.
               </p>
               <Table
                 head={["Provider", "Sleep", "Wake", "Measured wake"]}
@@ -569,20 +604,34 @@ npm install -g --prefix ~/.local vercel`}</Block>
               <List
                 items={[
                   <>
+                    <strong>Instabox</strong> is the one we recommend. New VMs use T3OS by default. Choose another template in Accounts. Capy keeps the Instabox default.
+                  </>,
+                  <>
+                    <strong>ComputeSDK</strong> reaches 34 providers with one key and one balance. Under ComputeSDK options in Accounts, pick
+                    the ones you want or leave the choice to ComputeSDK, and set the region, the disk, how VMs sleep and how long one may
+                    run. By default a sleeping VM is saved as files: your repositories and home folder, but not packages installed
+                    with apt. On Blaxel and Vercel, only your repositories are saved.
+                  </>,
+                  <>
+                    <strong>Agent37</strong> is the cheapest, with the lowest hourly price at every size it offers (
+                    <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
+                      pricing
+                    </a>
+                    ). It saves memory when a VM sleeps, so T3 keeps running through a wake. Its preview address carries your
+                    API key in a header that Agent37 removes before the request reaches the VM.
+                  </>,
+                  <>
+                    <strong>Boat</strong> VMs start in the Boat environment you choose.
+                  </>,
+                  <>
                     <strong>boxd</strong> wakes a sleeping VM on any request to it, so VM Bridge closes its connection before it puts one to sleep.
                   </>,
                   <>
                     <strong>Daytona</strong> uses container sandboxes, which stop rather than pause. Files stay, and T3 starts fresh on wake.
                   </>,
                   <>
-                    <strong>Boat</strong> VMs start in the Boat environment you choose.
-                  </>,
-                  <>
                     <strong>Railway</strong> has no pause. Sleep saves a checkpoint and removes the VM. Wake creates a new VM from it. Railway needs
                     an account or workspace API token and an environment ID.
-                  </>,
-                  <>
-                    <strong>Instabox</strong> is the one we recommend. It uses the agent-browser template.
                   </>,
                   <>
                     <strong>E2B</strong> fixes CPU and memory per template. VM Bridge builds one template per size in your account the first time
@@ -592,14 +641,6 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     <strong>Vast.ai</strong> rents one NVIDIA GPU per VM from independent hosts, the cheapest verified on-demand machine that fits the size.
                     Sleep stops the VM and you pay only for its disk. A sleeping VM wakes only if its host&apos;s GPU is still free. VM Bridge reaches
                     it over SSH, so it needs the <Code>ssh</Code> command and does not run on Cloudflare Workers.
-                  </>,
-                  <>
-                    <strong>Agent37</strong> is the cheapest, with the lowest hourly price at every size it offers (
-                    <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
-                      pricing
-                    </a>
-                    ). It saves memory when a VM sleeps, so T3 keeps running through a wake. Its preview address carries your
-                    API key in a header that Agent37 removes before the request reaches the VM.
                   </>,
                   <>
                     <strong>microsandbox</strong> runs microVMs on Shared or Performance compute with configurable NVMe root disks and disk snapshots.
@@ -612,10 +653,18 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     command history.
                   </>,
                   <>
-                    <strong>ComputeSDK</strong> reaches 34 providers with one key and one balance. Under ComputeSDK options in Accounts, pick
-                    the ones you want or leave the choice to ComputeSDK, and set the region, the disk, how VMs sleep and how long one may
-                    run. By default a sleeping VM is saved as files: your repositories and home folder, but not packages installed
-                    with apt. On Blaxel and Vercel, only your repositories are saved.
+                    <strong>AWS</strong> runs VMs on EC2 spot instances in your own account, in one region. Accounts has a command for AWS
+                    CloudShell that makes a key with only the permissions VM Bridge needs. VM Bridge picks the machine for each repository: 2 vCPU
+                    and 8 GB at first, later as much memory as it was seen to need, and a bigger one if it runs out. It takes the cheapest
+                    type AWS seldom takes back. New AWS accounts can run 5 vCPUs at once, which is two VMs of the usual size, and Accounts can ask AWS for more. Asleep, a VM pays for its disk,
+                    and after 24 hours only for a saved image of it. When AWS says it may take a machine back, VM Bridge moves the VM to another
+                    once its agents finish their turn. When AWS takes one back, VM Bridge keeps trying to start it, and after 5 minutes starts
+                    the VM on another one with its files. It needs the{" "}
+                    <Code>ssh</Code> command and does not run on Cloudflare Workers. The{" "}
+                    <a href={`${github}/blob/main/docs/PROVIDERS.md#aws`} className="text-foreground underline underline-offset-4">
+                      permissions its key needs
+                    </a>{" "}
+                    are on GitHub.
                   </>,
                   <>
                     <strong>Docker</strong> (experimental) runs VMs as containers on the computer VM Bridge runs on, with no account. Start VM Bridge with{" "}
@@ -675,6 +724,7 @@ npm install -g --prefix ~/.local vercel`}</Block>
                 head={["Sign-in", "Set on the VM as"]}
                 rows={[
                   ["Codex, signed in with ChatGPT", "auth.json in a private CODEX_HOME"],
+                  ["Codex API key", "auth.json, with the base URL passed to Codex"],
                   ["Claude account", <Code key="c">CLAUDE_CODE_OAUTH_TOKEN</Code>],
                   ["Claude auth token", <Code key="a">ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL</Code>],
                   ["OpenCode API key", <Code key="o">OPENCODE_API_KEY</Code>],
@@ -815,6 +865,28 @@ npm install -g --prefix ~/.local vercel`}</Block>
                 Only files that exist here are copied, so an agent without one gets none. Switching a file off, or deleting it here, takes it off
                 the VMs. VM Bridge only replaces or removes a file it wrote: a file a VM already had, or one edited on the VM, is left alone. The
                 files stay in memory on this machine and are never logged.
+              </p>
+            </Section>
+
+            <Section id="mcp" title="MCP servers">
+              <p>
+                Under <strong>Accounts</strong>, <strong>MCP servers</strong>, add the servers your agents should have. The page lists those set up
+                on this machine for Claude Code, Claude Desktop, Codex, OpenCode, Cursor and VS Code, and <strong>Add server</strong> takes any
+                other by its address or command.
+              </p>
+              <List
+                items={[
+                  "VM Bridge connects to each server itself and passes your agents' requests on. Its key or sign-in stays, encrypted, with VM Bridge and never goes to a VM.",
+                  "Adding a server copies its settings and keys, so later changes to them on this machine do not follow. Remove it and add it again.",
+                  "A server with a browser sign-in shows Sign in once. VM Bridge keeps that sign-in fresh for every VM. A sign-in in Claude Code or Codex here is separate and stays as it is.",
+                  "Services only send your browser back to an HTTPS address or to localhost, so open the dashboard at one of those to sign in.",
+                  "A server with a command runs on this machine, not on the VM, and agents on every VM can use it. Add only what you would let them do here.",
+                  "Agents see a new server in their next session. While VM Bridge is off, they cannot reach any.",
+                ]}
+              />
+              <p>
+                It works for Claude Code, Codex, OpenCode, Pi, Grok Build and Droid, in T3 Code and in a terminal. A server you set up on a VM under the same
+                name is left alone. In Codex, their names start with <Code>vb-</Code>, so they never mix with a repository&apos;s own.
               </p>
             </Section>
 

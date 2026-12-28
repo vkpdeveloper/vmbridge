@@ -95,6 +95,15 @@ impl Saved {
         self.set("notifications", &on);
     }
 
+    /// The latest VM Bridge on another machine this app was brought up to date with.
+    pub fn up_to_date_with(&self) -> Option<String> {
+        self.0.get("up_to_date_with")
+    }
+
+    pub fn set_up_to_date_with(&mut self, version: &str) {
+        self.set("up_to_date_with", version);
+    }
+
     fn set<T: rune::prefs::ToPrefsValue + ?Sized>(&mut self, key: &str, value: &T) {
         if let Err(error) = self.0.set(key, value) {
             eprintln!("vmbridge: could not save {key}: {error:?}");

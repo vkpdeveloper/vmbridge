@@ -173,6 +173,11 @@ describe("message search reaches sleeping VMs from their saved threads", () => {
     store.saveProjection("s25", "vm2", null, "saved again", projection("s25", [["user", "roll back"]]));
     await rpc.handle(rpcClient, request(2, "orchestration.searchThreads", { query: "roll back" }));
     expect(matchesOf(sent, 2).map((match) => match.threadId)).toEqual(["s25"]);
+
+    // A later device snapshot can arrive without another shell update.
+    hub.cacheProjection("s25", "vm2", projection("s25", [["user", "publish"]]));
+    await rpc.handle(rpcClient, request(3, "orchestration.searchThreads", { query: "publish" }));
+    expect(matchesOf(sent, 3).map((match) => match.threadId)).toEqual(["s25"]);
     hub.close();
   });
 

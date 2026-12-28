@@ -1,6 +1,6 @@
 import { newToken } from "../auth/tokens.ts";
-import { maxUploadBytes } from "../gateway/attachments.ts";
-import { previewTunnelPath } from "../gateway/preview.ts";
+import { maxUploadBytes } from "./attachments.ts";
+import { previewTunnelPath } from "./preview.ts";
 import type { Box } from "../providers/types.ts";
 import type { Backend } from "../vm/backend.ts";
 import { bundleChunkBytes, bundleType, isBundleUpload, peerProgram, peerRequestBytes } from "../vm/peer-agent.ts";

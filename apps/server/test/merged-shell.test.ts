@@ -218,7 +218,7 @@ describe("the merged shell", () => {
     for (const { state } of [current, older]) expect(state()).toEqual(shown(hub.shell()));
   });
 
-  test("a burst of changes is sent at once, then twice a second at most, and always ends on the latest", async () => {
+  test("a burst of changes is sent at once, then once per pause at most, and always ends on the latest", async () => {
     const context = setup();
     const { hub, connect, report } = context;
     await connect("env-a");

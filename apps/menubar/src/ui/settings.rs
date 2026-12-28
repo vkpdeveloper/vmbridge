@@ -3,7 +3,7 @@ use rune_notify::Permission;
 use serde_json::json;
 
 use super::icons;
-use super::kit::{self, BODY, Look, NUMBERS, SMALL, button, field, glyph, icon_button, say, setting, switch};
+use super::kit::{self, BODY, Look, NUMBERS, SMALL, button, field, glyph, icon_button, say, setting, toggle};
 use super::moves;
 use crate::format::{money, percent};
 use crate::model::{Budget, BudgetLevel, Overview};
@@ -19,7 +19,7 @@ pub fn view(state: &State, overview: &Overview) -> El {
         .child(kit::section("VMs", None, vms(state, overview)))
         .child(kit::section("Budget", None, budget(state, &overview.budget)))
         .child(kit::section("This app", None, app(state)))
-        .child(kit::section("VM Bridge", None, bridge(state, overview)))
+        .child(kit::section("VM Bridge", None, bridge(state, overview)).key("vm-bridge"))
 }
 
 fn vms(state: &State, overview: &Overview) -> El {
@@ -48,6 +48,7 @@ fn vms(state: &State, overview: &Overview) -> El {
             .fill(kit::input_line().alpha(0.3))
             .border(1.0, kit::input_line())
             .focusable(true)
+            .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
             .cursor(Cursor::Pointer)
             .hover_fill(kit::input_line().alpha(0.5))
             .on_press(|state: &mut State| state.menu = Some(Menu::DefaultProvider))
@@ -106,10 +107,9 @@ fn budget(state: &State, budget: &Budget) -> El {
     let stop = budget.stop_at_limit;
     let mut lines = vec![top];
     if budget.monthly_usd.is_some() {
-        let pause = switch("budget-stop", "Pause at the budget", stop, move |state, _| {
+        lines.push(toggle("budget-stop", "Pause new VMs and wakes at the budget", None, stop, move |state, _| {
             state.call(Call::put("/budget", json!({ "stopAtLimit": !stop })))
-        });
-        lines.push(setting("Pause new VMs and wakes at the budget", None, pause));
+        }));
     }
     kit::rows(lines)
 }
@@ -118,12 +118,8 @@ fn app(state: &State) -> El {
     let on = state.saved.notifications();
     let blocked = (on && state.permission == Permission::Denied).then(|| "Blocked in System Settings".into());
     kit::rows([
-        setting("Notifications", blocked, switch("notifications", "Notifications", on, move |state, _| state.set_notifications(!on))),
-        setting(
-            "Open at login",
-            None,
-            switch("login-item", "Open at login", state.opens_at_login, |state, _| state.set_opens_at_login(!state.opens_at_login)),
-        ),
+        toggle("notifications", "Notifications", blocked, on, move |state, _| state.set_notifications(!on)),
+        toggle("login-item", "Open at login", None, state.opens_at_login, |state, _| state.set_opens_at_login(!state.opens_at_login)),
     ])
 }
 
@@ -157,6 +153,15 @@ fn bridge(state: &State, overview: &Overview) -> El {
             _ => (update.how == "command").then(command),
         };
         lines.push(kit::entry(title, detail, control));
+    } else {
+        let check = button("update-check", "Check", None, Look::Outline, !state.busy(), |state: &mut State| state.check_for_updates());
+        lines.push(setting("Check for updates", None, check));
+    }
+    if let Some(on) = overview.settings.auto_update {
+        let waits = overview.bridge.temporary_address.then(|| "Waits, as a restart changes your address".to_owned());
+        lines.push(toggle("auto-update", "Update automatically", waits, on, move |state, _| {
+            state.call(Call::put("/settings", json!({ "autoUpdate": !on })))
+        }));
     }
     let buttons = row()
         .padding(12.0)

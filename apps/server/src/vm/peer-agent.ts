@@ -51,7 +51,7 @@ const server = net.createServer(socket => {
   }
   async function receive(req, res) {
     if (pending.size >= 64 || req.headers.host !== host + ":" + port || req.headers.origin !== undefined ||
-        !/^\/(?![\/\\])/.test(req.url) || !["GET", "POST"].includes(req.method)) return res.writeHead(403).end();
+        !/^\/(?![\/\\])/.test(req.url) || !["GET", "POST", "DELETE"].includes(req.method)) return res.writeHead(403).end();
     const upload = isUpload(req.method, req.url, req.headers["content-type"]);
     const max = upload ? ${maxUploadBytes} : limit;
     if (Number(req.headers["content-length"]) > max) return res.writeHead(413).end();
@@ -59,7 +59,7 @@ const server = net.createServer(socket => {
     pending.set(id, res);
     res.on("close", () => { if (pending.delete(id)) send({ id, cancel: true }); });
     const start = { id, path: req.url, method: req.method,
-      headers: headers(req.headers, upload ? ["content-type"] : ${JSON.stringify(requestHeaders)}) };
+      headers: headers(req.headers, upload ? ["content-type"] : [...${JSON.stringify(requestHeaders)}, ...Object.keys(req.headers).filter(name => name.startsWith("mcp-"))]) };
     if (upload) send({ ...start, upload: true });
     const chunks = [];
     let size = 0;

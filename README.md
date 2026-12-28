@@ -16,8 +16,9 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 
 ## Features
 
-- Works with Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle,
-  Superserve, Vast.ai, microsandbox, Cubicle, bead and ComputeSDK (one key for 34 more), several at once.
+- Works with Instabox (recommended), ComputeSDK (one key for 34 providers), Agent37 (cheapest), Boat,
+  boxd, Daytona, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead and AWS (spot instances).
+  You can use several at once.
 - Your agents, on any cloud, and you can leave whenever you like: move a VM to another provider with its
   threads, repositories and unpushed files.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
@@ -25,8 +26,10 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 - Add a `vb-init.sh` to a repository and its new VMs start with the tools it installs, the code and its packages.
 - VM Bridge can [pick each VM's provider and size](docs/PROVIDERS.md#pick-the-vm-for-me) by price, speed and what the
   project needs. Off until you turn it on in Settings.
+- [Capy](docs/capy.md) threads can run in VMs at your own Instabox, Daytona, boxd or Agent37 account.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
+- Agents on every VM use your MCP servers through VM Bridge, which keeps their keys and sign-ins.
 - Monthly spending budget with a warning at 80%.
 - A message on your phone or in Slack when a thread needs you, finishes or fails.
 - Provider keys, sign-ins and saved conversations are encrypted in the database. That protects a copy of the
@@ -47,6 +50,10 @@ update: it only installs programs that GitHub confirms were built by this reposi
 from `main`. If the new version does not start, the version before comes back with its data. Before
 switching back to an older release, [clear and verify managed agent sign-ins on every VM](docs/agent-rollback.md).
 
+VM Bridge notifies you about a new release. When it runs as a background service it also installs the release
+itself, once no command or terminal is running. It does not while its public address is a random trycloudflare.com
+one, which a restart changes. Turn automatic updates off, or update by hand, under **Settings**, **Updates**.
+
 Or run it on Cloudflare with no machine of your own:
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vkpdeveloper/vmbridge)
@@ -63,9 +70,10 @@ See [docs/railway.md](docs/railway.md).
 
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
-3. Scan the last step's QR code with T3 Code, or paste its link there as a remote environment. For
-   OpenCode, Codex, Claude Code, Pi, Grok Build or Droid in your terminal, run `vb opencode`, `vb codex`,
-   `vb claude`, `vb pi`, `vb grok` or `vb droid` in a repository instead.
+3. Press **Connect** to pair T3 Code on the same computer. On another device, scan the QR code with T3 Code, or
+   paste the link there as a remote environment. For OpenCode, Codex, Claude Code, Pi, Grok Build or Droid in
+   your terminal, run `vb opencode`, `vb codex`, `vb claude`, `vb pi`, `vb grok` or `vb droid` in a repository
+   instead.
 
 Pair more devices under **Settings**, **Devices**.
 
@@ -108,7 +116,8 @@ vmbridge login <pairing link>                     Sign this terminal in to anoth
 
 `vb codex`, `vb claude`, `vb pi`, `vb grok` and `vb droid` take your settings along, such as the model and effort.
 `vb codex`, `vb claude` and `vb droid` also take your permission mode, and `vb pi`, `vb grok` and `vb droid` your theme.
-Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
+Your own environment variables, hooks, plugins and permission rules stay on your computer. So do your MCP servers, except
+those you add under **Accounts**, **MCP servers**.
 Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM, so
 open only repositories you trust.
 All of them go on working on the VM when your laptop closes.
@@ -160,10 +169,9 @@ Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 encryption key that opens them, so keep it private. There is no restore command yet: VM Bridge deletes VMs
 it does not know, so one started from an old backup would delete the VMs made since.
 
-Three providers are experimental. Each shows under **Accounts** only when VM Bridge starts with its flag (on `run` or
+Two providers are experimental. Each shows under **Accounts** only when VM Bridge starts with its flag (on `run` or
 `service install`) or with its variable set to `1`:
 
-- AWS, on EC2 instances you already have: `--enable-aws-provider`, `VMBRIDGE_ENABLE_AWS_PROVIDER`
 - Docker, on the computer VM Bridge runs on: `--enable-docker-provider`, `VMBRIDGE_ENABLE_DOCKER_PROVIDER`
 - Your own Linux machines, over SSH: `--enable-ssh-provider`, `VMBRIDGE_ENABLE_SSH_PROVIDER`
 
@@ -178,10 +186,12 @@ session needs you or a VM has trouble.
 vmbridge menubar
 ```
 
-This puts the app in `~/Applications` and opens it, and `vmbridge update` keeps it up to date. It finds the VM Bridge
-running on the same Mac, and connects to deployments on Cloudflare, Railway or another machine by their address. It
-asks for the dashboard password once and keeps it in the Keychain until you sign out. After an update that changes the
-app, macOS asks whether it may still read that password. Allow it, or type the password in the app again.
+This puts the app in `~/Applications` and opens it. You can also install it from the dashboard, under **Settings**,
+**Updates**. The app updates together with VM Bridge.
+
+It finds the VM Bridge running on the same Mac, and connects to deployments on Cloudflare, Railway or another machine by
+their address. It asks for the dashboard password once and keeps it in the Keychain until you sign out. After an update
+that changes the app, macOS asks whether it may still read that password. Allow it, or type the password in the app again.
 
 While the app is signed in to the VM Bridge on the same Mac, notifications come from the app, and turning them off in
 its settings turns them off. When it is closed, signed out or not allowed to notify, VM Bridge shows them itself.
@@ -221,6 +231,7 @@ scheduled OpenCode automations when the budget allows. Active event triggers kee
 - [Docs](https://vmbridge.ordinity.com/docs): shared VMs, sleep, skills, addresses, encryption and
   more
 - [docs/PROVIDERS.md](docs/PROVIDERS.md): sizes and notes for each provider
+- [docs/capy.md](docs/capy.md): running Capy threads on your provider
 - [docs/cloudflare.md](docs/cloudflare.md): running on Cloudflare Workers
 - [docs/railway.md](docs/railway.md): running on Railway
 - [docs/T3-COMPATIBILITY.md](docs/T3-COMPATIBILITY.md): which T3 Code methods and routes VM Bridge supports

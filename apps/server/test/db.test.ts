@@ -8,7 +8,7 @@ import { BunSql, compactDatabase, compactEveryMs, openDatabase } from "../src/bu
 import { Clients } from "../src/auth/clients.ts";
 import { migrate, migrations } from "../src/db.ts";
 import { analyticsReport } from "../src/analytics.ts";
-import { defaultIdleMinutes } from "../src/providers/index.ts";
+import { defaultIdleMinutes, providers } from "../src/providers/index.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
@@ -155,6 +155,25 @@ test("only copies of what VMs report skip the wait for the disk, so a power cut 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the T3OS upgrade retires only Instabox fleet bases and keeps unfinished builders for cleanup", () => {
+  const db = openBefore("FROM base_snapshots WHERE provider = 'instabox'");
+  db.exec(`
+    INSERT INTO base_snapshots (provider, size, repo, snapshot, builder) VALUES
+      ('instabox', '4x8', '', 'plain', 'building'),
+      ('instabox', '4x8', 'acme/app', 'repo', NULL),
+      ('boxd', '4x16', '', 'other', NULL);
+    INSERT INTO capy_images (provider, size, image, snapshot) VALUES ('instabox', '4x8', 'dock', 'capy');
+  `);
+  migrate(db);
+  const store = new Store(db, testEncryption);
+  expect(store.retiredSnapshots("instabox").sort()).toEqual(["plain", "repo"]);
+  expect(store.base("instabox", "4x8")).toMatchObject({ snapshot: null, builder: "building" });
+  expect(store.base("instabox", "4x8", "acme/app")?.snapshot).toBeNull();
+  expect(store.base("boxd", "4x16")?.snapshot).toBe("other");
+  expect(db.one("SELECT snapshot FROM capy_images")).toEqual({ snapshot: "capy" });
+  db.close();
 });
 
 test("the upgrade enables existing devices and pending links once, then preserves opt-outs", () => {
@@ -349,4 +368,61 @@ test("an install with only Kubi has no provider left, and keeps T3's config and 
   expect(analytics.days[0]!.providers).toMatchObject([{ provider: "kubi", awakeMs: hour }]);
   expect(analytics.sizes).toMatchObject([{ provider: "kubi", label: "4 vCPU, 8 GB" }]);
   db.close();
+});
+
+test("AWS's one size becomes the size new VMs usually get, and a saved choice of it goes", () => {
+  const db = openBefore("json_remove(value, '$.aws')");
+  insertVm(db, { id: "a", provider: "aws", name: "a", size: "instance", state: "sleeping" });
+  insertEvent(db, { id: "a", provider: "aws", size: "instance" }, "create");
+  db.run("INSERT INTO base_snapshots (provider, size, snapshot, created_at) VALUES ('aws', 'instance', 'base', 0)");
+  db.exec(`INSERT INTO settings (key, value) VALUES
+    ('vmSizes', '{"aws":"instance","boxd":"4x16"}'),
+    ('repoRules', '[{"repo":"acme/api","provider":"aws","size":"instance"},{"repo":"acme/web","provider":"boxd","size":"4x16"}]')`);
+  migrate(db);
+  const store = new Store(db, testEncryption);
+  const settings = new Settings(db);
+  expect(store.vm("a")?.size).toBe("4x16");
+  expect(db.all("SELECT size FROM vm_events")).toEqual([{ size: "4x16" }]);
+  // Every size starts from the one snapshot, which is kept under the default size.
+  expect(store.base("aws", providers.aws.defaultSize)?.snapshot).toBe("base");
+  expect(settings.get("vmSizes")).toEqual({ boxd: "4x16" });
+  expect(settings.get("repoRules").map((rule) => [rule.provider, rule.size])).toEqual([["aws", null], ["boxd", "4x16"]]);
+});
+
+test("an AWS VM keeps the memory its user asked for, and one VM Bridge sized may wake smaller", () => {
+  const db = openBefore("ADD COLUMN asked_gb");
+  for (const [id, provider, reason] of [["asked", "aws", "You asked for this machine."], ["unknown", "aws", null], ["picked", "aws", "This looks like a big project to run."], ["other", "boxd", null]] as const) {
+    insertVm(db, { id, provider, name: id, size: "8x32", state: "sleeping" });
+    db.run("UPDATE vms SET reason = ? WHERE id = ?", reason, id);
+  }
+  migrate(db);
+  const store = new Store(db, testEncryption);
+  expect(["asked", "unknown", "picked", "other"].map((id) => store.vm(id)?.askedGb)).toEqual([32, 32, null, null]);
+});
+
+test("a size saved from before AWS had real ones never comes back as the old one", () => {
+  const db = openDatabase(":memory:");
+  db.exec(`INSERT INTO settings (key, value) VALUES
+    ('providers', '["aws"]'), ('vmSize', '"small"'),
+    ('repoRules', '[{"repo":"acme/api","provider":"aws","size":"large"}]')`);
+  const settings = new Settings(db);
+  expect(settings.get("vmSizes")).toEqual({ aws: "4x16" });
+  expect(settings.get("repoRules")[0]?.size).toBe("4x16");
+});
+
+test("a provider hears of a month of trouble with its machines, newest first, and only where both machine and zone are known", () => {
+  const store = new Store(openDatabase(":memory:"), testEncryption);
+  const day = 24 * 60 * 60_000;
+  const now = 100 * day;
+  const vm = { id: "a", provider: "aws", size: "4x16", machine: "m7i.xlarge", zone: "use1-az1" } as const;
+  store.recordVmEvent(vm, "reclaim", null, now - 40 * day);
+  store.recordVmEvent(vm, "no_capacity", null, now - 2 * day);
+  store.recordVmEvent({ ...vm, zone: "use1-az2" }, "at_risk", null, now - day);
+  store.recordVmEvent({ ...vm, machine: null, zone: null }, "no_capacity", null, now);
+  store.recordVmEvent(vm, "sleep", 100, now);
+  store.recordVmEvent({ ...vm, provider: "vast" }, "reclaim", null, now);
+  expect(store.machineTrouble("aws", now)).toEqual([
+    { at: now - day, machine: "m7i.xlarge", zone: "use1-az2", kind: "at_risk" },
+    { at: now - 2 * day, machine: "m7i.xlarge", zone: "use1-az1", kind: "no_capacity" },
+  ]);
 });

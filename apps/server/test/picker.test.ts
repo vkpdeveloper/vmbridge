@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ProviderId } from "@vmbridge/contracts";
-import { fit, machineRequest, projectNeed, rank, type Offer } from "../src/picker.ts";
+import { autoNeed, fit, machineRequest, projectNeed, rank, type Offer } from "../src/picker.ts";
 import { shape } from "../src/providers/types.ts";
 import type { VmResult } from "../src/store.ts";
 
@@ -77,26 +77,20 @@ describe("how much memory a project needs", () => {
   const sized = (need: ReturnType<typeof projectNeed>, usual = shape(4, 8)) => fit(sizes, usual, need)?.id;
 
   test("the usual size until it was seen to need more, with room to spare and up to 32 GB", () => {
-    expect(sized(projectNeed(null, ["src/index.ts"]))).toBe("4x8");
-    expect(sized(projectNeed({ peakBytes: 5 * gb, settled: true }, []))).toBe("4x8");
-    expect(sized(projectNeed({ peakBytes: 7 * gb, settled: false }, []))).toBe("8x16");
-    expect(sized(projectNeed({ peakBytes: 40 * gb, settled: true }, []))).toBe("16x32");
+    expect(sized(projectNeed(null))).toBe("4x8");
+    expect(sized(projectNeed({ peakBytes: 5 * gb, settled: true }))).toBe("4x8");
+    expect(sized(projectNeed({ peakBytes: 7 * gb, settled: false }))).toBe("8x16");
+    expect(sized(projectNeed({ peakBytes: 40 * gb, settled: true }))).toBe("16x32");
   });
 
   test("half the size only after two weeks of low use, and never under 4 GB", () => {
-    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: false }, []))).toBe("4x8");
-    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: true }, []))).toBe("2x4");
-    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: true }, []), shape(2, 4))).toBe("2x4");
-  });
-
-  test("a big Rust project gets 16 GB before it was ever seen, and what was seen then wins", () => {
-    const files = Array.from({ length: 300 }, (_, index) => `crates/a/src/${index}.rs`);
-    expect(sized(projectNeed(null, files))).toBe("8x16");
-    expect(sized(projectNeed({ peakBytes: 4 * gb, settled: false }, files))).toBe("4x8");
+    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: false }))).toBe("4x8");
+    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: true }))).toBe("2x4");
+    expect(sized(projectNeed({ peakBytes: 2 * gb, settled: true }), shape(2, 4))).toBe("2x4");
   });
 
   test("a provider without the usual size gives the next one up, or its biggest", () => {
-    const usual = projectNeed(null, []);
+    const usual = projectNeed(null);
     expect(fit([shape(2, 4), shape(8, 16)], shape(4, 8), usual)?.id).toBe("8x16");
     expect(fit([shape(2, 4)], shape(4, 8), usual)?.id).toBe("2x4");
     expect(fit([], shape(4, 8), usual)).toBeUndefined();
@@ -128,4 +122,11 @@ describe("asking for a machine in a message", () => {
   ])("asks for nothing: %s", (message) => {
     expect(machineRequest(message, names)).toBeNull();
   });
+});
+
+test("where VM Bridge always picks the size, a project gets 8 GB until it was seen using more, with room to spare", () => {
+  expect(autoNeed(null).minGb).toBe(8);
+  expect(autoNeed(2 * gb).minGb).toBe(8);
+  expect(autoNeed(6 * gb).minGb).toBe(8);
+  expect(autoNeed(16 * gb)).toEqual({ minGb: 20, why: "This project has used up to 16.0 GB of memory." });
 });

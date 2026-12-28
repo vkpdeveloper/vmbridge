@@ -2,8 +2,8 @@ import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
-import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderListing, releaseWarning, type SelectOption } from "@vmbridge/contracts";
+import { LinkSquare02Icon, Settings01Icon } from "@hugeicons/core-free-icons";
+import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type KeySetup, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderLimit, type ProviderListing, raisedLimitVcpus, releaseWarning, type SelectOption } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -28,15 +28,16 @@ import { cn } from "@/lib/utils";
 import { interrupts } from "@/lib/vm-status";
 import { ago, api, elapsed, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
-import { CopyButton } from "./CopyButton.tsx";
+import { Capy } from "./Capy.tsx";
+import { CopyButton, CopyTextButton } from "./CopyButton.tsx";
 import { GitHubApps } from "./GitHubApps.tsx";
+import { McpServers } from "./McpServers.tsx";
 import { Row, useList } from "./motion.tsx";
-import { Page, Section, type Tab } from "./Page.tsx";
+import { accountTabs, defaultTabs } from "./navigation.tsx";
+import { Page, Section } from "./Page.tsx";
 import { sizePrice } from "./price.tsx";
 import { Private } from "./Private.tsx";
 import { sendEach } from "./Vms.tsx";
-
-type AccountsTab = "provider" | "github" | "agents";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
@@ -69,14 +70,16 @@ const savedTokens = ({ github, githubOwners }: Overview) => [...(github ? [{ own
 
 export function Accounts({ overview }: { overview: Overview }) {
   const risky = savedTokens(overview).some(({ owner, account }) => savedTokenRepos(overview, owner)?.length !== 0 && githubTokenRisks(account).length > 0);
-  const tabs: Tab<AccountsTab>[] = [
-    { id: "provider", label: "Providers", icon: Plug01Icon, attention: !overview.setup.provider },
-    { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github || risky },
-    { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
-  ];
-  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
+  const tabs = accountTabs(overview);
+  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(defaultTabs(overview).accounts));
+  const attention: Partial<Record<typeof tab, boolean>> = {
+    provider: !overview.setup.provider,
+    github: !overview.setup.github || risky,
+    agents: !overview.setup.agents,
+    capy: overview.capy?.state === "failed",
+  };
   return (
-    <Page title="Accounts" tabs={tabs} tab={tab} onTab={setTab}>
+    <Page title="Accounts" tabs={tabs.map((entry) => ({ ...entry, attention: attention[entry.id] }))} tab={tab} onTab={setTab}>
       {tab === "provider" && <Providers overview={overview} />}
       {tab === "github" && (
         <>
@@ -85,6 +88,8 @@ export function Accounts({ overview }: { overview: Overview }) {
         </>
       )}
       {tab === "agents" && <Agents profiles={overview.agents} />}
+      {tab === "mcp" && <McpServers overview={overview} />}
+      {tab === "capy" && overview.capy && <Capy capy={overview.capy} />}
     </Page>
   );
 }
@@ -295,93 +300,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
 
 const defaultOption = "__default";
 
-const instanceStates: Record<string, { label: string; dot: string }> = {
-  running: { label: "Running", dot: "bg-success" },
-  pending: { label: "Starting", dot: "bg-warning" },
-  stopping: { label: "Stopping", dot: "bg-warning" },
-  stopped: { label: "Stopped", dot: "bg-muted-foreground" },
-};
-
-const gib = (value: number) => `${Number.isInteger(value) ? value : value.toFixed(1)} GiB`;
-
-/** One choice of a multiple select, as a card. AWS instances show their machine, addresses and state. */
-function ChoiceCard({ choice, checked, onChange }: { choice: SelectOption; checked: boolean; onChange: (checked: boolean) => void }) {
-  const instance = choice.instance;
-  const state = instance && (instanceStates[instance.state] ?? { label: instance.state, dot: "bg-muted-foreground" });
-  const machine = instance && [
-    instance.type,
-    instance.vcpus && `${instance.vcpus} vCPU`,
-    instance.memoryGib && gib(instance.memoryGib),
-    instance.arch,
-    instance.diskGib && `${gib(instance.diskGib)} disk`,
-  ];
-  const addresses = instance && [
-    ["Public IP", instance.publicIp ?? (instance.state === "running" ? "None" : "Given when it starts")],
-    ["Private IP", instance.privateIp],
-    ["IPv6", instance.ipv6],
-    ["Zone", instance.zone],
-    ["ID", choice.label === choice.value ? null : choice.value],
-  ];
-  return (
-    <label className={cn("flex cursor-pointer flex-col gap-3 rounded-xl border p-4 text-sm transition-colors", checked ? "border-primary bg-primary/5" : "hover:bg-muted/40")}>
-      <span className="flex items-start gap-3">
-        <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={checked} onChange={(event) => onChange(event.target.checked)} />
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="truncate font-medium">{choice.label}</span>
-          {machine && (
-            // Each part stays whole when the line wraps, its dot after it rather than starting the next line.
-            <span className="flex flex-wrap gap-x-1 text-xs text-muted-foreground">
-              {machine.filter(Boolean).map((part, index, parts) => (
-                <span key={index} className="whitespace-nowrap">
-                  {part}
-                  {index < parts.length - 1 && " ·"}
-                </span>
-              ))}
-            </span>
-          )}
-          {!instance && choice.detail && <span className="text-xs text-muted-foreground">{choice.detail}</span>}
-        </span>
-        {state && (
-          <span className="flex shrink-0 items-center gap-1.5 text-xs">
-            <span className={cn("size-2 rounded-full", state.dot)} />
-            {state.label}
-          </span>
-        )}
-      </span>
-      {instance && addresses && (
-        <>
-          <dl className="grid grid-cols-[5rem_minmax(0,1fr)] gap-x-3 gap-y-1 pl-7 text-xs">
-            {addresses.map(([label, value]) =>
-              value ? (
-                <span key={label} className="contents">
-                  <dt className="text-muted-foreground">{label}</dt>
-                  <dd className={cn("truncate", label === "Public IP" && !instance.publicIp ? "text-muted-foreground" : "font-mono")}>{value}</dd>
-                </span>
-              ) : null,
-            )}
-          </dl>
-          <span className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-7 text-xs">
-            {instance.spot ? <Badge variant="secondary">Spot</Badge> : instance.hourly !== null && <span className="tabular-nums">On-demand ${instance.hourly < 0.1 ? instance.hourly.toFixed(4) : instance.hourly.toFixed(3)}/h</span>}
-            {instance.capacity && (
-              <span
-                className={cn("tabular-nums", instance.capacity.best.score > instance.capacity.score ? "text-warning" : "text-muted-foreground")}
-                title="AWS's spot placement score for this instance type, 1 to 10. AWS scores one type low everywhere, so compare zones."
-              >
-                Spot capacity {instance.capacity.score}/10
-                {instance.capacity.best.score > instance.capacity.score && `, ${instance.capacity.best.score}/10 in ${instance.capacity.best.zone}`}
-              </span>
-            )}
-            {instance.inUse && <Badge variant="outline">In use by a VM</Badge>}
-            {instance.runningSince && <span className="text-muted-foreground">Started {ago(instance.runningSince)}</span>}
-          </span>
-          {instance.warning && <span className="pl-7 text-xs text-warning">{instance.warning}</span>}
-        </>
-      )}
-    </label>
-  );
-}
-
-/** One choice of a multiple select with nothing more to show than its name and price. */
+/** One choice of a multiple select. */
 function ChoiceRow({ choice, checked, onChange }: { choice: Pick<SelectOption, "label" | "detail">; checked: boolean; onChange: (checked: boolean) => void }) {
   return (
     <label className={cn("flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 text-sm transition-colors", checked ? "border-primary bg-primary/5" : "hover:bg-muted/40")}>
@@ -458,7 +377,7 @@ function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider:
             {!withVms
               ? removalWarning(provider, vms.length)
               : provider.existingMachines
-                ? releaseWarning(provider.id, true)
+                ? releaseWarning(true)
                 : "Their disks and any work that is not pushed are lost."}
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -517,10 +436,78 @@ function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider:
   );
 }
 
-function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo; overview: Overview; onSaved: (provider: ProviderInfo) => void }) {
+/** Makes the provider's key with a command run on the provider's own site. */
+function MakeKey({ label, setup }: { label: string; setup: KeySetup }) {
+  return (
+    <Field>
+      <FieldTitle>Get a key</FieldTitle>
+      <FieldDescription>Copy the command, run it in the {label} terminal, then paste the key it prints below.</FieldDescription>
+      <div className="flex flex-wrap gap-2">
+        <CopyTextButton value={setup.command} label="Copy command" size="lg" className="h-9 px-4" />
+        <Button asChild variant="outline" size="lg" className="h-9 px-4">
+          <a href={setup.url} target="_blank" rel="noreferrer">
+            Open {label} terminal
+            <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
+          </a>
+        </Button>
+      </div>
+    </Field>
+  );
+}
+
+/**
+ * Where a limit starts to get in the way: 32 vCPUs are two of the biggest VMs, or eight of the usual ones. A new AWS
+ * account has 5, which is one. Above it, saying so would only be noise.
+ */
+const roomyVcpus = 32;
+
+/** How much the account may run at once, while that is little, and a button to ask for more. It loads on its own, as the provider can be slow to say. */
+function AccountLimit({ provider }: { provider: ProviderInfo }) {
+  const [limit, setLimit] = useState<ProviderLimit | null>(null);
+  const raise = useAction();
+  useEffect(() => {
+    let left = false;
+    // When it cannot be read there is nothing to say: a key that stopped working shows as the provider's problem.
+    api<ProviderLimit | null>(`/providers/${provider.id}/limit`).then((next) => left || setLimit(next), () => {});
+    return () => {
+      left = true;
+    };
+  }, [provider.id]);
+  if (!limit || limit.vcpus >= roomyVcpus) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <p className="min-w-0 flex-1 basis-60 text-sm">
+          {provider.label} lets you run {limit.vcpus} vCPUs at once.
+          {limit.requested !== null && ` You asked for ${limit.requested}, and ${provider.label} has not answered yet.`}
+        </p>
+        {limit.requested === null && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={raise.busy}
+            onClick={() =>
+              void raise.run(async () => {
+                await api(`/providers/${provider.id}/limit`, { body: {} });
+                setLimit({ ...limit, requested: raisedLimitVcpus });
+              })
+            }
+          >
+            Ask for {raisedLimitVcpus} vCPUs
+          </Button>
+        )}
+      </div>
+      {raise.error && <FieldError className="break-words">{raise.error}</FieldError>}
+    </div>
+  );
+}
+
+function ProviderForm({ provider, overview, onSaved }: { provider: ProviderListing; overview: Overview; onSaved: (provider: ProviderInfo) => void }) {
   const [values, setValues] = useState<Record<string, string>>(provider.values);
   const [options, setOptions] = useState<Record<string, SelectOption[]>>({});
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [saves, setSaves] = useState(0);
   const save = useAction();
 
   const changes = () => Object.fromEntries(provider.fields.flatMap((field) => (values[field.key] === undefined ? [] : [[field.key, values[field.key]!]])));
@@ -539,6 +526,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
       else await api(`/providers/${provider.id}/verify`, { body: {} });
       onSaved(next);
       setValues(next.values);
+      setSaves((count) => count + 1);
       toast.success(add ? `${provider.label} added.` : `${provider.label} settings saved and checked.`);
     });
 
@@ -613,11 +601,10 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
           </div>
           {field.noneLabel && <ChoiceRow choice={{ label: field.noneLabel }} checked={picked.length === 0} onChange={() => setValues({ ...values, [field.key]: "" })} />}
           {choices.length > 0 && (
-            <div className={cn("grid", choices.some((choice) => choice.instance) ? "gap-3 lg:grid-cols-2" : "gap-2 sm:grid-cols-2")}>
-              {choices.map((choice) => {
-                const Choice = choice.instance ? ChoiceCard : ChoiceRow;
-                return <Choice key={choice.value} choice={choice} checked={picked.includes(choice.value)} onChange={(on) => toggle(choice.value, on)} />;
-              })}
+            <div className="grid gap-2 sm:grid-cols-2">
+              {choices.map((choice) => (
+                <ChoiceRow key={choice.value} choice={choice} checked={picked.includes(choice.value)} onChange={(on) => toggle(choice.value, on)} />
+              ))}
             </div>
           )}
           {field.help && <FieldDescription>{field.help}</FieldDescription>}
@@ -706,6 +693,9 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
         )}
         {provider.added && <ProviderSetup provider={provider} busy={save.busy} onRetry={() => void retry()} />}
         {provider.problem && <p className="break-words text-sm text-destructive">{provider.problem}</p>}
+        {/* Read again after a save, as another key or region has a limit of its own. */}
+        {provider.added && <AccountLimit key={saves} provider={provider} />}
+        {!provider.added && provider.keySetup && <MakeKey label={provider.label} setup={provider.keySetup} />}
         <FieldGroup className={cn(!fields.length && !provider.signIn && "hidden")}>
           {provider.signIn && (
             <Field>
@@ -738,6 +728,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
             </>
           )}
         </FieldGroup>
+        {provider.autoSize && <p className="text-sm text-muted-foreground">VM Bridge finds the cheapest reliable spot machine for each repository.</p>}
         {save.error && <FieldError className="break-words">{save.error}</FieldError>}
         <div className="flex flex-wrap items-center gap-2">
           <Button type="submit" size="lg" className="h-9 px-4" disabled={save.busy}>
@@ -1195,7 +1186,7 @@ function NameField({ id, value, onChange }: { id: string; value: string; onChang
   );
 }
 
-function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean; disabled?: boolean; label: string; onCancel?: () => void }) {
+export function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean; disabled?: boolean; label: string; onCancel?: () => void }) {
   return (
     <div className="flex gap-2">
       <Button type="submit" size="lg" className="h-9 px-4" disabled={busy || disabled}>
@@ -1210,10 +1201,42 @@ function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean; disab
   );
 }
 
+const cliProxyGuide = "https://help.router-for.me/introduction/quick-start.html";
+
+function MethodPicker<Id extends string>({ agent, methods, value, onChange }: {
+  agent: AgentKind;
+  methods: readonly { id: Id; title: string; description: string }[];
+  value: Id;
+  onChange: (value: Id) => void;
+}) {
+  return (
+    <RadioGroup value={value} onValueChange={(next) => onChange(next as Id)} className="grid gap-2 sm:grid-cols-2">
+      {methods.map((entry) => (
+        <FieldLabel key={entry.id} htmlFor={`${agent}-${entry.id}`}>
+          <Field orientation="horizontal">
+            <FieldContent>
+              <FieldTitle>{entry.title}</FieldTitle>
+              <FieldDescription>{entry.description}</FieldDescription>
+            </FieldContent>
+            <RadioGroupItem value={entry.id} id={`${agent}-${entry.id}`} />
+          </Field>
+        </FieldLabel>
+      ))}
+    </RadioGroup>
+  );
+}
+
 export function CodexForm({ onDone, onCancel, replaces }: FormProps) {
+  const [method, setMethod] = useState<"sign-in" | "api-key">("sign-in");
   const [name, setName] = useState("");
+  const [token, setToken] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
   const [login, setLogin] = useState<CodexLogin | null>(null);
   const action = useAction();
+  const methods = [
+    { id: "sign-in", title: "ChatGPT account", description: "Sign in on openai.com" },
+    { id: "api-key", title: "API key", description: "For a proxy or an OpenAI-compatible API" },
+  ] as const;
 
   // The server finishes the sign-in on its own once the code is approved; this only watches it.
   useEffect(() => {
@@ -1275,12 +1298,48 @@ export function CodexForm({ onDone, onCancel, replaces }: FormProps) {
       className="flex flex-col gap-6"
       onSubmit={(event) => {
         event.preventDefault();
-        void action.run(async () => setLogin(await api<CodexLogin>("/codex-login", { body: { name: name.trim(), replaces } })));
+        if (method === "sign-in") {
+          void action.run(async () => setLogin(await api<CodexLogin>("/codex-login", { body: { name: name.trim(), replaces } })));
+          return;
+        }
+        const body = { agent: "codex", method, name: name.trim(), token, baseUrl: baseUrl.trim() || null };
+        void action.run(() => api("/agents", { body })).then((ok) => {
+          if (!ok) return;
+          toast.success(savedToast);
+          onDone();
+        });
       }}
     >
-      {!replaces && <NameField id="codex-name" value={name} onChange={setName} />}
+      {!replaces && (
+        <>
+          <MethodPicker agent="codex" methods={methods} value={method} onChange={setMethod} />
+          <FieldGroup>
+            <NameField id="codex-name" value={name} onChange={setName} />
+            {method === "api-key" && (
+              <>
+                <Field data-invalid={Boolean(action.error)}>
+                  <FieldLabel htmlFor="codex-key">API key</FieldLabel>
+                  <Input id="codex-key" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="codex-base-url">Base URL</FieldLabel>
+                  <Input id="codex-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.openai.com/v1" autoComplete="off" />
+                  <FieldDescription>
+                    For CLIProxyAPI, enter its address with /v1 at the end. <a href={cliProxyGuide} target="_blank" rel="noreferrer">Setup guide</a>
+                  </FieldDescription>
+                </Field>
+              </>
+            )}
+          </FieldGroup>
+        </>
+      )}
       {action.error && <FieldError>{action.error}</FieldError>}
-      <FormButtons busy={action.busy} label="Sign in with ChatGPT" onCancel={onCancel} />
+      <FormButtons
+        busy={action.busy}
+        disabled={method === "api-key" && !token.trim()}
+        label={method === "sign-in" ? "Sign in with ChatGPT" : "Check and save"}
+        onCancel={onCancel}
+      />
     </form>
   );
 }
@@ -1372,19 +1431,7 @@ export function ClaudeForm({ onDone, onCancel, replaces }: FormProps) {
     >
       {!replaces && (
         <>
-          <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
-            {methods.map((entry) => (
-              <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
-                <Field orientation="horizontal">
-                  <FieldContent>
-                    <FieldTitle>{entry.title}</FieldTitle>
-                    <FieldDescription>{entry.description}</FieldDescription>
-                  </FieldContent>
-                  <RadioGroupItem value={entry.id} id={`claude-${entry.id}`} />
-                </Field>
-              </FieldLabel>
-            ))}
-          </RadioGroup>
+          <MethodPicker agent="claude" methods={methods} value={method} onChange={setMethod} />
           <FieldGroup>
             <NameField id="claude-name" value={name} onChange={setName} />
             {method === "auth-token" && (
@@ -1396,6 +1443,9 @@ export function ClaudeForm({ onDone, onCancel, replaces }: FormProps) {
                 <Field>
                   <FieldLabel htmlFor="claude-base-url">ANTHROPIC_BASE_URL</FieldLabel>
                   <Input id="claude-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.anthropic.com" autoComplete="off" />
+                  <FieldDescription>
+                    For CLIProxyAPI, enter its address without /v1. <a href={cliProxyGuide} target="_blank" rel="noreferrer">Setup guide</a>
+                  </FieldDescription>
                 </Field>
               </>
             )}

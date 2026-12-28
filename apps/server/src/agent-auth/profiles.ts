@@ -17,7 +17,7 @@ import {
   type CodexAuthFile,
 } from "./codex.ts";
 
-/** Tokens stay inside the encrypted profile, except Codex's separate auth.json. */
+/** Tokens and keys are in the profile; a ChatGPT sign-in keeps its auth.json beside it. */
 interface StoredProfile {
   id: string;
   agent: AgentKind;
@@ -37,6 +37,9 @@ export interface AgentSecrets {
   codexAuthJson?: string;
   /** Which Codex sign-in `codexAuthJson` holds. Unlike the file, it stays the same when the tokens refresh. */
   codexSignIn?: string;
+  /** The key in `codexAuthJson`, when Codex signs in with one instead of ChatGPT. */
+  codexApiKey?: string;
+  codexBaseUrl?: string;
   claudeOAuthToken?: string;
   anthropicAuthToken?: string;
   anthropicBaseUrl?: string;
@@ -48,7 +51,7 @@ export interface AgentSecrets {
 
 const agentSecrets: Record<AgentKind, (keyof AgentSecrets)[]> = {
   claude: ["claudeOAuthToken", "anthropicAuthToken", "anthropicBaseUrl"],
-  codex: ["codexAuthJson", "codexSignIn"],
+  codex: ["codexAuthJson", "codexSignIn", "codexApiKey", "codexBaseUrl"],
   opencode: ["opencodeApiKey", "opencodeOnVm"],
   pi: ["pi"],
   grok: ["grokApiKey"],
@@ -61,6 +64,7 @@ export const onlyAgent = (secrets: AgentSecrets, agent: AgentKind): AgentSecrets
 export type TokenInput =
   | { agent: "claude"; method: "setup-token"; name: string; token: string }
   | { agent: "claude"; method: "auth-token"; name: string; token: string; baseUrl: string | null }
+  | { agent: "codex"; method: "api-key"; name: string; token: string; baseUrl: string | null }
   | { agent: "opencode" | "grok"; method: "api-key"; name: string; token: string }
   | { agent: "pi"; method: "api-key"; name: string; token: string; provider: string };
 
@@ -81,6 +85,8 @@ const codexAdoptIntervalMs = 10 * 60_000;
 /** Which Codex sign-in VMs have. It changes when the person signs in again, not when the tokens refresh. */
 const codexSignIn = (profile: StoredProfile) => `${profile.id}@${profile.signedInAt ?? profile.createdAt}`;
 
+const loopback = /^(localhost|.+\.localhost|127\..+|0\.0\.0\.0|\[::1?\])$/;
+
 const slug = (text: string) =>
   text
     .toLowerCase()
@@ -89,17 +95,21 @@ const slug = (text: string) =>
     .slice(0, 40) || "default";
 
 /** Asks a service to list models with the token. Only a 401 means the token is wrong. */
-async function checkToken(url: string, headers: Record<string, string>, service: string) {
+async function checkToken(url: string, headers: Record<string, string>, service: string, notFound = `${service} answered 404.`) {
   let response: Response;
   try {
     response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
   } catch {
     throw new InvalidSignIn(`Could not reach ${service}.`);
   }
+  // A proxy's dashboard can answer every path with its own page, whatever the token.
+  if (response.ok && response.headers.get("content-type")?.includes("text/html")) {
+    throw new InvalidSignIn(`${service} answered with a web page, not a list of models. Check the path in the base URL.`);
+  }
   // 403 means the token is real but may not list models, which is enough for a sign-in check.
   if (response.ok || response.status === 403) return;
   if (response.status === 401) throw new InvalidSignIn(`${service} rejected that token.`);
-  throw new InvalidSignIn(`${service} answered ${response.status}.`);
+  throw new InvalidSignIn(response.status === 404 ? notFound : `${service} answered ${response.status}.`);
 }
 
 const anthropicHeaders = (token: string) => ({
@@ -144,14 +154,14 @@ export class AgentAuth {
   /** Every saved sign-in with what VMs get of it, to tell which of the values a VM had are still used (see given.ts). */
   values() {
     return this.stored().flatMap((profile) => {
-      const value = profile.agent === "codex" ? codexSignIn(profile) : profile.token;
+      const value = profile.method === "chatgpt" ? codexSignIn(profile) : profile.token;
       return value ? [{ id: profile.id, agent: profile.agent, method: profile.method, name: profile.name, value }] : [];
     });
   }
 
   /**
-   * Checks a Claude or OpenCode token with its service, then saves it, in place of the sign-in `replaces` when given.
-   * Pi and Grok Build validate credentials through their own runtimes on the VM.
+   * Checks a Claude, Codex or OpenCode token or key with its service, then saves it, in place of the sign-in
+   * `replaces` when given. Pi and Grok Build validate credentials through their own runtimes on the VM.
    */
   async addToken(input: TokenInput, detail: string | null = null, replaces?: string): Promise<AgentProfile> {
     this.replaced(input.agent, replaces);
@@ -161,6 +171,11 @@ export class AgentAuth {
     } else if (input.method === "auth-token") {
       baseUrl = input.baseUrl ? this.parseBaseUrl(input.baseUrl) : undefined;
       await checkToken(`${baseUrl ?? "https://api.anthropic.com"}/v1/models`, anthropicHeaders(input.token), baseUrl ? new URL(baseUrl).host : "Anthropic");
+    } else if (input.agent === "codex") {
+      baseUrl = input.baseUrl ? this.parseBaseUrl(input.baseUrl) : undefined;
+      // Checked from here, where a proxy on this machine answers, but Codex runs on the VMs.
+      if (baseUrl && loopback.test(new URL(baseUrl).hostname)) throw new InvalidSignIn("VMs cannot reach localhost on this machine. Use an address they can reach.");
+      await checkToken(`${baseUrl ?? "https://api.openai.com/v1"}/models`, { authorization: `Bearer ${input.token}` }, baseUrl ? new URL(baseUrl).host : "OpenAI", "The base URL has no list of models. It usually ends in /v1.");
     } else if (input.agent === "opencode") {
       await checkToken("https://opencode.ai/inference/v1/models", { authorization: `Bearer ${input.token}` }, "OpenCode");
     } else {
@@ -179,7 +194,7 @@ export class AgentAuth {
         ? `Pi (${input.provider})`
         : input.agent === "grok"
           ? "Grok Build"
-          : { "setup-token": "Claude subscription", "auth-token": "Anthropic token", "api-key": "OpenCode" }[input.method];
+          : { "setup-token": "Claude subscription", "auth-token": "Anthropic token", "api-key": input.agent === "codex" ? "OpenAI key" : "OpenCode" }[input.method];
     return this.save({
       id: old?.id ?? this.newId(input.agent, input.name || fallback),
       agent: input.agent,
@@ -306,6 +321,13 @@ export class AgentAuth {
     if (pi?.method === "vm") secrets.pi = "vm";
     else if (pi?.token && pi.detail) secrets.pi = { provider: pi.detail, key: pi.token };
     if (inUse.grok) secrets.grokApiKey = this.find(inUse.grok)?.token;
+    const codexKey = inUse.codex ? this.find(inUse.codex) : undefined;
+    if (codexKey?.method === "api-key" && codexKey.token) {
+      secrets.codexAuthJson = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: codexKey.token }, null, 2);
+      secrets.codexApiKey = codexKey.token;
+      if (codexKey.baseUrl) secrets.codexBaseUrl = codexKey.baseUrl;
+      return secrets;
+    }
     const codex = await this.refreshCodex();
     const signedIn = this.codexInUse()?.profile;
     if (codex && signedIn) {
@@ -392,10 +414,11 @@ export class AgentAuth {
     return Date.now() - Date.parse(file.last_refresh) > 5 * 24 * 60 * 60_000;
   }
 
+  /** The ChatGPT sign-in Codex uses. Undefined when it uses a key, which never needs a refresh. */
   private codexInUse() {
     const id = this.settings.get("agentProfiles").codex;
     const profile = id ? this.find(id) : undefined;
-    if (!profile) return undefined;
+    if (profile?.method !== "chatgpt") return undefined;
     const file = this.codexAuth(profile.id);
     return file ? { profile, file } : undefined;
   }
@@ -404,13 +427,13 @@ export class AgentAuth {
     const { email, accountId } = codexAccount(file);
     // Signing in to the same ChatGPT account again replaces that profile's tokens.
     const existing = (replaces ? this.find(replaces) : undefined) ?? this.stored().find((profile) => {
-      const saved = profile.agent === "codex" ? this.codexAuth(profile.id) : null;
+      const saved = profile.method === "chatgpt" ? this.codexAuth(profile.id) : null;
       return saved !== null && codexAccount(saved).accountId === accountId;
     });
     // Never named after the email: names show unblurred in the dashboard.
     const label = name || "ChatGPT account";
     const profile = existing
-      ? { ...existing, error: null, name: name || existing.name, detail: email, signedInAt: Date.now() }
+      ? { ...existing, method: "chatgpt" as const, token: undefined, baseUrl: undefined, error: null, name: name || existing.name, detail: email, signedInAt: Date.now() }
       : { id: this.newId("codex", label), agent: "codex" as const, method: "chatgpt" as const, name: label, detail: email, createdAt: Date.now(), error: null };
     this.save(profile, file);
   }

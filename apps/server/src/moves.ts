@@ -13,7 +13,7 @@ import { message, NotTrusted, type Fleet } from "./fleet.ts";
 import type { Commands } from "./gateway/exec.ts";
 import type { Hub } from "./gateway/hub.ts";
 import { isWorking, str, threadsOf, type Row, type Shell } from "./gateway/types.ts";
-import { providers, type Box } from "./providers/index.ts";
+import { providers, sizeOf, type Box } from "./providers/index.ts";
 import { sleep } from "./runtime.ts";
 import type { MoveRow, Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
@@ -201,7 +201,11 @@ export class Moves {
     if (leftover) throw new MoveRefused(`Delete ${this.store.vm(leftover)?.name} first. It holds the unfinished copy of the last try.`);
     let size: VmSize;
     try {
-      size = this.fleet.checkCreate(target.provider, target.size, vm.own);
+      const { autoSize, sizes, defaultSize } = providers[target.provider];
+      // Where VM Bridge picks the size, at least what new VMs usually get and the memory it has now.
+      const leastGb = Math.max(sizeOf(target.provider, defaultSize).memoryGb, sizeOf(vm.provider, vm.size).memoryGb);
+      const picked = autoSize ? (sizes.find((entry) => entry.memoryGb >= leastGb) ?? sizes.at(-1))?.id : target.size;
+      size = this.fleet.checkCreate(target.provider, picked, vm.own);
     } catch (error) {
       throw new MoveRefused(message(error));
     }
@@ -291,7 +295,9 @@ export class Moves {
     if (working) return `An agent is working in "${str(working.title) ?? "Untitled"}" on ${vm.name}.`;
     const [command] = this.commands.on(vm.id);
     if (command) return `${vm.name} is running ${command}.`;
-    return (await this.fleet.openCodeBusy(vm.id)) ? `An agent is working on ${vm.name}.` : null;
+    if (await this.fleet.openCodeBusy(vm.id)) return `An agent is working on ${vm.name}.`;
+    const [run] = await this.hub.workflows.running(vm.id);
+    return run ? `The workflow run "${run}" is working on ${vm.name}.` : null;
   }
 
   private async run(vmId: string, signal: AbortSignal) {
@@ -335,7 +341,7 @@ export class Moves {
       const packages = room.cpu === scan.cpu ? [] : scan.packages;
       const total = scan.bytes - (packages.length ? scan.packageBytes : 0);
       if (room.free !== null && room.free < total + spareBytes) {
-        throw new Error(`${vm.name} holds ${gigabytes(total)}, and the new VM has ${gigabytes(room.free)} free. Pick a bigger size.`);
+        throw new Error(`${vm.name} holds ${gigabytes(total)}, and the new VM has ${gigabytes(room.free)} free.${providers[provider].autoSize ? "" : " Pick a bigger size."}`);
       }
       await this.fleet.installToolsOf(vmId, target, signal);
 
@@ -516,7 +522,8 @@ ls -A ${checkoutRoot} | { ${except([".vmbridge", "lost+found"])}; } | sed 's/^/f
     // A provider's own words may end without a full stop.
     const notes = [reason?.replace(/[^.!?]$/, "$&."), "Everything is still on this VM, as before."];
     // T3 runs what is due as it starts, so it may have begun there and now runs again here.
-    if (step === "checking" && (this.hub.nextRun(vmId) ?? Infinity) <= Date.now()) notes.push("An automation was due, and may have started on the new VM before it was stopped.");
+    const next = Math.min(this.hub.nextRun(vmId) ?? Infinity, this.hub.workflows.nextRun(vmId) ?? Infinity);
+    if (step === "checking" && next <= Date.now()) notes.push("An automation was due, and may have started on the new VM before it was stopped.");
     this.store.updateMove(vmId, { step: "failed", note: reason && notes.join(" ") });
     this.fleet.emit("changed");
     if (detached) {

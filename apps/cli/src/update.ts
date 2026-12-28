@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { constants, copyFileSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { childEnv, compiled, databasePath, dataDir, inspectDatabase, isNewer, latestVersion, noRoomForCopy, openDatabase, Settings, version } from "@vmbridge/server";
@@ -95,45 +96,106 @@ export async function update({ check }: { check: boolean }) {
   if (!isNewer(latest, version)) return console.log(`VM Bridge ${version} is up to date.`);
   if (check) return console.log(`VM Bridge ${latest} is available (this is ${version}). Install it with \`vmbridge update\`.`);
 
+  const next = await downloadProgram(latest, String(process.pid));
+  await installProgram(latest, next);
+}
+
+/** The installed program, which an update replaces. */
+const installed = () => realpathSync(process.execPath);
+const reported = (program: string) => Bun.spawnSync([program, "--version"], { env: childEnv() }).stdout.toString().trim();
+
+/** Beside the installed program, so the rename that replaces it is atomic: a running VM Bridge keeps the old file open. */
+const downloadedPath = (name: string) => join(dirname(installed()), `.vmbridge-update-${name}`);
+
+function cantWrite(error: unknown) {
+  const denied = error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM");
+  return denied ? new Error(`VM Bridge can't write to ${dirname(installed())}. Nothing was changed.`) : error;
+}
+
+/** Downloads a release and checks that it runs here. Returns where it is. */
+export async function downloadProgram(release: string, name = release) {
+  // Installed while the one before still runs, as by install.sh.
+  if (!isNewer(release, version)) throw new Error(`VM Bridge ${version} is installed already. Restart VM Bridge to use it.`);
+  // The background service chose it from a check up to some hours ago. The release may have been taken back since.
+  if (isNewer(release, await latestVersion())) throw new Error(`VM Bridge ${release} is not the latest release anymore. Nothing was changed.`);
   const noRoom = noRoomForCopy(databasePath());
   if (noRoom) throw new Error(`There is no room for a copy of the database, which an update needs in case it fails: ${noRoom}. Nothing was changed.`);
 
   const file = releaseFile();
-  console.log(`Downloading VM Bridge ${latest} for ${file.replace("vmbridge-", "")}...`);
-  const bytes = await downloadRelease(latest, file);
-
-  // Beside the installed file, so the rename that replaces it is atomic: a running VM Bridge keeps the old file open.
-  const target = realpathSync(process.execPath);
-  const next = join(dirname(target), `.vmbridge-update-${process.pid}`);
+  console.log(`Downloading VM Bridge ${release} for ${file.replace("vmbridge-", "")}...`);
+  const bytes = await downloadRelease(release, file);
+  const next = downloadedPath(name);
   try {
     writeFileSync(next, bytes, { mode: 0o755 });
-    const reported = Bun.spawnSync([next, "--version"], { env: childEnv() }).stdout.toString().trim();
-    if (reported !== latest) throw new Error("The downloaded VM Bridge does not run on this machine. Nothing was changed.");
-    // A copy, so `vmbridge` is never missing. It costs no space where the disk can share it, as on macOS.
-    copyFileSync(target, previousPath(target), constants.COPYFILE_FICLONE);
-    renameSync(next, target);
+    if (reported(next) !== release) throw new Error("The downloaded VM Bridge does not run on this machine. Nothing was changed.");
   } catch (error) {
-    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) {
-      throw new Error(`VM Bridge can't write to ${dirname(target)}. Nothing was changed.`);
-    }
-    throw error;
+    rmSync(next, { force: true });
+    throw cantWrite(error);
+  }
+  return next;
+}
+
+/** Puts a downloaded release in place of this one, and restarts VM Bridge with it. */
+export async function installProgram(release: string, next = downloadedPath(release)) {
+  const target = installed();
+  try {
+    await oneAtATime(target, async () => {
+      // Another update can have finished since this one started, or since the download. Its program must not become the one
+      // to go back to, nor be replaced by an older one.
+      const current = reported(target);
+      if (current !== version || !isNewer(release, current)) throw new Error(`VM Bridge was just updated to ${current}.`);
+      try {
+        // A copy, so `vmbridge` is never missing. It costs no space where the disk can share it, as on macOS.
+        copyFileSync(target, previousPath(target), constants.COPYFILE_FICLONE);
+        renameSync(next, target);
+      } catch (error) {
+        throw cantWrite(error);
+      }
+      console.log(`Updated VM Bridge from ${version} to ${release}.`);
+      await restart(release, target);
+    });
   } finally {
     rmSync(next, { force: true });
   }
-  console.log(`Updated VM Bridge from ${version} to ${latest}.`);
-  await restart(latest, target);
-  await updateMenubar(latest);
+  await updateMenubar(release);
 }
 
 /**
- * The dashboard's Update button, in the background service: runs `vmbridge update` outside the service, since the
- * update stops the service and starts it again on the new release. Rejects with the update's last line when it fails;
- * when it works, this process is stopped first.
+ * Runs one update of `program` at a time, until it works or is undone: the dashboard and a terminal can start one each,
+ * and there is only one program to go back to.
  */
-export async function updateFromDashboard() {
+export async function oneAtATime(program: string, run: () => Promise<void>) {
+  // SQLite locks the file through the system, which lets go when this process ends in any way. The empty file stays, as
+  // another update could lock it just before it was removed.
+  const lock = new Database(`${program}.updating`, { create: true });
+  try {
+    try {
+      lock.run("BEGIN EXCLUSIVE");
+    } catch (error) {
+      throw error instanceof Error && "code" in error && error.code === "SQLITE_BUSY" ? new Error("Another update is running.") : error;
+    }
+    await run();
+  } finally {
+    lock.close();
+  }
+}
+
+/**
+ * Updates in the background service: the dashboard's Update button, and automatic updates. Runs `vmbridge update`
+ * outside the service, since the update stops the service and starts it again on the new release. Downloads first, and
+ * stops there when `ready` is false by then. Rejects with the update's last line when it fails; when it works, this
+ * process is stopped first.
+ */
+export async function updateFromDashboard(release: string, ready: () => boolean) {
   const log = join(dataDir(), "update.log");
-  writeFileSync(log, "", { mode: 0o600 });
-  const code = await service.detached([process.execPath, "update"], log);
-  const last = readFileSync(log, "utf8").trim().split("\n").at(-1);
+  const step = async (name: "download" | "install") => {
+    writeFileSync(log, "", { mode: 0o600 });
+    const code = await service.detached([process.execPath, "update", name, release], log);
+    return { code, last: readFileSync(log, "utf8").trim().split("\n").at(-1) };
+  };
+  const downloaded = await step("download");
+  if (downloaded.code !== 0) throw new Error(downloaded.last || "The update failed.");
+  if (!ready()) return rmSync(downloadedPath(release), { force: true });
+  const { code, last } = await step("install");
   throw new Error(last || (code === 0 ? "The update finished, but VM Bridge did not restart." : "The update failed."));
 }

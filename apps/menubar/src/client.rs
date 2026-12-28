@@ -204,7 +204,7 @@ pub fn name(origin: &str) -> &str {
     authority.strip_suffix(if scheme == "https" { ":443" } else { ":80" }).unwrap_or(authority)
 }
 
-fn loopback(host: &str) -> bool {
+pub fn loopback(host: &str) -> bool {
     host == "localhost" || host == "[::1]" || host.parse::<Ipv4Addr>().is_ok_and(|address| address.is_loopback())
 }
 

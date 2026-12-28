@@ -159,15 +159,14 @@ export default function RailwayGuide() {
                     <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className={link}>
                       Instabox
                     </a>
-                    ,{" "}
+                    . ComputeSDK covers 34 providers with one key,{" "}
                     <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className={link}>
                       Agent37
                     </a>{" "}
-                    is the cheapest, and{" "}
+                    is the cheapest, and Boat lets you choose an environment. See{" "}
                     <Link href="/docs#providers" className={link}>
-                      the others
-                    </Link>{" "}
-                    work too.
+                      all providers
+                    </Link>.
                   </>,
                   "A sign-in for your agents: ChatGPT for Codex, a Claude account or an OpenCode key.",
                   "T3 Code or OpenCode 2 on your computer.",
@@ -264,7 +263,7 @@ vb opencode`}</Block>
                   ],
                 ]}
               />
-              <p>Three more are optional:</p>
+              <p>Two more are optional:</p>
               <List
                 items={[
                   <>
@@ -275,15 +274,7 @@ vb opencode`}</Block>
                     .
                   </>,
                   <>
-                    <Code>VMBRIDGE_ENABLE_AWS_PROVIDER</Code>: set it to <Code>1</Code> to use{" "}
-                    <a href={`${github}/blob/main/docs/PROVIDERS.md`} className={link}>
-                      AWS
-                    </a>
-                    , which is experimental.
-                  </>,
-                  <>
-                    <Code>VMBRIDGE_ENABLE_SSH_PROVIDER</Code>: set it to <Code>1</Code> to use your own Linux machines over SSH, which is experimental
-                    too.
+                    <Code>VMBRIDGE_ENABLE_SSH_PROVIDER</Code>: set it to <Code>1</Code> to use your own Linux machines over SSH, which is experimental.
                   </>,
                 ]}
               />
@@ -299,7 +290,7 @@ vb opencode`}</Block>
 
             <Section id="updates" title="Updates">
               <p>
-                The template follows the repository&apos;s main branch, where every merge is a release. When there is a new one, Railway shows an
+                The template follows the repository&apos;s main branch, which can be ahead of the latest release. When main changes, Railway shows an
                 update in your project. Apply it there to build and run the new version. Your data stays on the volume.
               </p>
               <List

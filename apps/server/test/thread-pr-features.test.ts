@@ -156,6 +156,8 @@ describe("thread and pull request features across a mixed fleet", () => {
       secretProviderSettings: true,
       secretReferences: true,
       secretRequestReferences: true,
+      pastedSecretFiles: true,
+      pastedSecretReferences: true,
       featureFlags: { secretProviders: true },
     };
     for (const configs of [
@@ -167,14 +169,15 @@ describe("thread and pull request features across a mixed fleet", () => {
       expect(config.threadFind).not.toBe(true);
       expect(config.threadFindProgressive).not.toBe(true);
       expect(config.threadResumeCompletionMarker).not.toBe(true);
+      expect(config.pastedSecretFiles).not.toBe(true);
       expect(hub.descriptor().capabilities).not.toHaveProperty("threadStop");
       hub.close();
     }
     const { hub } = setup({ configs: { vm1: current, vm2: current } });
     expect(hub.descriptor().capabilities).toMatchObject({ threadStop: true, pullRequests: true, threadPullRequests: true, threadPullRequestLinking: true });
     const config = hub.config();
-    expect(config).toMatchObject({ threadFind: true, threadFindProgressive: true, threadResumeCompletionMarker: true });
-    for (const key of ["secretProviderSettings", "secretReferences", "secretRequestReferences", "threadFindServerSkills"]) expect(config[key]).not.toBe(true);
+    expect(config).toMatchObject({ threadFind: true, threadFindProgressive: true, threadResumeCompletionMarker: true, pastedSecretFiles: true });
+    for (const key of ["secretProviderSettings", "secretReferences", "secretRequestReferences", "pastedSecretReferences", "threadFindServerSkills"]) expect(config[key]).not.toBe(true);
     expect((config.featureFlags as Wire)?.secretProviders).not.toBe(true);
     hub.close();
   });

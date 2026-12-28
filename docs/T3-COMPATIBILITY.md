@@ -77,7 +77,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `orchestration.dispatchCommand` | Partial | Side chats follow their source VM. Fresh context and side chats require support there. Ordinary stop is advertised when the fleet supports it. VM Bridge can acknowledge metadata changes and messages before replaying them on wake. A later rejection can appear as a reverted change. |
 | `orchestration.launchThread` | Partial | Honors root on the primary VM. A managed repository defaults to a worktree when no strategy is supplied. Scratch threads stay on the home VM. |
-| `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged: a full snapshot, then only what changed, at most twice a second. Resume cursors are not used. |
+| `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged: a full snapshot, then only what changed, at most five times a second. Resume cursors are not used. |
 | `orchestration.subscribeThread` | Compatible | Live from the VM while it is awake, the saved copy while it sleeps. |
 | `orchestration.getThreadProjection` | Partial | Asleep: the saved copy, which ignores `fields` and `subagentId`. |
 | `orchestration.getArchivedShellSnapshot` | Compatible | Answered by VM Bridge from the merged shell. |
@@ -171,7 +171,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `projects.listEntries` | Partial | Awake only. |
 | `projects.listIgnoredFiles` | Partial | Awake only. |
-| `projects.readFile` | Partial | Awake only. |
+| `projects.readFile` | Partial | Saved text previews from replies and CSV or TSV reads work during sleep. Only a missing preview linked from a reply can wake the owner, and only for a device with full access. Other reads require an awake VM. |
 | `projects.searchContents` | Partial | Awake only. |
 | `projects.searchEntries` | Partial | Asleep: searched in the file list the VM saved as it went to sleep, or in GitHub's tree for the branch, and the VM starts waking. Fails when neither is available. |
 | `projects.writeFile` | Compatible | Wakes. |
@@ -298,7 +298,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `attachments.createUploadUrl` | Compatible | VM Bridge takes the upload and hands it to the VM with the message that sends it. |
 | `attachments.delete` | Compatible | |
-| `assets.createUrl` | Partial | Asleep: only uploads VM Bridge still holds, thread images it kept and project icons. |
+| `assets.createUrl` | Partial | Saves attachments and eligible local file links when a reply finishes, even with no viewers. Serves saved files, held uploads and project icons during sleep. A request or retry for a missing thread or workspace file wakes its VM unless the device is view-only. An authorized request for a live MCP app document can also wake the VM. |
 | `assets.persistChatAttachments` | Compatible | Persists inline images on the owner or holds them under native IDs for up to 24 hours until a message assigns them to a VM. |
 | `secrets.answerRequest` | Compatible | A sleeping VM's run has ended, so it answers `agent_stopped`, as T3 does. |
 | `agentFeedback.answerRequest` | Compatible | Wakes. |
@@ -446,7 +446,7 @@ Unrecognized routes handled by the T3 gateway return 404 (`unsupported_bridge_ro
 | `POST /api/projects/mutate` | Partial | Uses the same routing and folder restrictions as projects.mutate. |
 | `POST /api/pull-requests/diff` | Compatible | Wakes. |
 | `POST /api/attachments/upload/*` | Compatible | VM Bridge holds the upload until a message sends it to a VM. |
-| `GET /api/assets/*` | Partial | A link to a sleeping VM's file answers 404, except uploads VM Bridge holds, thread images it kept and project icons. |
+| `GET /api/assets/*` | Partial | Saved files support downloads and video seeking during sleep. A missing link returns 404 without waking a VM. Clients can request a fresh URL with `assets.createUrl`. |
 | `GET /api/preview-stream/*` | Partial | Only a tab's stream (`/api/preview-stream/ws`) is relayed, to the VM that owns the tab's thread. |
 | `GET /api/preview/tunnel` | Partial | Requires `terminal:operate` and a media ticket. Routes only to ports currently reported by connected VMs. An unreachable listed service can produce 503. |
 | `POST /api/auth/pairing-token` | Partial | Managers can approve compatible connected and known sleeping VMs. Credentials for sleepers are issued on first use. |

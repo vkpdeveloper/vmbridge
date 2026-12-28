@@ -2,6 +2,20 @@
 
 An agent in a VM Bridge thread can work on another T3 Code machine. The link belongs to the T3 server running that thread. Other agents on that same VM can also use it, within the access level you grant. Giving a device permission to approve links is separate from granting an agent access to another machine.
 
+## Let agents reach your other VMs
+
+By default an agent's T3 tools see only the VM it runs on. To let agents list, search and read the threads on your other VMs, and start work there, pick a level under **Settings > VMs > Agent access to other VMs**. It is off until you do. Turning it off, or picking another level, ends the old access at once, also for calls under way.
+
+The levels are T3's own. **Read only** never starts, messages or wakes anything. Below **Full access**, agents can start threads on the other VMs and message only the threads they started. **Full access** lets them message and change any thread there. An agent never gets more than its own thread allows.
+
+An agent on one VM can then act on all of them, so a harmful instruction hidden in one repository could reach the others. These VMs are always left out, both ways:
+
+- VMs you marked as not trusted.
+- VMs of a repository kept separate, apart from that repository's other VMs.
+- VMs made for one thread or for `vmbridge exec --rm`, and VMs with limited internet access.
+
+Each VM's T3 gets one link, to VM Bridge itself, over a private route that works only for that VM. A moved or rebuilt VM gets a new one. Lists, search and threads on sleeping VMs come from what VM Bridge saved and wake nothing. A message or a new thread can wake or create a VM, within your budget. Creating, changing and deleting projects, moving threads and automations on the other VMs stay with you. VM Bridge on Cloudflare cannot link VMs, so it has no such setting.
+
 ## Device permissions
 
 Every paired device can manage linked environments by default, including existing devices when you upgrade. This lets the device approve and remove links and explicitly confirm creating a VM, which may incur charges. Pairing alone never links a machine or creates a VM.
@@ -19,7 +33,7 @@ Ask the agent to link a machine. In the T3 request card, choose a machine and an
 - **A managed VM** has a private address in `vmbridge links`. Enter `https://<vm-id>.vmbridge.invalid` and the confirmation word `LINK` in the code field. This can wake the named VM. VM Bridge asks that VM for a one-time T3 code at the access level selected.
 - **A new VM** requires an open request card. Enter `https://new.vmbridge.invalid` and the confirmation word `CREATE`. This can incur charges. VM Bridge uses the configured default provider, size and budget rules. For a registered repository it prepares a fresh checkout and registers the project on the new VM. Uncommitted edits do not follow. Repeated answers to the same card reuse the reservation. If setup fails after creation, check the dashboard for the allocated VM before trying a different card.
 
-The confirmation words are actions available only to authorized devices. They are not credentials. These special addresses are interpreted by VM Bridge and do not require DNS. The AWS provider uses an unused EC2 instance you selected in Accounts. It never launches new EC2 instances. Providers that create machines can provision a new one.
+The confirmation words are actions available only to authorized devices. They are not credentials. These special addresses are interpreted by VM Bridge and do not require DNS. Every provider but SSH can create a new one for it. SSH uses a machine you listed in Accounts that no VM holds.
 
 ## Prepare a test run before linking
 
@@ -71,7 +85,7 @@ An agent on a VM can give a task to a linked machine, end its turn and continue 
 - **Links VM Bridge carries** (this computer and managed VMs): the VM sleeps as usual. VM Bridge checks the task every 15 seconds and wakes the VM once it ended. If the other machine is offline, the VM stays asleep until it answers.
 - **Links the VM opened directly**, such as a Tailscale address: VM Bridge cannot check the task, so the VM stays awake until it ends. It also stays awake if that machine goes offline before the task ends.
 
-When AWS takes a spot instance back, VM Bridge connects to it again once AWS has capacity, and T3 then collects the result. A spent budget that refuses wakes also refuses these.
+When AWS takes a spot instance back, VM Bridge brings the VM back on that machine or another one, and T3 then collects the result. A spent budget that refuses wakes also refuses these.
 
 ## Boundaries
 

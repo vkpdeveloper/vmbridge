@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { agents, providers, type Provider } from "@/lib/data";
+import { agents, providerList, providers, type Provider } from "@/lib/data";
 import { useMedia } from "@/lib/hooks";
 import { AgentLogo, Logo, ProviderLogo, T3Logo } from "./brand";
 
@@ -22,11 +22,11 @@ export const steps: Step[] = [
     links: [false, false],
     paired: false,
     vm: "none",
-    log: () => ["$ vmbridge", "VM Bridge 1.1.59 is running.", "  This machine        http://127.0.0.1:3774/dashboard"],
+    log: () => ["$ vmbridge", "VM Bridge 1.1.73 is running.", "  This machine        http://127.0.0.1:3774/dashboard"],
   },
   {
     title: "Choose a provider",
-    body: "Paste a key for Instabox, Agent37, boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead or ComputeSDK in the dashboard. Pick a VM size and how long a VM may sit idle.",
+    body: `Choose a provider in the dashboard. VM Bridge supports ${providerList}. Pick a VM size and how long a VM may sit idle.`,
     links: [false, false],
     paired: false,
     vm: "pick",

@@ -4,12 +4,16 @@ import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
-import { Admin } from "./admin.ts";
+import { Admin, type MenubarInstall } from "./admin.ts";
+import { CapySandboxes } from "./capy.ts";
+import { CapyConnector } from "./bun/capy-connector.ts";
 import { recordAccess } from "./auth/access-log.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
 import { importAuthFiles } from "./bun/auth-files.ts";
 import { copyDatabase } from "./bun/backups.ts";
+import { fillMcpServer, localMcpServers } from "./bun/local-mcp.ts";
+import { startMcpCommand } from "./bun/mcp-command.ts";
 import { PrivatePeers } from "./bun/peer-routes.ts";
 import { bunMachine } from "./bun/machine.ts";
 import { openDashboard } from "./bun/dashboard.ts";
@@ -41,9 +45,10 @@ import { publicOrigin, wantedHosts } from "./bun/network.ts";
 import { Secrets, type Settings, type Plaintext } from "./settings.ts";
 import type { Sql } from "./sql.ts";
 import type { Store } from "./store.ts";
-import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
+import { CloudflareTunnel, requestOrigin, tunnelMode, tunnelTokenSecret } from "./bun/tunnel.ts";
 import { gzipJson } from "./bun/compress.ts";
 import { releaseCheck } from "./release.ts";
+import { Updates, type UpdatesDeps } from "./updates.ts";
 import type { Viewer } from "./gateway/relay.ts";
 
 /** A T3 client's RPC socket, or a relayed stream's: a preview tab's or a dev server's. */
@@ -179,7 +184,9 @@ export interface StartOptions {
    * Installs the latest release and restarts VM Bridge on it, for the dashboard's Update button. It rejects when the
    * install fails; when it works, this process is stopped before it settles. Without it the dashboard shows the command.
    */
-  installUpdate?: () => Promise<void>;
+  installUpdate?: NonNullable<UpdatesDeps["install"]>;
+  /** The menu bar app on this Mac, for the dashboard to install. */
+  menubar?: MenubarInstall;
   /** Fail when VM Bridge does not listen this long after its database is ready. Without it a start may take any time. */
   startWithinMs?: number;
 }
@@ -237,6 +244,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
     openSocket,
     resolve: async (hostname) => (await Bun.dns.lookup(hostname)).map((entry) => entry.address),
     machine: bunMachine(dir),
+    mcp: { servers: localMcpServers, fill: fillMcpServer, start: startMcpCommand },
     peers(hub) {
       peers = new PrivatePeers(hub, async () => {
         const file = Bun.file(join(homedir(), ".t3", "userdata", "server-runtime.json"));
@@ -259,15 +267,27 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const served = () => ({ hosts: listeners.hosts(), port: listeners.port, fixed: host !== undefined, localNetwork: settings.get("localNetwork"), publicUrl });
   network = new BunNetwork({ served, applyAddresses: () => listeners.apply(), settings, secrets, tunnel: () => tunnel });
   // Only the release binary checks (below): from source, `git pull` updates.
-  const release = releaseCheck(settings, version);
-  const update = {
-    available: release.available,
-    how: options.installUpdate ? ("dashboard" as const) : ("command" as const),
+  // Its notification waits for the next run of `updates.job`. The first check runs before the menu bar app has connected,
+  // and VM Bridge's own notifications show Script Editor's icon.
+  const release = releaseCheck(settings, version, () => fleet.emit("changed"));
+  const updates = new Updates({
+    settings,
+    store: bridge.store,
+    fleet,
+    release: compiled ? release : { ...release, refresh: async () => false },
+    how: options.installUpdate ? "dashboard" : "command",
+    temporaryAddress: () => {
+      const { enabled, hostname } = settings.get("cloudflareTunnel");
+      return enabled && tunnelMode(hostname, secrets.has(tunnelTokenSecret)) === "quick";
+    },
     install: options.installUpdate ?? null,
-  };
-  const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update });
+  });
+  const capySandboxes = new CapySandboxes(bridge.store.db, settings, secrets, fleet, traffic);
+  const capy = new CapyConnector({ secrets, traffic, fleet, sandboxes: capySandboxes, dir });
+  const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, updates, menubar: options.menubar ?? null, capy });
   gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
-  if (process.platform === "darwin") {
+  // Bun sets NODE_ENV in tests, whose notices are not for the person at this Mac.
+  if (process.platform === "darwin" && process.env.NODE_ENV !== "test") {
     fleet.on("notice", (notice) => {
       if (!admin.notified) notifyMac(notice);
     });
@@ -395,6 +415,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   await listeners.start();
   tunnel = new CloudflareTunnel({ settings, secrets, traffic, dir, listen: (tunnelPort) => listen("127.0.0.1", tunnelPort, true) });
   void tunnel.apply();
+  void capySandboxes.clearUnfinished().then(() => (stopping ? undefined : capy.apply()));
 
   // Installed local skills and instructions files follow edits on this machine. Reading a few small files is cheaper than watching them reliably.
   skills.instructions.refresh();
@@ -427,9 +448,10 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const stopJobs = runJobs([
     ...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }),
     localSkills,
+    { name: "Capy sandboxes", everyMs: 120_000, run: () => capySandboxes.maintain(capy.status().state === "running") },
     compact,
     ...(host ? [] : [addresses]),
-    ...(compiled ? [release.job] : []),
+    ...(compiled ? [release.job, updates.job] : []),
   ]);
   // Timers first run an hour from now, and a server restarted more often than that would never refresh an idle Boat
   // connection. Workers' first alarm already runs every job.
@@ -464,7 +486,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       gateway.close(restarting);
       peers?.close();
       await commands.ended();
-      await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
+      await Promise.all([tunnel.stop(), capy.stop(), listeners.stop(), dashboard.stop(), bridge.mcpTunnels.close()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.
       if (!restarting) await Promise.all([hub.sleepIdle(15_000), moves.stop(15_000)]);

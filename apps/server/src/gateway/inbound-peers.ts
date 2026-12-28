@@ -5,7 +5,8 @@ import type { Hub } from "./hub.ts";
 import { PeerMcp } from "./peer-mcp.ts";
 import {
   challenge,
-  destination,
+  endTarget,
+  linkScope,
   prepareTarget,
   redeemTarget,
   redirectUri,
@@ -147,7 +148,7 @@ export class InboundPeers {
       this.save(current);
       this.mcp.limitExpiry(current);
     } catch (error) {
-      await this.endTarget(grant.id, added.target);
+      await endTarget(this.hub, grant.id, added.target);
       throw error;
     }
   }
@@ -345,10 +346,7 @@ export class InboundPeers {
     const token = newToken();
     const seconds = Math.min(clientSessionMs / 1000, ...issued.map((entry) => entry.seconds));
     this.save({ ...grant, targets, hash: hashToken(token), state: "active", expiresAt: started + seconds * 1000 });
-    const scopes = ["orchestration:read"];
-    if (grant.access !== "read-only") scopes.push("orchestration:operate");
-    if (grant.access === "full-access") scopes.push("settings:write", "source-control:write");
-    return Response.json({ access_token: token, token_type: "Bearer", expires_in: seconds, scope: scopes.join(" ") });
+    return Response.json({ access_token: token, token_type: "Bearer", expires_in: seconds, scope: linkScope(grant.access) });
   }
 
   private async revoke(grant: Grant) {
@@ -357,13 +355,7 @@ export class InboundPeers {
       this.grants().filter((row) => row.id !== grant.id),
     );
     this.mcp.close(grant.id);
-    if (grant.state === "active") await Promise.allSettled(grant.targets.map((target) => this.endTarget(grant.id, target)));
-  }
-
-  private async endTarget(id: string, target: Target) {
-    if (target.sealed === null) return;
-    const { send } = await destination(this.hub, target, AbortSignal.timeout(3000), false);
-    await send("/oauth/mcp/revoke", new URLSearchParams({ token: targetBearer(this.hub, id, target) }));
+    if (grant.state === "active") await Promise.allSettled(grant.targets.map((target) => endTarget(this.hub, grant.id, target)));
   }
 
   expire() {

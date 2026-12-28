@@ -1,5 +1,6 @@
 import {
   agentFeedbackModes,
+  fleetAccessLevels,
   agentKinds,
   envUndoMs,
   hostPattern,
@@ -19,13 +20,14 @@ import {
   type UsageReport,
   type VmInfo,
   type VmSize,
-  type BridgeUpdate,
   type OpenCodeConnection,
   type BoatOutcome,
   type AccessAction,
   type AccessReport,
   type DeviceAccess,
   type AgentProfile,
+  type CapyInfo,
+  raisedLimitVcpus,
 } from "@vmbridge/contracts";
 import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
@@ -33,6 +35,7 @@ import { accessEvents, browserName, recordAccess } from "./auth/access-log.ts";
 import { InvalidPassword, isLoopback, publicMinLength, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
 import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
+import { type CapyControl, capyProviders, dockTokenSecret, isDockToken } from "./capy.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -48,14 +51,16 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity, type Wire } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { defaultIdleMinutes, hasSize, isProvider, machineLabel, providerEnabled, providers, sizeOf } from "./providers/index.ts";
+import { defaultIdleMinutes, defaultInstaboxTemplate, hasSize, isProvider, machineLabel, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import type { Notifications } from "./notifications.ts";
 import { envVars, machineName, repoEnvVars, saveEnvVars, saveRepoEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
+import { McpError, type McpServers } from "./mcp/servers.ts";
 import { MoveRefused, type Moves } from "./moves.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
+import type { Updates } from "./updates.ts";
 import { hoursElsewhere, type Usage } from "./usage.ts";
 import { asleepDiskOnly, priceIs, pricedSizes } from "./pricing.ts";
 import { usualWake } from "./wake-times.ts";
@@ -88,14 +93,21 @@ export interface RequestOrigin {
   secure: boolean;
 }
 
+/** The menu bar app on the Mac VM Bridge runs on. */
+export interface MenubarInstall {
+  installed(): boolean;
+  /** Installs and opens it. */
+  install(): Promise<void>;
+}
+
 export interface AdminDeps {
   version: string;
   startedAt: number;
   network: BridgeNetwork;
   /** Where the dashboard password is set instead of the dashboard, such as a Worker's secret. Null when it can be changed here. */
   passwordSource: string | null;
-  /** A newer VM Bridge release, or null, how this runtime moves to it, and the install the Update button runs, if it has one. */
-  update: { available: () => string | null; how: BridgeUpdate["how"]; install: (() => Promise<void>) | null };
+  updates: Updates;
+  menubar: MenubarInstall | null;
   settings: Settings;
   secrets: Secrets;
   store: Store;
@@ -113,11 +125,14 @@ export interface AdminDeps {
   openCodeSessions: OpenCodeSessions;
   pullRequests: PullRequests;
   skills: Skills;
+  mcp: McpServers;
   usage: Usage;
   budget: Budget;
   notifications: Notifications;
   commands: Commands;
   ports: VmPorts;
+  /** Null where Capy's connector cannot run. */
+  capy: CapyControl | null;
 }
 
 export class BadRequest extends Error {}
@@ -160,7 +175,7 @@ const text = (value: unknown, label: string) => {
 export function vmChoice({ provider, size }: Record<string, unknown>) {
   if (provider !== undefined && !isProvider(provider)) throw new BadRequest("Unknown provider.");
   if (size !== undefined && typeof size !== "string") throw new BadRequest("Pick a size.");
-  return { provider, size };
+  return { provider, size, ...(size !== undefined && { asked: true }) };
 }
 
 /** Environment variables as sent, each with a name and value VMs can have. */
@@ -191,9 +206,8 @@ function timeRange(request: Request) {
  * VM Bridge makes for clients to copy, such as pairing links and OpenCode passwords.
  */
 export class Admin {
-  /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
-  private installing = false;
-  private installError: string | null = null;
+  /** The dashboard's install of the menu bar app: whether it runs, and why the last one failed. */
+  private menubarInstall: { installing: boolean; error: string | null } = { installing: false, error: null };
   /** Values of environment variables removed in the last seconds, for Undo. In memory alone, and never in a response. */
   private readonly removedEnv = new Map<string, { value: string }>();
   /** Event streams of the menu bar app on this machine that take care of notices: it shows them, or the user turned them off there. */
@@ -240,18 +254,19 @@ export class Admin {
       // Before the session check: Boat's page sends the browser here from another site, which never brings the
       // dashboard's SameSite=Strict cookie. The sign-in's state is what proves the person started it (see BoatSignIn).
       if (path === "/providers/boat/callback" && request.method === "GET") return await this.boatCallback(request, address);
+      if (path === "/mcp/callback" && request.method === "GET") return await this.mcpCallback(request, address);
       if (!auth.authenticated(request)) return json({ error: "Log in first." }, 401);
       return await this.route(request, path, origin);
     } catch (error) {
       if (error instanceof TooManyAttempts) return json({ error: error.message }, 429);
       if (error instanceof MoveRefused) return json({ error: error.message }, 409);
-      if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof SkillError || error instanceof InstructionsError || error instanceof FolderNotListed) return json({ error: error.message }, 400);
+      if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof SkillError || error instanceof McpError || error instanceof InstructionsError || error instanceof FolderNotListed) return json({ error: error.message }, 400);
       return json({ error: message(error) }, 500);
     }
   }
 
   private async route(request: Request, path: string, { address, secure }: RequestOrigin): Promise<Response> {
-    const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, skills } = this.deps;
+    const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, skills, mcp } = this.deps;
     const method = request.method;
     const [, section, id, action, item] = path.split("/");
     const place = { device: browserName(request), address };
@@ -294,21 +309,25 @@ export class Admin {
       return json({ ok: true });
     }
     if (path === "/overview" && method === "GET") return json(this.overview());
+    if (path === "/update/check" && method === "POST") {
+      return json({ checked: await this.deps.updates.check(), available: this.deps.updates.status()?.version ?? null });
+    }
     if (path === "/update" && method === "POST") {
-      const { install, available } = this.deps.update;
-      if (!install || !available()) throw new BadRequest("There is no update to install from the dashboard.");
-      if (!this.installing) {
-        this.installing = true;
-        this.installError = null;
-        // When the install works, VM Bridge restarts on the new release before this settles.
-        void install()
-          .catch((error) => {
-            this.installError = message(error);
-          })
-          .finally(() => {
-            this.installing = false;
-            fleet.emit("changed");
-          });
+      if (!this.deps.updates.install()) throw new BadRequest("There is no update to install from the dashboard.");
+      return json({ ok: true }, 202);
+    }
+    if (path === "/menubar" && method === "POST") {
+      const { menubar } = this.deps;
+      if (!menubar) throw new BadRequest("VM Bridge can't install the menu bar app from here.");
+      if (!this.menubarInstall.installing) {
+        this.menubarInstall = { installing: true, error: null };
+        void menubar
+          .install()
+          .then(
+            () => (this.menubarInstall = { installing: false, error: null }),
+            (error) => (this.menubarInstall = { installing: false, error: message(error) }),
+          )
+          .finally(() => fleet.emit("changed"));
         fleet.emit("changed");
       }
       return json({ ok: true }, 202);
@@ -408,7 +427,33 @@ export class Admin {
       }
       const changed = await this.deps.network.change(id, input);
       if (changed && id === "cloudflare" && (input.token === null || input.token)) note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
-      return changed ? json(changed) : json({ error: "Not found." }, 404);
+      if (!changed) return json({ error: "Not found." }, 404);
+      // The overview says whether the address is temporary.
+      fleet.emit("changed");
+      return json(changed);
+    }
+
+    if (path === "/capy" && this.deps.capy) {
+      const { capy } = this.deps;
+      if (method === "POST") {
+        const { token = "", provider } = await body(request);
+        const pasted = text(token, "The dock token");
+        if (!isProvider(provider) || !capyProviders.includes(provider) || !settings.get("providers").includes(provider)) throw new BadRequest("Choose a provider that Capy can use.");
+        // Without a token only the provider changes.
+        if (pasted ? !isDockToken(pasted) : !secrets.has(dockTokenSecret)) throw new BadRequest("That is not a dock token. Copy the whole token from Capy, starting with capyk_.");
+        settings.set("capyProvider", provider);
+        if (pasted) {
+          capy.connect(pasted);
+          note("secret-changed", "Capy dock token");
+        }
+        fleet.emit("changed");
+        return json(this.capyInfo());
+      }
+      if (method === "DELETE") {
+        await capy.disconnect();
+        note("secret-removed", "Capy dock token");
+        return json(this.capyInfo());
+      }
     }
 
     if (section === "providers") {
@@ -416,19 +461,33 @@ export class Admin {
         const shown = providerIds.filter((provider) => providerEnabled(provider) || settings.get("providers").includes(provider));
         const problems = this.deps.traffic.problems();
         const failures = store.vmFailures(Date.now() - 7 * 86_400_000);
-        return json(shown.map((provider): ProviderListing => ({ ...this.providerInfo(provider, problems), wake: usualWake(store, provider), failures: failures.get(provider) ?? 0 })));
+        return json(shown.map((provider): ProviderListing => ({ ...this.providerInfo(provider, problems), wake: usualWake(store, provider), failures: failures.get(provider) ?? 0, keySetup: providers[provider].keySetup ?? null })));
       }
       if (!isProvider(id)) return json({ error: "Unknown provider." }, 404);
       const definition = providers[id];
       if (!action && method === "PUT") {
         const { values } = await body(request);
         if (!values || typeof values !== "object") throw new BadRequest("Send the provider's values.");
-        const options = { ...settings.get("providerOptions")[id] };
+        const previous = settings.get("providerOptions")[id];
+        const options = { ...previous };
         // Every value is checked before any is saved.
         for (const field of definition.fields) {
           const value = (values as Record<string, unknown>)[field.key];
           if (value === undefined) continue;
           if (value !== null && typeof value !== "string") throw new BadRequest(`${field.label} must be text.`);
+          if (id === "instabox" && field.key === "template" && value?.trim() && !field.options?.some((option) => option.value === value.trim())) {
+            throw new BadRequest("Pick one of Instabox's templates.");
+          }
+        }
+        const { region } = values as { region?: string | null };
+        if (definition.spot && region !== undefined) {
+          const regionOf = (saved?: string | null) => saved?.trim() || definition.fields.find(({ key }) => key === "region")?.options?.[0]?.value;
+          // Machines are only seen in the region of the settings, so those left in the old one would be billed unseen.
+          if (regionOf(region) !== regionOf(options.region)) {
+            const held = store.vms().filter((vm) => vm.provider === id && vm.state !== "gone").length;
+            if (held) throw new BadRequest(`You have ${held} ${definition.label} ${held === 1 ? "VM" : "VMs"} in this region. Delete ${held === 1 ? "it" : "them"} before you change the region.`);
+            if (fleet.bases.running(id) || store.builders(id).length) throw new BadRequest(`${definition.label} is still setting up in this region. Change it once that is done.`);
+          }
         }
         for (const field of definition.fields) {
           const value = (values as Record<string, string | null | undefined>)[field.key];
@@ -443,7 +502,8 @@ export class Admin {
           } else if (trimmed) options[field.key] = trimmed;
           else delete options[field.key];
         }
-        const moved = options.region !== settings.get("providerOptions")[id]?.region;
+        const templateChanged = id === "instabox" && (previous?.template ?? defaultInstaboxTemplate) !== (options.template ?? defaultInstaboxTemplate);
+        const moved = options.region !== previous?.region || templateChanged;
         settings.set("providerOptions", { ...settings.get("providerOptions"), [id]: options });
         // New values, such as a key replacing one the provider refused, try a failed setup again, and recheck the
         // provider at once so a failure from the old key clears (or shows again) now, not at the next check.
@@ -462,6 +522,14 @@ export class Admin {
       if (action === "options" && method === "GET") {
         const field = new URL(request.url).searchParams.get("field") ?? "";
         return json(await fleet.driver(id).options(field));
+      }
+      if (action === "limit") {
+        const driver = fleet.driver(id);
+        if (method === "GET") return json((await driver.limit?.()) ?? null);
+        if (method === "POST" && driver.raiseLimit) {
+          await driver.raiseLimit(raisedLimitVcpus);
+          return json({ ok: true });
+        }
       }
       if (action === "add" && method === "POST") {
         if (!providerEnabled(id)) throw new BadRequest(`Start VM Bridge with --enable-${id}-provider first.`);
@@ -719,6 +787,9 @@ export class Admin {
       else if (input.agent === "claude" && input.method === "auth-token") {
         const baseUrl = input.baseUrl == null ? "" : text(input.baseUrl, "The base URL");
         profile = { agent: "claude", method: "auth-token", name, token, baseUrl: baseUrl || null };
+      } else if (input.agent === "codex" && input.method === "api-key") {
+        const baseUrl = input.baseUrl == null ? "" : text(input.baseUrl, "The base URL");
+        profile = { agent: "codex", method: "api-key", name, token, baseUrl: baseUrl || null };
       } else if ((input.agent === "opencode" || input.agent === "grok") && input.method === "api-key") profile = { agent: input.agent, method: "api-key", name, token };
       else if (input.agent === "pi" && input.method === "api-key") profile = { agent: "pi", method: "api-key", name, token, provider: text(input.provider, "The Pi provider") };
       else throw new BadRequest("Unknown sign-in method.");
@@ -798,6 +869,17 @@ export class Admin {
         const mode = agentFeedbackModes.find((entry) => entry === input.agentFeedback);
         if (!mode) throw new BadRequest("Pick off, on-request or auto.");
         if (mode !== settings.get("agentFeedback")) hub.setAgentFeedback(mode);
+      }
+      if (input.fleetAccess !== undefined) {
+        const level = fleetAccessLevels.find((entry) => entry === input.fleetAccess);
+        if (!level) throw new BadRequest("Pick what agents may do on your other VMs.");
+        if (!hub.fleetLinks) throw new BadRequest("VM Bridge cannot link VMs here.");
+        hub.fleetLinks.set(level);
+      }
+      if (input.autoUpdate !== undefined) {
+        if (typeof input.autoUpdate !== "boolean") throw new BadRequest("Turn automatic updates on or off.");
+        if (this.deps.updates.automatic === null) throw new BadRequest("VM Bridge can't update itself here.");
+        settings.set("autoUpdate", input.autoUpdate);
       }
       if (input.machineName !== undefined) {
         const name = machineName(text(input.machineName, "The machine name"));
@@ -910,6 +992,28 @@ export class Admin {
       }
     }
 
+    // MCP servers for the agents on every VM. Keys go in and never come out.
+    if (section === "mcp") {
+      if (id === "local" && !action && method === "GET") return json(mcp.local());
+      if (!id && method === "POST") {
+        const input = await body(request);
+        const added = input.local === undefined ? mcp.add(text(input.name, "The name"), input.transport) : mcp.addLocal(text(input.local, "The server"), input.values);
+        note("secret-changed", `MCP server ${added.name}`);
+        return json(added);
+      }
+      if (id && !action && method === "DELETE") {
+        mcp.remove(id);
+        note("secret-removed", `MCP server ${id}`);
+        return json({ ok: true });
+      }
+      if (id && action === "check" && method === "POST") {
+        // A program can take a minute to start, so the answer comes with the overview.
+        void mcp.check(id);
+        return json(mcp.info(id));
+      }
+      // The dashboard's own origin, checked above, is where the browser comes back to.
+      if (id && action === "sign-in" && method === "POST") return json({ url: await mcp.startSignIn(id, request.headers.get("origin") ?? "") });
+    }
     if (path === "/instructions" && method === "GET") return json(skills.instructions.saved());
     if (section === "instructions" && id && isInstructionName(id) && !action && method === "PUT") {
       const input = await body(request);
@@ -1062,6 +1166,7 @@ export class Admin {
       .filter((field) => field.kind === "secret" && secrets.has(`provider.${id}.${field.key}`))
       .map((field) => field.key);
     const all = providerValues(settings, secrets, id);
+    const { sizes, defaultSize } = this.deps.fleet.machineSizes(id);
     // Boat is the only provider with a sign-in.
     const signIn = definition.signIn ? this.deps.boat.status() : null;
     return {
@@ -1070,11 +1175,12 @@ export class Admin {
       website: definition.website,
       fields: definition.fields,
       existingMachines: definition.existingMachines === true,
+      autoSize: definition.autoSize === true,
       features: definition.features,
-      sizes: pricedSizes(id),
+      sizes: pricedSizes(id, sizes),
       priceIs: priceIs(id),
       asleepDiskOnly: asleepDiskOnly(id),
-      defaultSize: definition.defaultSize,
+      defaultSize,
       defaultIdleMinutes: defaultIdleMinutes(id),
       values,
       secretsSet,
@@ -1109,6 +1215,15 @@ export class Admin {
       void fleet.reconcile(id);
     }
     this.providersChanged();
+  }
+
+  /** The browser comes back here from an MCP server's sign-in: from another site, as from Boat's, so without the cookie. */
+  private async mcpCallback(request: Request, address: string): Promise<Response> {
+    const { outcome, name } = await this.deps.mcp.finishSignIn(new URL(request.url).searchParams);
+    if (outcome === "connected") recordAccess(this.deps.store.db, "secret-changed", { device: browserName(request), address }, `MCP server ${name}`);
+    else if (!name) this.deps.traffic.refused({ path: "MCP sign-in callback", reason: "No sign-in started here matches it." });
+    const location = `/dashboard?${new URLSearchParams({ view: "accounts", tab: "mcp", mcp: outcome })}`;
+    return new Response(null, { status: 303, headers: { location, "referrer-policy": "no-referrer", "cache-control": "no-store" } });
   }
 
   /**
@@ -1153,15 +1268,6 @@ export class Admin {
     this.deps.fleet.emit("changed");
     // T3's agent list labels agents with the provider when there is only one.
     this.deps.hub.emit("config");
-  }
-
-  private availableUpdate(): BridgeUpdate | null {
-    const version = this.deps.update.available();
-    if (!version) return null;
-    // An update that was undone restarted VM Bridge, so its reason comes from the database.
-    const undone = this.deps.settings.get("failedUpdate");
-    const error = this.installError ?? (undone?.version === version ? undone.reason : null);
-    return { version, how: this.deps.update.how, installing: this.installing, error };
   }
 
   overview(): Overview {
@@ -1211,6 +1317,7 @@ export class Admin {
           providerPage: (vm.sandboxId && !vm.checkpoint && providers[vm.provider].page?.(vm.sandboxId, settings.get("providerOptions")[vm.provider] ?? {})) || null,
           size: vm.size,
           sizeLabel: machineLabel(vm),
+          arm: vm.arch === "arm64",
           reason: vm.reason,
           existingMachine: providers[vm.provider].existingMachines === true,
           state: vm.state === "ready" && openCodeWorking ? "busy" : vm.state,
@@ -1241,6 +1348,7 @@ export class Admin {
             };
           }),
           openCodeSessions,
+          workflows: hub.workflows.names(vm.id),
           t3Version: vm.t3Version,
           // An old VM never wakes, so nothing is on its way to it.
           updatePending: !vm.movedTo && fleet.behind(vm),
@@ -1279,7 +1387,7 @@ export class Admin {
         };
       });
     return {
-      bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.availableUpdate() },
+      bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.deps.updates.status(), temporaryAddress: this.deps.updates.temporaryAddress, menubar: this.deps.menubar && { installed: this.deps.menubar.installed(), ...this.menubarInstall } },
       setup: {
         provider: Boolean(defaultProvider),
         github: secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active,
@@ -1304,6 +1412,8 @@ export class Admin {
         pickVms: settings.get("pickVms"),
         t3Version: settings.get("t3Version"),
         agentFeedback: settings.get("agentFeedback"),
+        fleetAccess: hub.fleetLinks ? settings.get("fleetAccess") : null,
+        autoUpdate: this.deps.updates.automatic,
       },
       clients: clients.list(gateway.connected()),
       connectTrouble: gateway.connectTrouble(),
@@ -1321,11 +1431,31 @@ export class Admin {
       syncLocalSkills: this.deps.skills.syncAll,
       instructions: this.deps.skills.instructions.list(),
       savedInstructions: this.deps.skills.instructions.savedNames(),
+      mcp: this.deps.mcp.list(),
       machine: this.deps.skills.hasMachine,
       passwordSource: this.deps.passwordSource,
       password: { minLength: auth.minLength, short: auth.isPublic() && auth.short },
       budget: this.deps.budget.status(),
       notifications: this.deps.notifications.address(),
+      capy: this.capyInfo(),
+    };
+  }
+
+  private capyInfo(): CapyInfo | null {
+    const { capy, settings, secrets, usage, budget } = this.deps;
+    if (!capy) return null;
+    const { sandboxes, ...status } = capy.status();
+    const costs = usage.hourly();
+    const month = budget.vms(Date.now());
+    return {
+      ...status,
+      connected: secrets.has(dockTokenSecret),
+      provider: settings.get("capyProvider"),
+      canUse: capyProviders.map((id) => ({ id, label: providers[id].label, added: settings.get("providers").includes(id) })),
+      sandboxes: sandboxes.map((sandbox) => ({
+        ...sandbox,
+        cost: { ...(costs.get(sandbox.id) ?? { hourly: null, diskOnly: false }), month: month.get(sandbox.id) ?? { amount: 0, partial: false } },
+      })),
     };
   }
 

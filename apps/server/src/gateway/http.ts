@@ -14,7 +14,7 @@ import { bridgeAuth, type Hub } from "./hub.ts";
 import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
-import { keptOwner } from "./kept-images.ts";
+import { keptOwner } from "./kept-assets.ts";
 import { launchedAgent, worktreesPath } from "./opencode-launch.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
 import { portRequest } from "./ports.ts";
@@ -36,6 +36,7 @@ import {
 import type { Rpc, RpcClient } from "./rpc.ts";
 import { frameText } from "./rpc.ts";
 import { historyPage, latestOrdinal } from "./saved.ts";
+import { drawsImage } from "./smaller-images.ts";
 import type { Projection, Wire } from "./types.ts";
 import { hookPrefix } from "./webhooks.ts";
 
@@ -161,7 +162,7 @@ export class T3Gateway {
    * Connected clients also read it to check the host still answers, so reads from an address with an open socket
    * do not count. A failing device behind the same address as a connected one goes unnoticed.
    */
-  private unfollowedReads: number[] = [];
+  private unfollowedReads: { at: number; since: number; reads: number }[] = [];
   private troubleCheck?: ReturnType<typeof setTimeout>;
   /** `vb ls` and the other commands on VMs (see vms.ts). Set once the dashboard's side, which lists the VMs, is there. */
   vms?: (request: Request) => Promise<Response>;
@@ -179,6 +180,13 @@ export class T3Gateway {
     this.peers = new InboundPeers(hub);
     this.expiry = setInterval(() => {
       this.peers.expire();
+      // An idle dashboard needs a new overview when the warning expires, even if no more clients try.
+      const cutoff = Date.now() - connectTroubleWindowMs;
+      if (this.unfollowedReads.length && this.unfollowedReads[0]!.at < cutoff) {
+        const hadEnough = this.unfollowedReads.length >= connectTroubleReads;
+        this.unfollowedReads = this.unfollowedReads.filter(({ at }) => at >= cutoff);
+        if (hadEnough && !this.connectTrouble()) this.hub.fleet.emit("changed");
+      }
       for (const [socket, managedLinks] of this.sockets) {
         const { clientId } = socket.data;
         if (!clients.valid(clientId)) socket.close(1008, "Session expired");
@@ -193,14 +201,20 @@ export class T3Gateway {
 
   /** T3 clients that keep reaching VM Bridge without connecting: how many tries, since when. Null when none. */
   connectTrouble(now = Date.now()): { since: number; reads: number } | null {
-    const failed = this.unfollowedReads.filter((at) => now - at >= connectFollowMs && now - at <= connectTroubleWindowMs);
-    return failed.length >= connectTroubleReads ? { since: failed[0]!, reads: failed.length } : null;
+    const failed = this.unfollowedReads.filter(({ at }) => now - at >= connectFollowMs && now - at <= connectTroubleWindowMs);
+    if (failed.length < connectTroubleReads) return null;
+    const { since, reads } = failed.at(-1)!;
+    return { since, reads };
   }
 
   private noteEnvironmentRead(address: string | undefined) {
     if (address && [...this.sockets.keys()].some((socket) => socket.data.address === address)) return;
     const now = Date.now();
-    this.unfollowedReads = [...this.unfollowedReads.filter((at) => now - at <= connectTroubleWindowMs), now];
+    // Keep the same warning while enough prior failures will still count when this read becomes a failure.
+    // Otherwise start over, even if no dashboard was watching when the old warning expired.
+    const prior = this.unfollowedReads.slice(-connectTroubleReads).filter(({ at }) => now + connectFollowMs - at <= connectTroubleWindowMs);
+    const ongoing = prior.length === connectTroubleReads ? prior.at(-1) : undefined;
+    this.unfollowedReads.push({ at: now, since: ongoing?.since ?? prior[0]?.at ?? now, reads: (ongoing?.reads ?? prior.length) + 1 });
     // The dashboard follows fleet changes; it hears once the read has had its time to be followed.
     if (this.troubleCheck) return;
     this.troubleCheck = setTimeout(() => {
@@ -236,7 +250,7 @@ export class T3Gateway {
     // T3's desktop app strips `Origin` from its requests but its renderer still checks the answer, so a request with no
     // `Origin` gets the wildcard, as T3's own server sends. Nothing here is sent with cookies, so `*` is enough.
     response.headers.set("access-control-allow-origin", origin ?? "*");
-    response.headers.set("vary", "Origin");
+    response.headers.append("vary", "Origin");
     // Assets keep the caching T3 gives them: their URLs are signed anew for each new copy.
     if (!response.headers.has("cache-control")) response.headers.set("cache-control", "no-store");
     // T3 desktop probes a random loopback port. A negative answer is expected on a remote
@@ -614,30 +628,31 @@ export class T3Gateway {
     return notFound();
   }
 
-  /**
-   * An asset, from the VM that signed its URL. A VM that is not awake is not woken for it, and the client shows the
-   * asset as missing. An upload VM Bridge still holds is served from here, as a download unless it is an image, and
-   * so are a project logo and a thread image it kept.
-   */
+  /** Asset links carry no device credentials. Only the authenticated URL request can start a VM. */
   private async asset(request: Request, owner: string, token: string, name: string) {
     if (owner === iconOwner) {
       const file = this.hub.icons.file(token);
       if (!file) return notFound();
       return new Response(request.method === "HEAD" ? null : file, { headers: keptIconHeaders(file.type) });
     }
-    if (owner === keptOwner) return this.hub.images.response(token, request.method === "HEAD") ?? notFound();
+    if (owner === keptOwner) {
+      const kept = this.hub.assets.file(token, request);
+      if (kept instanceof Response) return kept;
+      return kept ? this.image(request, token, kept.body, kept.headers) : notFound();
+    }
     if (owner === heldOwner) {
       const file = this.hub.attachments.file(token);
       if (!file) return notFound();
       const image = /^image\/(?:png|jpeg|gif|webp)$/i.test(file.upload.mimeType);
-      return new Response(request.method === "HEAD" ? null : file.body, {
-        headers: {
-          "content-type": image ? file.upload.mimeType : "application/octet-stream",
-          ...(image ? {} : { "content-disposition": "attachment" }),
-          "content-security-policy": "default-src 'none'; sandbox",
-          "x-content-type-options": "nosniff",
-        },
+      const headers = new Headers({
+        "content-type": image ? file.upload.mimeType : "application/octet-stream",
+        ...(image ? {} : { "content-disposition": "attachment" }),
+        "content-security-policy": "default-src 'none'; sandbox",
+        "x-content-type-options": "nosniff",
+        // An upload's ID never names other bytes.
+        ...(image ? { "cache-control": "private, max-age=31536000, immutable" } : {}),
       });
+      return this.image(request, token, file.body, headers);
     }
     // The link is unauthenticated and the VM is asked with VM Bridge's own token, so it must name a file under
     // /api/assets/ and nothing else: a token or name of `..` (or `%2e%2e`) would otherwise reach any T3 route.
@@ -652,6 +667,24 @@ export class T3Gateway {
     }
     const upstream = await backend.http(upstreamPath, { method: request.method, headers, signal: AbortSignal.timeout(10 * 60_000) });
     return relayedAsset(upstream);
+  }
+
+  /**
+   * An image VM Bridge has, as its smaller copy when an app draws it. Over Cloudflare the bytes take longer than making
+   * that copy, so it is waited for. On a direct link the image itself is quick, so a copy not ready soon is skipped.
+   */
+  private async image(request: Request, id: string, body: Blob, headers: Headers) {
+    // What `drawsImage` reads.
+    headers.set("vary", "Accept, User-Agent");
+    const answer = (image: Blob) => new Response(request.method === "HEAD" ? null : image, { headers });
+    if (!drawsImage(request.headers)) return answer(body);
+    const patience = request.headers.has("cf-ray") ? 2_000 : 100;
+    const smaller = await Promise.race([
+      this.hub.smallerImages.of(id, () => body),
+      new Promise<undefined>((resolve) => setTimeout(resolve, patience)),
+    ]);
+    if (smaller) headers.set("content-type", smaller.type);
+    return answer(smaller ?? body);
   }
 
   /**

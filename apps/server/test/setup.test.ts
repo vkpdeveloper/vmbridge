@@ -729,6 +729,39 @@ exec /bin/mv "$@"
     expect(settings()).toEqual({ defaultThreadEnvMode: "worktree", providerInstances: { opencode: { driver: "opencode", enabled: true } } });
   });
 
+  test("T3 never starts with a cleanup rule on that deletes unpushed work", async () => {
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    writeFileSync(join(dir, "bin", "t3"), `#!/bin/sh\ncat "${vmFile("t3/userdata/settings.json")}"\n`);
+    const start = (settings: string) => {
+      mkdirSync(vmFile("t3/userdata"), { recursive: true });
+      writeFileSync(vmFile("t3/userdata/settings.json"), settings, { mode: 0o600 });
+      return Bun.spawnSync(["bash", vmFile("start-t3.sh")], { env }).stdout.toString();
+    };
+    const on = { worktreeKeepWhen: "tracked-changes", worktreeAfterDays: 30, worktreeSettledAfterDays: 0, worktreeOnDelete: true, worktreeOnMerge: true };
+    const off = { worktreeKeepWhen: "uncommitted-changes", worktreeAfterDays: null, worktreeSettledAfterDays: null, worktreeOnDelete: false, worktreeOnMerge: true };
+    const settings = (rules: object) => ({
+      branchNamePrefix: "me/", storageCleanup: { ...rules, logsAfterDays: 7 }, worktreeCleanup: { mode: "custom", rules },
+      projectSettingsOverrides: { p1: { defaultAutoPull: true, worktreeCleanup: { mode: "custom", rules } }, p2: { worktreeCleanup: { mode: "off" } } },
+    });
+    expect(JSON.parse(start(JSON.stringify(settings(on))))).toEqual(settings(off));
+    expect(statSync(vmFile("t3/userdata/settings.json")).mode & 0o777).toBe(0o600);
+    // T3 also reads a file someone edited by hand, with comments, trailing commas and a byte order mark.
+    const edited = `\uFEFF// mine, see https://t3.example\n${JSON.stringify(settings(on), null, 2).replaceAll("true", "true, /* on */").replaceAll(/,( \/\* on \*\/),/g, "$1,")}`;
+    expect(JSON.parse(start(edited))).toEqual(settings(off));
+    // Nothing to turn off, or a file nobody can read: left as it is, and T3 starts.
+    for (const kept of [JSON.stringify(settings({ worktreeKeepWhen: "any-local-files" })), '{ "storageCleanup": { "worktreeOnMerge": true } }', "{ // worktreeKeepWhen\n}", '{ "worktreeKeepWhen"']) expect(start(kept)).toBe(kept);
+    // Also when there is no room for the log that says so.
+    expect(Bun.spawnSync(["bash", "-c", `bash "${vmFile("start-t3.sh")}" 2>&-`], { env }).stdout.toString()).toBe('{ "worktreeKeepWhen"');
+    // A settings file kept elsewhere, as with someone's dotfiles, stays linked.
+    const elsewhere = join(dir, "settings-elsewhere.json");
+    writeFileSync(elsewhere, JSON.stringify(settings(on)));
+    rmSync(vmFile("t3/userdata/settings.json"));
+    symlinkSync(elsewhere, vmFile("t3/userdata/settings.json"));
+    Bun.spawnSync(["bash", vmFile("start-t3.sh")], { env });
+    expect(readlinkSync(vmFile("t3/userdata/settings.json"))).toBe(elsewhere);
+    expect(JSON.parse(readFileSync(elsewhere, "utf8"))).toEqual(settings(off));
+  });
+
   test("keeps a Codex sign-in the VM refreshed later than VM Bridge's, and hands it back", async () => {
     const auth = (refreshed: string) => JSON.stringify({ last_refresh: refreshed, tokens: { refresh_token: refreshed } });
     await prepareVm(box, "1.0.0", { codexAuthJson: auth("2026-01-01T00:00:00Z") }, "fingerprint");
@@ -751,6 +784,30 @@ exec /bin/mv "$@"
     expect(replaced.codexAuth).toBeNull();
     expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(auth("2026-01-03T00:00:00Z"));
     expect(readdirSync(vmFile("codex"))).toEqual(["auth.json"]);
+  });
+
+  test("Codex goes to the address of its key, and the address is gone before a ChatGPT sign-in is there", async () => {
+    // Codex as a program starts it: what it is told, and the sign-in it finds.
+    writeFileSync(join(dir, "bin", "codex"), `#!/bin/sh\nprintf '%s|' "$@"; cat "${vmFile("codex/auth.json")}" 2>/dev/null; exit 0\n`);
+    const start = () => Bun.spawnSync(["bash", "-c", `. ${vmFile("env")}; codex app-server`], { env }).stdout.toString();
+    const chatgpt = { codexAuthJson: '{"chatgpt":1}', codexSignIn: "a" };
+    const key = { codexAuthJson: '{"key":1}', codexApiKey: "key", codexBaseUrl: "https://proxy.example/v1?a='b'" };
+    const proxied = `-c|openai_base_url="https://proxy.example/v1?a='b'"|app-server|{"key":1}`;
+
+    await prepareVm(box, "1.0.0", key, "fingerprint");
+    expect(start()).toBe(proxied);
+    await prepareVm(box, "1.0.0", chatgpt, "fingerprint");
+    expect(start()).toBe('app-server|{"chatgpt":1}');
+    await writeCredentials(box, key, "fingerprint");
+    expect(start()).toBe(proxied);
+    await writeCredentials(box, chatgpt, "fingerprint");
+    expect(start()).toBe('app-server|{"chatgpt":1}');
+
+    // Never the ChatGPT sign-in with the proxy's address, however far a write gets.
+    const order = (stdin = "") => [stdin.indexOf("github-bin/codex"), stdin.search(/codex\/auth\.json/)];
+    const [, , toKey, toChatgpt] = runs.filter(({ stdin }) => stdin).map(({ stdin }) => order(stdin));
+    expect(toKey![0]).toBeGreaterThan(toKey![1]!);
+    expect(toChatgpt![0]).toBeLessThan(toChatgpt![1]!);
   });
 
   test("npm's cache for VM Bridge's installs is its own, and goes once they are done", async () => {

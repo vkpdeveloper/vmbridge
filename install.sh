@@ -2,10 +2,15 @@
 # Installs VM Bridge (server, dashboard and CLI in one file) on macOS or Linux.
 #   curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
 # VMBRIDGE_INSTALL_DIR picks where the file goes (default ~/.local/bin).
+# With arguments, such as `sh -s menubar`, it runs that command, and installs VM Bridge first only where it is missing.
 set -eu
 
 repo="vkpdeveloper/vmbridge"
 dir="${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}"
+
+# Replacing one that runs in the background is for `vmbridge update`, which can undo it.
+# This script may still be coming in on stdin, so the command does not get it.
+if [ $# -gt 0 ] && [ -x "$dir/vmbridge" ]; then exec "$dir/vmbridge" "$@" </dev/null; fi
 
 case "$(uname -s)" in
   Darwin) os=darwin ;;
@@ -75,6 +80,8 @@ case ":$PATH:" in
     echo "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.$(basename "${SHELL:-sh}")rc"
     ;;
 esac
+
+if [ $# -gt 0 ]; then exec "$dir/vmbridge" "$@" </dev/null; fi
 
 echo
 echo "Start it with: vmbridge (or vb)"

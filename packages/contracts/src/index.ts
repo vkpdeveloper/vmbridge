@@ -26,7 +26,7 @@ export interface VmShape {
   diskGb?: number;
 }
 
-export const machineNameMaxLength = 40;
+export const machineNameMaxLength = 64;
 export const vmNameMaxLength = 60;
 
 /** How long the dashboard offers to undo removing an environment variable. */
@@ -35,6 +35,10 @@ export const envUndoMs = 10_000;
 /** T3's agent feedback modes: whether agents may show a card offering to send a report to the T3 team. */
 export const agentFeedbackModes = ["off", "on-request", "auto"] as const;
 export type AgentFeedbackMode = (typeof agentFeedbackModes)[number];
+
+/** What agents may do on the user's other VMs: nothing, or one of T3's access levels for a linked environment. */
+export const fleetAccessLevels = ["off", "read-only", "approval-required", "auto-accept-edits", "auto", "full-access"] as const;
+export type FleetAccess = (typeof fleetAccessLevels)[number];
 
 export interface ProviderField {
   key: string;
@@ -55,16 +59,33 @@ export interface ProviderField {
   noneLabel?: string;
 }
 
+/** A command that makes the credentials a provider needs, with no more rights than VM Bridge uses, and the page to run it on (AWS CloudShell). */
+export interface KeySetup {
+  url: string;
+  command: string;
+}
+
+/** How many vCPUs of spot machines an account may run at once (AWS). */
+export interface ProviderLimit {
+  vcpus: number;
+  /** A raise asked for and not answered yet, in vCPUs. */
+  requested: number | null;
+}
+
+/** What the dashboard's button asks a provider to raise that limit to: sixteen of AWS's usual VMs. */
+export const raisedLimitVcpus = 64;
+
+/** What deleting a VM loses. The dashboard and `vb rm` ask with these words. A VM Bridge from before workflows names none. */
+export function deleteLoss(workflows: string[] = []) {
+  const names = new Intl.ListFormat("en", { type: "conjunction" }).format(workflows);
+  return `${workflows.length > 0 ? `Its T3 workflows (${names}), its` : "Its"} disk and any work that is not pushed are lost.`;
+}
+
 /** What releasing a VM on a machine the user already has does to it. The dashboard and `vb rm` ask with these words. */
-export function releaseWarning(provider: ProviderId, several = false) {
-  if (provider === "ssh") {
-    return several
-      ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
-      : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
-  }
+export function releaseWarning(several = false) {
   return several
-    ? "VM Bridge stops the instances and frees them for other VMs. Their disks are kept, but their T3 threads are cleared when a VM uses them again."
-    : "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads are cleared when a VM uses it again.";
+    ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads and workflows, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
+    : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads and workflows, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
 }
 
 /** How a provider keeps a VM between bursts of work. */
@@ -105,8 +126,10 @@ export interface ProviderInfo {
   /** New VMs go here unless a repository rule picks another provider. */
   isDefault: boolean;
   setup: ProviderSetup;
-  /** Its VMs run on machines the user already has (AWS, SSH), so new VMs take no size. */
+  /** Its VMs run on machines the user already has (SSH), so new VMs take no size. */
   existingMachines: boolean;
+  /** VM Bridge picks each VM's size from what its repository needs, so none is offered (AWS). */
+  autoSize: boolean;
   /** The latest background failure on this provider not since put right, such as a VM or snapshot it could not delete. */
   problem: string | null;
   /** Present for providers VM Bridge can connect to by signing in (Boat), instead of pasting a key. */
@@ -126,6 +149,8 @@ export interface ProviderListing extends ProviderInfo {
   } | null;
   /** VMs it failed to create, wake or put to sleep in the last 7 days. */
   failures: number;
+  /** Null: its credentials are made by hand. */
+  keySetup: KeySetup | null;
 }
 
 /**
@@ -240,37 +265,6 @@ export interface SelectOption {
   value: string;
   label: string;
   detail?: string;
-  /** Set on AWS's instance picker, which shows each choice as a card. */
-  instance?: AwsInstanceChoice;
-}
-
-/** An EC2 instance VM Bridge may be given, as the AWS instance picker shows it. Null: unknown. */
-export interface AwsInstanceChoice {
-  name: string | null;
-  type: string;
-  vcpus: number | null;
-  memoryGib: number | null;
-  /** Such as "x86_64" or "arm64". */
-  arch: string | null;
-  /** EC2's state: pending, running, stopping or stopped. */
-  state: string;
-  zone: string;
-  publicIp: string | null;
-  privateIp: string | null;
-  ipv6: string | null;
-  /** All its attached disks together. */
-  diskGib: number | null;
-  /** The on-demand price per hour. Null for spot instances, whose price moves. */
-  hourly: number | null;
-  spot: boolean;
-  /** A VM Bridge VM holds it. */
-  inUse: boolean;
-  /** When it last started, while it runs. */
-  runningSince: number | null;
-  /** Why VM Bridge would not work well with it, such as a spot instance AWS cannot stop. */
-  warning: string | null;
-  /** For spot instances: how AWS rates its spot capacity for the instance's type. Null when it could not be read. */
-  capacity: SpotCapacity | null;
 }
 
 /**
@@ -322,6 +316,35 @@ export interface CloudflareInfo {
   error: string | null;
   /** The loopback port cloudflared forwards to. A token tunnel's hostname must point at it. */
   port: number | null;
+}
+
+/** A VM that Capy (https://capy.ai) runs a cloud thread in. */
+export interface CapySandbox {
+  /** Capy's ID. */
+  id: string;
+  name: string;
+  provider: ProviderId;
+  providerLabel: string;
+  sizeLabel: string;
+  cost: VmCost;
+  /** "deleting": Capy no longer needs it, or was disconnected, and the provider has not deleted it yet. */
+  state: "running" | "asleep" | "deleting";
+  /** Capy's ID of the dock it came through. Capy sends no name. Null: Capy has not said it yet. */
+  dock: string | null;
+  createdAt: number;
+}
+
+export interface CapyInfo {
+  /** A dock token is saved. */
+  connected: boolean;
+  /** Where new sandboxes go. */
+  provider: ProviderId | null;
+  /** Providers Capy sandboxes can run on. */
+  canUse: { id: ProviderId; label: string; added: boolean }[];
+  /** Of Capy's connector, which VM Bridge downloads and runs. */
+  state: "off" | "installing" | "starting" | "running" | "failed";
+  error: string | null;
+  sandboxes: CapySandbox[];
 }
 
 /** VM Bridge running with Bun on the user's machine. */
@@ -526,13 +549,15 @@ export interface VmInfo {
   providerPage: string | null;
   size: VmSize;
   /**
-   * The size, after the provider behind ComputeSDK where there is one, or the machine for the user's own, such as
-   * "t3.large, spot".
+   * The size, after the provider behind ComputeSDK where there is one, or the machine itself on AWS and SSH, such
+   * as "m6a.xlarge, spot".
    */
   sizeLabel: string;
+  /** Its machine has an ARM processor, which VM Bridge picks on AWS alone. Elsewhere it does not say. */
+  arm: boolean;
   /** Why VM Bridge picked its provider and size. Null when it did not. */
   reason: string | null;
-  /** It runs on a machine the user already has (AWS): it starts rather than being created, and is freed, not deleted. */
+  /** It runs on a machine the user already has (SSH): it starts rather than being created, and is freed, not deleted. */
   existingMachine: boolean;
   state: VmState;
   error: string | null;
@@ -550,6 +575,8 @@ export interface VmInfo {
   sessions: VmSession[];
   /** From the last time the VM's OpenCode answered, which stays while the VM sleeps. */
   openCodeSessions: VmOpenCodeSession[];
+  /** The names of T3's workflows on this VM only, which go with it. */
+  workflows: string[];
   t3Version: string | null;
   /** T3 on the VM has not started with the current sign-ins and environment variables yet. */
   updatePending: boolean;
@@ -597,6 +624,8 @@ export interface HeldCredential {
 export interface VmCost {
   /** Per hour in its current state, without storage billed per GiB. Null: the price is not known. */
   hourly: number | null;
+  /** For an awake VM on a spot machine: per hour if it were an ordinary one. Missing: not one, or not known. */
+  onDemand?: number;
   /** It is billed for its disk alone. */
   diskOnly: boolean;
   /** Since the start of this month, in VM Bridge's time zone. */
@@ -698,6 +727,55 @@ export interface LocalSkill {
   description: string | null;
   installed: boolean;
 }
+
+/** A name every agent accepts for an MCP server. */
+export const mcpNamePattern = /^[A-Za-z0-9_-]{1,40}$/;
+
+/** How VM Bridge reaches an MCP server: at an address, or as a program on the machine it runs on. */
+export type McpTransport =
+  | { type: "http" | "sse"; url: string; headers: Record<string, string> }
+  | { type: "command"; command: string; args: string[]; env: Record<string, string> };
+
+/**
+ * An MCP server the agents on every VM can use. They reach it through VM Bridge, which keeps its keys and sign-in.
+ * Header, argument and variable values stay on the server, as they can be secrets.
+ */
+export interface McpServerInfo {
+  name: string;
+  type: McpTransport["type"];
+  /** The address's host, or the program's name. */
+  target: string;
+  /** `sign-in`: it asks for a sign-in in the browser, or the one it had ended. */
+  state: "checking" | "ready" | "sign-in" | "failed";
+  /** How many tools it had when last checked. Null before it answered once. */
+  tools: number | null;
+  /** Why it failed. */
+  error: string | null;
+}
+
+/** An MCP server set up for an agent on the machine VM Bridge runs on. */
+export interface LocalMcpServer {
+  /** Changes when its settings do. */
+  id: string;
+  name: string;
+  /** The apps that have it, such as "Claude Code". */
+  from: string[];
+  type: McpTransport["type"];
+  target: string;
+  /** Variables its settings name that VM Bridge does not have, so the user types their values. */
+  needs: string[];
+  /** A server of this name is already added. */
+  added: boolean;
+}
+
+/** How a browser sign-in to an MCP server ended, as the dashboard's address says when the browser comes back. */
+export const mcpOutcomes = {
+  connected: "Signed in. New threads can use it.",
+  denied: "The sign-in was cancelled.",
+  expired: "That sign-in expired. Start again.",
+  failed: "The sign-in did not work. Try again.",
+} as const;
+export type McpOutcome = keyof typeof mcpOutcomes;
 
 /** An agent's global instructions file found on the machine running VM Bridge. */
 export interface InstructionFile {
@@ -808,13 +886,14 @@ export interface Setup {
 export const agentKinds = [...instructionAgents, "pi", "grok"] as const;
 export type AgentKind = (typeof agentKinds)[number];
 
-/** The agents `vb` opens in a worktree on a VM, such as `vb codex`. The dashboard manages no sign-ins for Pi, Grok Build and Droid. */
+/** The agents `vb` opens in a worktree on a VM, such as `vb codex`. The dashboard manages no sign-ins for Droid. */
 export const launchKinds = [...agentKinds, "droid"] as const;
 export type LaunchKind = (typeof launchKinds)[number];
 
 /**
  * How a profile signs its agent in. `chatgpt`: Codex device sign-in. `setup-token`: `claude setup-token`.
- * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL.
+ * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL. `api-key`: OpenCode, Pi or
+ * Grok Build key, or one for Codex, optionally sent to an OpenAI-compatible base URL.
  * `vm`: use each VM's own provider configuration, without copying its credentials.
  */
 export type AgentAuthMethod = "chatgpt" | "setup-token" | "auth-token" | "api-key" | "vm";
@@ -825,7 +904,7 @@ export interface AgentProfile {
   agent: AgentKind;
   method: AgentAuthMethod;
   name: string;
-  /** The ChatGPT account email, or the base URL an Anthropic token goes to. */
+  /** The ChatGPT account email, the Pi provider ID, or the base URL a Claude token or Codex key goes to. */
   detail: string | null;
   createdAt: number;
   inUse: boolean;
@@ -905,6 +984,10 @@ export interface BridgeSettings {
   t3Version: string | null;
   /** Set in T3 on every VM. */
   agentFeedback: AgentFeedbackMode;
+  /** What agents on one VM may do on the others. Null where VM Bridge cannot link VMs, as on Cloudflare. */
+  fleetAccess: FleetAccess | null;
+  /** Installs new releases by itself. Null where VM Bridge can't, as in a terminal, in Docker and on Cloudflare. */
+  autoUpdate: boolean | null;
 }
 
 /** A newer VM Bridge release. Only the release binary and a Worker check, so it is null when run from source. */
@@ -915,14 +998,23 @@ export interface BridgeUpdate {
    * `vmbridge update` in a terminal. "cloudflare": bring the release into the Worker's GitHub repository, which deploys it.
    */
   how: "dashboard" | "command" | "cloudflare";
-  /** The dashboard started installing it, and VM Bridge has not restarted yet. */
+  /** VM Bridge is installing it, and VM Bridge has not restarted yet. */
   installing: boolean;
-  /** Why the last install from the dashboard failed. */
+  /** Why the last install failed. */
   error: string | null;
 }
 
 export interface Overview {
-  bridge: { id: string; version: string; startedAt: number; update: BridgeUpdate | null };
+  bridge: {
+    id: string;
+    version: string;
+    startedAt: number;
+    update: BridgeUpdate | null;
+    /** The public address is a random one that a restart changes, so VM Bridge does not update by itself. */
+    temporaryAddress: boolean;
+    /** The menu bar app on the Mac VM Bridge runs on. Null where VM Bridge can't install it, as on Linux. */
+    menubar: { installed: boolean; installing: boolean; error: string | null } | null;
+  };
   setup: Setup;
   /** Added providers, in the order they were added. */
   providers: ProviderInfo[];
@@ -949,6 +1041,7 @@ export interface Overview {
   instructions: InstructionFile[];
   /** Instructions files pasted in the dashboard. Their text comes from `GET /instructions`. */
   savedInstructions: InstructionName[];
+  mcp: McpServerInfo[];
   /** VM Bridge can read skills and instructions files on the machine it runs on. False on Cloudflare Workers. */
   machine: boolean;
   /** Where the password is changed instead of the dashboard, such as a Worker's secret. Null when the dashboard changes it. */
@@ -957,6 +1050,8 @@ export interface Overview {
   password: { minLength: number; short: boolean };
   budget: BudgetStatus;
   notifications: NotificationAddress | null;
+  /** Null where VM Bridge cannot run Capy's connector, on Cloudflare Workers. */
+  capy: CapyInfo | null;
 }
 
 export const notificationKinds = ["ntfy", "slack", "webhook"] as const;
@@ -1184,6 +1279,8 @@ export interface TrafficEvent {
   vmId?: string;
   /** The VM's name then, for once it is deleted. Not on requests. */
   vmName?: string;
+  /** Capy asked for this, for its sandbox with this ID. */
+  capyId?: string;
   provider?: ProviderId;
   status?: "ok" | "error";
   /** Why it failed, or why a device's connection ended. */

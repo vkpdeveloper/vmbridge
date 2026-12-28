@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk" | "aws";
 
 export interface Provider {
   id: ProviderId;
@@ -25,7 +25,7 @@ export interface Provider {
 
 /** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
 export const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
-/** Agent37 has the lowest hourly prices (see apps/server/src/pricing.ts): listed second, with its pricing page through VM Bridge's referral. */
+/** Agent37 has the lowest hourly prices (see apps/server/src/pricing.ts): pricing page through VM Bridge's referral. */
 export const agent37PricingUrl = "https://www.agent37.com/pricing?ref=vmbridge";
 
 export const providers: Provider[] = [
@@ -45,6 +45,21 @@ export const providers: Provider[] = [
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
   },
   {
+    id: "computesdk",
+    name: "ComputeSDK",
+    logo: "/providers/computesdk.svg",
+    tile: "#000",
+    inset: "0%",
+    color: "#94a3b8",
+    sleep: "Files saved, or pause",
+    wake: "New VM from the saved files, or resume",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Public preview URL",
+    safetyNet: "Deleted after the longest run you set, 12 hours by default",
+    measured: { ready: "19 to 22 s", wakeSeconds: [22, 26] },
+  },
+  {
     id: "agent37",
     name: "Agent37",
     logo: "/providers/agent37.svg",
@@ -58,6 +73,21 @@ export const providers: Provider[] = [
     reach: "Private preview with a key header",
     safetyNet: "Sleeps after 60 min without traffic",
     measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
+  },
+  {
+    id: "boat",
+    name: "Boat",
+    logo: "/providers/boat.svg",
+    tile: "#fff",
+    inset: "18%",
+    color: "#5b7cfa",
+    sleep: "Stop, disk kept",
+    wake: "Resume",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 4 GB",
+    idleMinutes: 30,
+    reach: "Preview host with a cookie",
+    safetyNet: "Stops 12 h after start",
   },
   {
     id: "boxd",
@@ -88,21 +118,6 @@ export const providers: Provider[] = [
     reach: "Private preview with a token header",
     safetyNet: "Stops after 60 min without traffic",
     measured: { ready: "16 to 19 s", wakeSeconds: [10, 11], browseMs: 156 },
-  },
-  {
-    id: "boat",
-    name: "Boat",
-    logo: "/providers/boat.svg",
-    tile: "#fff",
-    inset: "18%",
-    color: "#5b7cfa",
-    sleep: "Stop, disk kept",
-    wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
-    defaultSize: "2 vCPU, 4 GB",
-    idleMinutes: 30,
-    reach: "Preview host with a cookie",
-    safetyNet: "Stops 12 h after start",
   },
   {
     id: "railway",
@@ -224,21 +239,24 @@ export const providers: Provider[] = [
     safetyNet: "Pauses 60 min after start, pushed back while agents work",
   },
   {
-    id: "computesdk",
-    name: "ComputeSDK",
-    logo: "/providers/computesdk.svg",
-    tile: "#000",
-    inset: "0%",
-    color: "#94a3b8",
-    sleep: "Files saved, or pause",
-    wake: "New VM from the saved files, or resume",
-    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
-    defaultSize: "4 vCPU, 8 GB",
-    reach: "Public preview URL",
-    safetyNet: "Deleted after the longest run you set, 12 hours by default",
-    measured: { ready: "19 to 22 s", wakeSeconds: [22, 26] },
+    id: "aws",
+    name: "AWS",
+    logo: "/providers/aws.svg",
+    tile: "#232f3e",
+    inset: "14%",
+    color: "#1aa3c9",
+    sleep: "Stop, disk kept",
+    wake: "Start (a reboot)",
+    sizes: ["2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB", "16 vCPU, 64 GB"],
+    defaultSize: "2 vCPU, 8 GB",
+    reach: "SSH tunnel",
+    safetyNet: "Stops after 60 min without a connection",
   },
 ];
+
+export const providerList = new Intl.ListFormat("en").format(
+  providers.map((p) => (p.id === "aws" ? "AWS spot instances" : p.name)),
+);
 
 export const github = "https://github.com/vkpdeveloper/vmbridge";
 /** Cloudflare's deploy flow for this repository; docs/cloudflare.md walks through it. */
@@ -271,7 +289,7 @@ export type Agent = (typeof agents)[number];
 
 /** Real terminal output beside each step, index-matched to copy.steps.items. */
 export const stepLogs: string[][] = [
-  ["$ vmbridge", "VM Bridge 1.1.59 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
+  ["$ vmbridge", "VM Bridge 1.1.73 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
   ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
@@ -285,7 +303,7 @@ export const stepLogs: string[][] = [
 export const cliScripts: string[][] = [
   [
     "$ vmbridge",
-    "VM Bridge 1.1.59 is running.",
+    "VM Bridge 1.1.73 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
@@ -316,7 +334,7 @@ export const cliScripts: string[][] = [
     "Type it again: ********",
     "Password saved.",
   ],
-  ["$ vmbridge update", "VM Bridge 1.1.59 is up to date."],
+  ["$ vmbridge update", "VM Bridge 1.1.73 is up to date."],
   [
     "$ vmbridge backup",
     "Saved to /Users/you/vmbridge-backup-20261224-0830.tar.gz (12 MB): VM Bridge's database, and the encryption key that opens it.",
@@ -389,9 +407,14 @@ export const faq = [
       "Yes. Run `vb opencode` in a repository and OpenCode opens in your terminal while the agent works in a new worktree on a VM. Close it and the session stays, and `vb resume` opens it again. You can also connect any OpenCode app to a repository from the dashboard.",
   },
   {
+    question: "Does VM Bridge work with Capy?",
+    answer:
+      "Yes. Paste a dock token from Capy in the dashboard, and each Capy thread runs in a VM of its own at Instabox, Agent37, boxd or Daytona. Capy puts the VM to sleep when the thread stops working and wakes it on your next message. Capy's docks need a paid Capy plan.",
+  },
+  {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead and ComputeSDK. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      `VM Bridge supports ${providerList}. You can add several at once, pick a default for new VMs, and send a repository to a given provider.`,
   },
   {
     question: "Which coding agents can I use?",

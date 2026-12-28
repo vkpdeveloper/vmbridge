@@ -132,7 +132,7 @@ function Browser() {
         ) : (
           <p className="text-sm">{permission === "granted" ? "On" : "Blocked. Allow them in this site's browser settings."}</p>
         )}
-        <FieldDescription>Tells you when a VM that could not start is up, while this page is open.</FieldDescription>
+        <FieldDescription>Tells you when a VM that could not start is up, or VM Bridge has an update, while this page is open.</FieldDescription>
       </Field>
     </Section>
   );

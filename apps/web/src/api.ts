@@ -102,6 +102,14 @@ export function useLive() {
     const loadOverview = () => void api<Overview>("/overview").then((next) => !cancelled && !streaming && setOverview(next), () => {});
     loadTraffic(false);
     loadOverview();
+    // Keep the initial overview fast. A new version arrives through the same live stream as other changes.
+    const checkRelease = () => {
+      if (!document.hidden) void api("/update/check", { body: {} }).catch(() => {});
+    };
+    checkRelease();
+    window.addEventListener("focus", checkRelease);
+    document.addEventListener("visibilitychange", checkRelease);
+    const releases = setInterval(checkRelease, 30_000);
     // Cloudflare's quick tunnels hold event streams back, so until the stream delivers, read the same data every few seconds.
     const polling = setInterval(() => {
       loadTraffic(true);
@@ -156,6 +164,9 @@ export function useLive() {
     connect();
     return () => {
       cancelled = true;
+      window.removeEventListener("focus", checkRelease);
+      document.removeEventListener("visibilitychange", checkRelease);
+      clearInterval(releases);
       clearInterval(polling);
       clearTimeout(retry);
       source?.close();

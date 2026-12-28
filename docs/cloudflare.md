@@ -23,9 +23,9 @@ nothing until you set it under the Worker's **Settings**, **Variables and Secret
 ## Updating
 
 Your Worker runs whatever is in your copy of the repository, so a new VM Bridge release reaches it
-only when you put the release there. The dashboard checks for releases every few hours and shows
-**VM Bridge X is available** with a **How to update** button, which gives these commands for that
-version (1.2.0 here):
+only when you put the release there. The dashboard checks when you open it, when you return to it,
+and every 30 seconds while it stays visible. It shows **VM Bridge X is available** with a
+**How to update** button, which gives these commands for that version (1.2.0 here):
 
 ```sh
 git clone https://github.com/YOUR-NAME/YOUR-REPOSITORY.git vmbridge-worker
@@ -79,9 +79,11 @@ Object, so nothing has to be set up again.
   run `vb login` once on each computer with a pairing link from **Devices**.
 - No machine to read skills or `AGENTS.md` from: upload skills and paste `AGENTS.md` and `CLAUDE.md`
   under **Skills**.
+- No computer to run MCP servers on: add those that have an address under **Accounts**, **MCP servers**.
 - Vast.ai, AWS and your own machines over SSH (experimental) do not work here. VM Bridge reaches their VMs with the `ssh` command, which Workers
   do not have. Docker (experimental) does not work here either: it runs VMs on the computer VM Bridge runs on. Run
   VM Bridge on your own computer to use them.
+- [Capy](capy.md) threads cannot run through this VM Bridge: Workers cannot run Capy's connector.
 - Passwords are hashed with PBKDF2-SHA256 at 100,000 rounds, the most Workers allows, instead of
   argon2id. A login is limited to a few tries per visitor and per minute overall, as on Bun. A browser that logged in
   before has its own limit.

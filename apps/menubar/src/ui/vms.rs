@@ -1,4 +1,5 @@
 use rune::{Cursor, El, Tx, col, row, spacer};
+use rune_kit::ScrollBar;
 use serde_json::json;
 use ureq::http::Method;
 
@@ -7,7 +8,7 @@ use super::kit::{self, BODY, Look, MONO, SMALL, STRONG, TITLE, button, glyph, ic
 use super::moves;
 use super::sessions::session_row;
 use crate::format::{ago, count, gigabytes, list as listed, money};
-use crate::model::{Gpu, Overview, Project, Stats, Traffic, Vm, VmState};
+use crate::model::{CapySandbox, CapyState, Gpu, Overview, Project, Stats, Traffic, Vm, VmState};
 use crate::state::{Call, Confirm, Menu, State};
 
 pub fn create(provider: Option<&str>) -> Call {
@@ -15,8 +16,11 @@ pub fn create(provider: Option<&str>) -> Call {
 }
 
 pub fn list(state: &State, overview: &Overview, now: i64) -> El {
-    let awake = overview.vms.iter().filter(|vm| vm.state.awake()).count();
-    let summary = if overview.vms.is_empty() { "No VMs".into() } else { format!("{awake} of {} awake", count(overview.vms.len(), "VM")) };
+    let sandboxes = overview.sandboxes();
+    let awake = overview.vms.iter().filter(|vm| vm.state.awake()).count()
+        + sandboxes.iter().filter(|sandbox| sandbox.state == CapyState::Running).count();
+    let total = overview.vms.len() + sandboxes.len();
+    let summary = if total == 0 { "No VMs".into() } else { format!("{awake} of {} awake", count(total, "VM")) };
     let spent = row()
         .child(moves::rolling(
             "spent",
@@ -32,16 +36,60 @@ pub fn list(state: &State, overview: &Overview, now: i64) -> El {
     });
     let head =
         row().items_center().child(col().gap(1.0).child(say(summary, STRONG, kit::foreground())).child(spent)).child(spacer()).child(new);
-    if overview.vms.is_empty() {
+    if total == 0 {
         return col().gap(12.0).child(head).child(kit::empty("VMs appear when work starts"));
     }
     let mut vms: Vec<&Vm> = overview.vms.iter().collect();
     vms.sort_by_key(|vm| (rank(vm), std::cmp::Reverse(vm.last_activity_at)));
-    col().gap(12.0).child(head).child(
-        col()
-            .gap(8.0)
-            .children(vms.into_iter().enumerate().map(|(index, vm)| moves::arrive(card(state, overview, vm, now), index, state.came))),
-    )
+    let mut cards: Vec<(u8, El)> = vms.into_iter().map(|vm| (rank(vm), card(state, overview, vm, now))).collect();
+    cards.extend(sandboxes.iter().map(|sandbox| (if sandbox.state == CapyState::Running { 1 } else { 4 }, capy_card(state, sandbox))));
+    cards.sort_by_key(|(rank, _)| *rank);
+    col()
+        .gap(12.0)
+        .child(head)
+        .child(col().gap(8.0).children(cards.into_iter().enumerate().map(|(index, (_, card))| moves::arrive(card, index, state.came))))
+}
+
+/// A VM Capy runs a thread in. Capy alone puts it to sleep and deletes it, so it opens nothing.
+fn capy_card(state: &State, sandbox: &CapySandbox) -> El {
+    let (label, dot, color) = match sandbox.state {
+        CapyState::Running => ("Running", kit::success(), kit::success()),
+        CapyState::Asleep => ("Asleep", kit::faint(), kit::muted_text()),
+        CapyState::Deleting => ("Deleting", kit::faint(), kit::muted_text()),
+    };
+    let names = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(say(&*sandbox.name, STRONG, kit::foreground()).truncate())
+        .child(say(&*sandbox.size_label, SMALL, kit::muted_text()).truncate());
+    let managed = row()
+        .px(14.0)
+        .pb(12.0)
+        .gap(8.0)
+        .items_center()
+        .children(kit::mark(state, "capy", 16.0))
+        .child(say("Managed by Capy", BODY, kit::muted_text()))
+        .child(spacer())
+        .children(sandbox.dock.as_ref().map(|dock| say(&**dock, MONO, kit::faint()).min_w(0.0).truncate()));
+    let status = row()
+        .px(14.0)
+        .py(10.0)
+        .gap(8.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
+        .child(kit::dot(dot))
+        .child(moves::swap(&format!("state-{}", sandbox.id), label, BODY, color));
+    col()
+        .key(format!("capy-{}", sandbox.id))
+        .radius(12.0)
+        .fill(kit::card())
+        .border(1.0, kit::line())
+        .opacity(if sandbox.state == CapyState::Running { 1.0 } else { 0.6 })
+        .opacity_motion(rune::tok::motion::DRIFT)
+        .child(row().px(14.0).pt(14.0).pb(12.0).gap(12.0).items_center().child(kit::logo(state, &sandbox.provider, 36.0)).child(names))
+        .child(managed)
+        .child(status)
 }
 
 /// What runs or needs a look comes first.
@@ -227,17 +275,24 @@ pub fn details(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
     let sessions = if sessions.is_empty() { kit::empty("No sessions") } else { col().gap(6.0).children(sessions) };
     body = body.child(kit::section("Sessions", None, sessions));
 
-    col().grow(1.0).min_h(0.0).child(head).child(super::scroller("vm", body)).child(actions(state, overview, vm))
+    // Mostly things to read, with little to move the focus to: it takes the focus itself, and Up and Down scroll it.
+    let page = super::scroller("vm", body).focusable(true).label(&*vm.name).focus_ring(2.0, -2.0, kit::primary().alpha(0.5));
+    col().shrink().min_h(0.0).child(head).child(page.scroll_bar_styled(kit::scroll_bar())).child(actions(state, overview, vm))
 }
 
 fn facts(vm: &Vm, now: i64) -> El {
-    let (size, place, missing) =
-        if vm.existing_machine { ("Machine", "Instance", "Not picked yet") } else { ("Size", "Sandbox", "Not created") };
+    let (size, place, missing) = match vm.provider.as_str() {
+        "ssh" => ("Machine", "Address", "Not picked yet"),
+        "aws" => ("Machine", "Instance", "Not created"),
+        _ => ("Size", "Sandbox", "Not created"),
+    };
+    // An SSH machine's ID is its address, then the VM that has it.
+    let id = vm.sandbox_id.as_ref().map(|id| if vm.provider == "ssh" { id.split('#').next().unwrap_or(id).into() } else { id.clone() });
     let or = |value: &Option<String>, missing: &str| value.clone().unwrap_or_else(|| missing.into());
     let mut facts: Vec<(String, String)> = vec![
         ("Provider".into(), vm.provider_label.clone()),
         (size.into(), vm.size_label.clone()),
-        (place.into(), or(&vm.sandbox_id, missing)),
+        (place.into(), or(&id, missing)),
         ("T3".into(), or(&vm.t3_version, "Not installed")),
         ("Created".into(), ago(vm.created_at, now)),
         ("Last activity".into(), vm.last_activity_at.map_or("never".into(), |at| ago(at, now))),
@@ -368,8 +423,11 @@ fn actions(state: &State, overview: &Overview, vm: &Vm) -> El {
 fn removal(overview: &Overview, vm: &Vm) -> Confirm {
     let action = if vm.existing_machine { "Release" } else { "Delete" };
     let held: Vec<&Project> = projects(overview, vm).collect();
-    let text = if vm.existing_machine {
+    let text = if vm.existing_machine && vm.provider == "aws" {
+        // From an older VM Bridge, whose AWS VMs were instances the user picked.
         "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads are cleared when a VM uses it again.".into()
+    } else if vm.existing_machine {
+        "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.".into()
     } else if held.is_empty() {
         "Its disk and any work that is not pushed are lost.".into()
     } else {

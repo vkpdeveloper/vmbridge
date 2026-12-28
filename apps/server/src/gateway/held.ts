@@ -17,6 +17,7 @@ const heldCommandTypes = new Set([
   "thread.unarchive",
   "thread.visit",
   "thread.mark-unread",
+  "thread.group.set",
   "thread.runtime-mode.set",
   "thread.interaction-mode.set",
   "thread.model-selection.set",
@@ -179,6 +180,9 @@ function changed(thread: Row, command: Wire, at: string): Row {
       const snoozeExpired = thread.snoozedUntil != null && Date.parse(String(thread.snoozedUntil)) <= Date.parse(at);
       return { ...thread, lastVisitedAt, ...(snoozeExpired && { snoozedUntil: null, snoozedAt: null }) };
     }
+    // Filing, not activity: T3 leaves `updatedAt` as it is.
+    case "thread.group.set":
+      return { ...thread, group: command.group };
     case "thread.metadata.update": {
       // Held only as a rename. T3 trims the title and refuses an empty one.
       const title = String(command.title).trim();

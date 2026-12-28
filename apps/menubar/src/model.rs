@@ -18,9 +18,15 @@ pub struct Overview {
     pub vms: Vec<Vm>,
     pub projects: Vec<Project>,
     pub budget: Budget,
+    pub capy: Option<Capy>,
 }
 
 impl Overview {
+    /// The VMs Capy runs threads in. Only Capy puts them to sleep and deletes them.
+    pub fn sandboxes(&self) -> &[CapySandbox] {
+        self.capy.as_ref().map_or(&[], |capy| &capy.sandboxes)
+    }
+
     pub fn vm(&self, id: &str) -> Option<&Vm> {
         self.vms.iter().find(|vm| vm.id == id)
     }
@@ -31,10 +37,40 @@ impl Overview {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Capy {
+    pub sandboxes: Vec<CapySandbox>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CapySandbox {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub size_label: String,
+    pub state: CapyState,
+    /// Capy's ID of the dock it came through.
+    pub dock: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapyState {
+    Running,
+    Deleting,
+    #[default]
+    #[serde(other)]
+    Asleep,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Bridge {
     pub version: String,
     pub update: Option<Update>,
+    /// A restart changes its public address, so it does not update by itself.
+    pub temporary_address: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -101,6 +137,8 @@ pub struct AgentProfile {
 pub struct Settings {
     pub machine_name: String,
     pub idle_minutes: u32,
+    /// VM Bridge installs new releases by itself. None where it can't.
+    pub auto_update: Option<bool>,
 }
 
 /// T3 keeps reaching VM Bridge but never connects.
@@ -156,7 +194,7 @@ pub struct Vm {
     pub provider_label: String,
     pub sandbox_id: Option<String>,
     pub size_label: String,
-    /// A machine the user already has (AWS), which is released rather than deleted.
+    /// A machine the user already has (SSH), which is released rather than deleted.
     pub existing_machine: bool,
     pub state: VmState,
     pub error: Option<String>,
@@ -455,11 +493,14 @@ pub struct Traffic {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Notice {
-    /// Notices with the same tag replace each other. A VM's use its id.
+    /// Notices with the same tag replace each other. A VM's use its id, and a new release's `UPDATE`.
     pub tag: String,
     pub title: String,
     pub body: String,
 }
+
+/// The tag of notices about a new release of VM Bridge.
+pub const UPDATE: &str = "update";
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -507,6 +548,7 @@ mod tests {
         let sample: serde_json::Value = serde_json::from_str(include_str!("../tests/sample.json")).unwrap();
         let overview: Overview = serde_json::from_value(sample["overview"].clone()).unwrap();
         assert_eq!(overview.vms.iter().map(|vm| vm.all_sessions().count()).collect::<Vec<_>>(), [2, 1, 1, 0]);
+        assert_eq!(overview.sandboxes().iter().map(|sandbox| sandbox.state).collect::<Vec<_>>(), [CapyState::Running, CapyState::Asleep]);
         // A container's CPU limit need not be whole.
         assert_eq!(overview.vm("vm2").unwrap().stats.as_ref().unwrap().cpu.unwrap().cores, 1.5);
         let newer: Vm = serde_json::from_str(r#"{ "id": "vm9", "state": "hibernating", "brandNew": { "field": 1 } }"#).unwrap();

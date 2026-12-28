@@ -421,7 +421,7 @@ export const migrations = [
   `
   ALTER TABLE vms ADD COLUMN spot_capacity TEXT;
   `,
-  // Images threads show, kept for while their VMs sleep (see gateway/kept-images.ts). `key` is the resource as clients
+  // Files threads show, kept for while their VMs sleep (see gateway/kept-assets.ts). `key` is the resource as clients
   // name it, `id` names the copy in its URL, and `answer` is the rest of what T3 said about it. The bytes are in 1 MB
   // chunks, under Durable Object SQL's 2 MB limit. A copy unused for a day is deleted.
   `
@@ -650,6 +650,105 @@ export const migrations = [
     day TEXT NOT NULL,
     peak_bytes INTEGER NOT NULL,
     PRIMARY KEY (project_id, day)
+  );
+  `,
+  // AWS had one size, the machine the user picked. It now has real ones, picked by VM Bridge, so a saved choice of the old
+  // one goes. VMs on such a machine keep it under the size new VMs usually get.
+  `
+  ${["vms", "vm_usage", "snapshot_usage", "vm_events", "vm_moves", "base_snapshots"].map((table) => `UPDATE ${table} SET size = '4x16' WHERE provider = 'aws' AND size = 'instance';`).join("\n  ")}
+  UPDATE settings SET value = json_remove(value, '$.aws') WHERE key = 'vmSizes';
+  UPDATE settings SET value = replace(value, '"size":"instance"', '"size":null') WHERE key = 'repoRules';
+  `,
+  // More about the machine of a VM: what a spot one would cost as an ordinary one, its zone, and its CPU.
+  `
+  ALTER TABLE vms ADD COLUMN on_demand_hourly REAL;
+  ALTER TABLE vms ADD COLUMN zone TEXT;
+  ALTER TABLE vms ADD COLUMN arch TEXT NOT NULL DEFAULT 'x86_64';
+  ALTER TABLE vm_events ADD COLUMN zone TEXT;
+  `,
+  // VMs Capy runs its threads in (see capy.ts), by Capy's own ID, and snapshots with Capy's image in them.
+  `
+  CREATE TABLE capy_sandboxes (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    sandbox_id TEXT,
+    size TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL
+  );
+  CREATE TABLE capy_images (
+    provider TEXT NOT NULL,
+    size TEXT NOT NULL,
+    image TEXT NOT NULL,
+    snapshot TEXT,
+    builder TEXT,
+    PRIMARY KEY (provider, size, image)
+  );
+  `,
+  // Capy's ID of the dock a sandbox came through.
+  `
+  ALTER TABLE capy_sandboxes ADD COLUMN dock TEXT;
+  `,
+  // What each VM's T3 last said of its workflows, for while it sleeps (see gateway/workflows.ts): `state` has the list and
+  // the files, and `run:<ID>` one run. `data` is JSON in parts, each sealed with the context `workflow:<vm_id>:<name>:<seq>`.
+  `
+  CREATE TABLE IF NOT EXISTS workflow_copies (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    stamp TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (vm_id, name, seq)
+  );
+  `,
+  // What a Capy sandbox's own machine costs, as `running_hourly` and `asleep_hourly` of `vms`, and the region a snapshot
+  // with Capy's image is in.
+  `
+  ALTER TABLE capy_sandboxes ADD COLUMN running_hourly REAL;
+  ALTER TABLE capy_sandboxes ADD COLUMN asleep_hourly REAL;
+  ALTER TABLE capy_images ADD COLUMN region TEXT;
+  `,
+  // The memory the user asked for, which a VM that wakes smaller keeps (see `Fleet.autoWakeSize`). Where nothing says why
+  // an AWS VM has its size, the user may have picked it. AWS's one base snapshot goes under its new default size.
+  `
+  ALTER TABLE vms ADD COLUMN asked_gb INTEGER;
+  UPDATE vms SET asked_gb = CAST(substr(size, instr(size, 'x') + 1) AS INTEGER)
+    WHERE provider = 'aws' AND (reason IS NULL OR reason = 'You asked for this machine.');
+  UPDATE OR REPLACE base_snapshots SET size = '2x8' WHERE provider = 'aws' AND size = '4x16';
+  `,
+  // Older Instabox bases predate the T3OS default. Keep builders for cleanup and leave Capy's images alone.
+  `
+  INSERT OR IGNORE INTO retired_snapshots (provider, snapshot)
+    SELECT provider, snapshot FROM base_snapshots WHERE provider = 'instabox' AND snapshot IS NOT NULL;
+  UPDATE base_snapshots SET snapshot = NULL, stamp = NULL, created_at = NULL WHERE provider = 'instabox';
+  `,
+  // Thread files now include video and documents. Record the length for seeking without loading the whole file.
+  // CSV and TSV previews arrive as text over RPC. Keep their replies encrypted and scoped to the VM.
+  `
+  ALTER TABLE kept_images ADD COLUMN size_bytes INTEGER;
+  ALTER TABLE kept_images ADD COLUMN policy TEXT;
+  UPDATE kept_images SET size_bytes = (SELECT SUM(length(data)) FROM kept_image_chunks WHERE image_id = kept_images.id);
+  CREATE TABLE file_previews (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    data TEXT NOT NULL,
+    used_at INTEGER NOT NULL,
+    PRIMARY KEY (vm_id, key)
+  );
+  `,
+  // A thread with saved output can be opened without starting its VM.
+  `
+  ALTER TABLE kept_images ADD COLUMN thread_id TEXT;
+  CREATE INDEX kept_images_thread ON kept_images (thread_id);
+  `,
+  // A linked text file can still be requested when its preview failed or expired before the other files.
+  `
+  CREATE TABLE linked_previews (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    PRIMARY KEY (vm_id, key, thread_id)
   );
   `,
 ];

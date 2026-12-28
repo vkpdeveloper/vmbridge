@@ -1,18 +1,23 @@
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { agent37 } from "@opencoredev/sandbox-sdk/agent37";
+import type { VmShape } from "@vmbridge/contracts";
 import { sdkDriver } from "./sdk.ts";
 import { regionField, required, shape, type MachineInfo, type ProviderDefinition } from "./types.ts";
 
 /**
  * Agent37 (agent37.com) through the SDK's adapter, from the `agent37-base` template. Instances are `default` type
- * (gVisor) in the US, and `vm` type in the other regions, which have no other. Sleep checkpoints memory, and any request
- * to one of the instance's URLs wakes it.
+ * (gVisor) in the US, and `vm` type in the other regions, which have no other. Ones that must run Docker, which gVisor
+ * cannot, are `vm` type everywhere, from `agent37-ubuntu`, which has it running. Sleep checkpoints memory, and any
+ * request to one of the instance's URLs wakes it.
  */
 
 /** Per hour for a `default` instance. Agent37 publishes monthly rates and meters them per minute over 730 hours. */
 export const agent37Rates = { vcpuHour: 0.8 / 730, gibHour: 0.7 / 730, diskGibHour: 0.08 / 730 };
 /** What a `vm` instance costs for CPU and memory, as a multiple of a `default` one. Its disk costs the same. */
 const vmCompute = 2.5;
+
+/** Disk for a VM that runs Docker, whose images fill the default 6 GB (Capy's takes 6.4). The SDK allows 12 at most for 2 vCPU. */
+const dockerDiskGb = ({ vcpus, diskGb = 0 }: VmShape) => Math.max(diskGb, vcpus === 2 ? 12 : 20);
 
 /** The regions besides the US. */
 const regions = [
@@ -30,7 +35,7 @@ interface Instance {
 /** A `vm` instance's own price, which holds wherever new VMs go now. Others have the published one. */
 function machineInfo({ type, region, resources: { cpu, memory, disk } }: Instance): MachineInfo {
   if (type !== "vm") return { name: null, machine: null, runningHourly: null, asleepHourly: null, spotCapacity: null };
-  const place = regions.find((entry) => entry.value === region)?.label ?? region;
+  const place = regions.find((entry) => entry.value === region)?.label ?? "US";
   const asleepHourly = disk * agent37Rates.diskGibHour;
   const compute = cpu * agent37Rates.vcpuHour + memory * agent37Rates.gibHour;
   return { name: null, machine: `${shape(cpu, memory).label}, ${place}`, runningHourly: compute * vmCompute + asleepHourly, asleepHourly, spotCapacity: null };
@@ -80,24 +85,34 @@ export const agent37Provider: ProviderDefinition = {
     // `boatCredentials`): they use a new key, and stop once it is removed.
     const saved = () => (config.latest?.() ?? config.values).apiKey ?? "";
     const region = regions.find((entry) => entry.value === config.values.region)?.value;
-    const provider = agent37({
-      region,
-      type: region && "vm",
-      // The SDK reads this at each request.
-      get apiKey() {
-        const key = saved();
-        if (!key) throw new SandboxError("Add an Agent37 API key in Accounts.", { code: "auth", provider: "agent37" });
-        return key;
-      },
-    });
-    const driver = sdkDriver({
-      id: "agent37",
-      provider: { ...provider, previewUrl: async (id, port) => agent37Preview(saved, id, port) },
-      sleep: "pause",
-      // Agent37 sleeps a VM after this long with no traffic through its URLs, in case VM Bridge is down. VM Bridge's
-      // ping on the T3 socket counts as traffic, so it never fires while VM Bridge holds the VM.
-      create: { idleTimeoutMs: 60 * 60_000 },
-    });
-    return { ...driver, machine: async (id) => machineInfo(await provider.api.request<Instance>("GET", `/instances/${encodeURIComponent(id)}`)) };
+    const adapter = (machine: { type?: "vm"; template?: string }) =>
+      agent37({
+        ...machine,
+        region,
+        // The SDK reads this at each request.
+        get apiKey() {
+          const key = saved();
+          if (!key) throw new SandboxError("Add an Agent37 API key in Accounts.", { code: "auth", provider: "agent37" });
+          return key;
+        },
+      });
+    const driverOf = (provider: ReturnType<typeof agent37>) =>
+      sdkDriver({
+        id: "agent37",
+        provider: { ...provider, previewUrl: async (id, port) => agent37Preview(saved, id, port) },
+        sleep: "pause",
+        // Agent37 sleeps a VM after this long with no traffic through its URLs, in case VM Bridge is down. VM Bridge's
+        // ping on the T3 socket counts as traffic, so it never fires while VM Bridge holds the VM.
+        create: { idleTimeoutMs: 60 * 60_000 },
+      });
+    const provider = adapter({ type: region && "vm" });
+    const driver = driverOf(provider);
+    const withDocker = driverOf(adapter({ type: "vm", template: "agent37-ubuntu" }));
+    return {
+      ...driver,
+      create: (input, from) =>
+        input.docker ? withDocker.create({ ...input, size: { ...input.size, diskGb: dockerDiskGb(input.size) } }, from) : driver.create(input, from),
+      machine: async (id) => machineInfo(await provider.api.request<Instance>("GET", `/instances/${encodeURIComponent(id)}`)),
+    };
   },
 };

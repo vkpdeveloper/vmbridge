@@ -12,6 +12,7 @@ import { portTarget } from "../gateway/vm-ports.ts";
 import { vmRoutes } from "../gateway/vms.ts";
 import { bridgeJobs } from "../jobs.ts";
 import { releaseCheck } from "../release.ts";
+import { Updates } from "../updates.ts";
 import type { RelayUpgrade } from "../gateway/relay.ts";
 import { workersFetchCompat } from "../providers/workers-fetch.ts";
 import { withSecurityHeaders } from "../security-headers.ts";
@@ -95,11 +96,14 @@ export class BridgeObject extends DurableObject<Env> {
     }
 
     // A Worker updates when its GitHub repository gets the new release, so the dashboard shows how instead of a button.
-    const release = releaseCheck(bridge.settings, packageJson.version);
-    const update = { available: release.available, how: "cloudflare" as const, install: null };
-    const admin = new Admin({ ...bridge, version: packageJson.version, startedAt: Date.now(), network: workerNetwork, passwordSource: `the Worker's ${passwordVariable} secret`, update });
+    const release = releaseCheck(bridge.settings, packageJson.version, () => {
+      fleet.emit("changed");
+      updates.notify();
+    });
+    const updates = new Updates({ settings: bridge.settings, store: bridge.store, fleet, release, how: "cloudflare", temporaryAddress: () => false, install: null });
+    const admin = new Admin({ ...bridge, version: packageJson.version, startedAt: Date.now(), network: workerNetwork, passwordSource: `the Worker's ${passwordVariable} secret`, updates, menubar: null, capy: null });
     gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
-    const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }), release.job]);
+    const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }), release.job, updates.job]);
     void fleet.resume();
     void moves.resume();
     traffic.record({ kind: "system", operation: "VM Bridge started" });

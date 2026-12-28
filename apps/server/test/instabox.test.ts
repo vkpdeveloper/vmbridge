@@ -30,6 +30,7 @@ function fakeInstabox() {
       requests.push({ method, path, body, confirm: request.headers.get("X-Confirm-Delete") });
 
       if (method === "POST" && path === "/v1/machines") {
+        if (request.headers.get("X-API-Key") === "restricted" && body?.templateId) return error(403, "template_not_allowed");
         const snapshot = body?.snapshotId;
         if (typeof snapshot === "string" && snapshots.get(snapshot) !== "ready") return error(404, "not_found");
         const machine = { id: id("m_"), name: String(body?.name), state: "running", metadata: (body?.metadata ?? {}) as Record<string, string>, createdAt: new Date().toISOString() };
@@ -50,6 +51,7 @@ function fakeInstabox() {
           return done(machineId);
         }
         if (method === "PUT" && action === "files") return new Response(null, { status: 204 });
+        if (method === "PUT" && action?.startsWith("activity-leases/")) return Response.json({ ttlSeconds: body?.ttlSeconds });
         if (method === "POST" && action === "exec") {
           return new Response('event: exit\ndata: {"exitCode":0}\n\n', { headers: { "Content-Type": "text/event-stream" } });
         }
@@ -111,7 +113,7 @@ describe("Instabox base snapshots", () => {
 
     // Build: a throwaway VM at the default size, which is the only size the free plan allows.
     const builder = await driver.create(input("base-1"));
-    expect(creates().at(-1)).toMatchObject({ vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 1800 });
+    expect(creates().at(-1)).toMatchObject({ templateId: "t3os", vcpus: 4, memMiB: 8192, autoSuspendAfterSeconds: 1800 });
     const first = await driver.snapshot!(builder);
     expect(fake.snapshots.get(first)).toBe("ready");
     await driver.destroy(builder.id);
@@ -145,6 +147,33 @@ describe("Instabox base snapshots", () => {
     const woken = await driver.wake({ ...input("vm-1"), sandboxId: vm.id, checkpoint: null });
     expect(woken.id).toBe(vm.id);
     expect(fake.machines.get(vm.id)?.state).toBe("running");
+  });
+
+  test("only ordinary VMs use the selected template, including Mini's fixed size", async () => {
+    const create = async (template: string, docker = false) => {
+      const driver = providers.instabox.open({ values: { apiKey: "test-key", template } });
+      await driver.create({ key: crypto.randomUUID(), size: sizeOf("instabox", "4x8"), labels: {}, ports: [], docker });
+      return fake.requests.findLast((entry) => entry.method === "POST" && entry.path === "/v1/machines")!.body;
+    };
+    expect(await create("omarchy")).toMatchObject({ templateId: "omarchy", vcpus: 4 });
+    expect(await create("minimal")).toMatchObject({ templateId: "minimal" });
+    expect(await create("mini")).toMatchObject({ templateId: "mini", vcpus: 1, memMiB: 2048 });
+    expect(await create("standard")).not.toContainKey("templateId");
+    const capy = await create("mini", true);
+    expect(capy).not.toContainKey("templateId");
+    expect(capy).toMatchObject({ vcpus: 4, memMiB: 8192 });
+  });
+
+  test("a plan that refuses T3OS points to Standard without silently switching templates", async () => {
+    const driver = providers.instabox.open({ values: { apiKey: "restricted" } });
+    await expect(driver.create({ key: "restricted", size: sizeOf("instabox", "4x8"), labels: {}, ports: [] })).rejects.toThrow("Choose Standard in Accounts");
+  });
+
+  test("a lease keeps a VM from being suspended while an agent waits", async () => {
+    const driver = providers.instabox.open({ values: { apiKey: "test-key" } });
+    const box = await driver.create({ key: "vm-3", size: sizeOf("instabox", providers.instabox.defaultSize), labels: {}, ports: [3773] });
+    await driver.keepAlive(box);
+    expect(fake.requests.at(-1)).toMatchObject({ method: "PUT", path: `/v1/machines/${box.id}/activity-leases/vmbridge`, body: { ttlSeconds: 300 } });
   });
 
   test("a snapshot of a full disk may take longer to save than the SDK waits by default", async () => {

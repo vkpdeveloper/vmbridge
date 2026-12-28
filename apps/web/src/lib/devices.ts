@@ -24,6 +24,12 @@ export function failingDevices(clients: ClientInfo[], traffic: TrafficEvent[], n
   });
 }
 
+/**
+ * Opens T3 Code on this computer and pairs it, from a pairing link. T3 Code's desktop app takes it since 0.1.4. Its
+ * phone app does not: it scans the link instead.
+ */
+export const t3PairLink = (pairingUrl: string) => `t3code://pair?${new URLSearchParams({ pairingUrl })}`;
+
 /** What a device paired for less than everything may do, such as "View only, shop and api". Null for full access. */
 export function accessLabel({ level, projects }: DeviceAccess, known: Pick<ProjectInfo, "id" | "title">[]): string | null {
   if (level === "vms") return "VM commands only";

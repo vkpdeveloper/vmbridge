@@ -3,10 +3,12 @@ import { hashToken } from "../auth/tokens.ts";
 import type { Hub } from "./hub.ts";
 import type { Grant, Pin } from "./inbound-peers.ts";
 import { launchPrefix } from "./peer-runs.ts";
-import { destination, type Target } from "./peer-target.ts";
+import { destination, type OwnApproval, type Target } from "./peer-target.ts";
 import { str, type Wire } from "./types.ts";
 
-const protocol = "2025-06-18";
+export const protocol = "2025-06-18";
+/** What T3 sends as `t3-mode-limit`: the most the calling agent may do itself. */
+export const modeLimit = /^(approval-required|auto-accept-edits|auto|full-access)\/(default|plan)$/;
 const initialize = {
   jsonrpc: "2.0",
   id: 0,
@@ -17,8 +19,8 @@ const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
 const invalid = () => new Response(null, { status: 400 });
 const missing = () => new Response(null, { status: 404 });
 const unknownThread = () => Response.json({ error: "thread_not_found" }, { status: 404 });
-const message = (data: Wire) => Response.json({ jsonrpc: "2.0", ...data });
-const toolResult = (value: Wire): Wire & { structuredContent: Wire } => ({
+export const message = (data: Wire) => Response.json({ jsonrpc: "2.0", ...data });
+export const toolResult = (value: Wire): Wire & { structuredContent: Wire } => ({
   content: [{ type: "text", text: JSON.stringify(value) }],
   structuredContent: value,
 });
@@ -89,7 +91,7 @@ export class PeerMcp {
     signal.throwIfAborted();
     const { id, method } = envelope;
     const limit = request.headers.get("t3-mode-limit");
-    if (!limit || !/^(approval-required|auto-accept-edits|auto|full-access)\/(default|plan)$/.test(limit) || envelope.jsonrpc !== "2.0") return invalid();
+    if (!limit || !modeLimit.test(limit) || envelope.jsonrpc !== "2.0") return invalid();
     const sessionId = this.hub.store.encryption.fingerprint("peer-session:" + grant.hash);
     if (method === "initialize") {
       if ((envelope.params as Wire)?.protocolVersion !== protocol) return invalid();
@@ -104,8 +106,11 @@ export class PeerMcp {
     const name = str(params?.name);
     const args = (params?.arguments ?? {}) as Wire;
     if (method !== "tools/call" || !name || typeof args !== "object" || Array.isArray(args) || args.environmentId !== undefined) return invalid();
-    const invoke = (target: Target, input: Wire) => this.call(grant, target, session.native, request.headers, name, input, signal);
-    if (name === "t3_project_list" || name === "t3_thread_list") return this.list(grant, id, name, args, invoke);
+    const list = name === "t3_project_list" || name === "t3_thread_list";
+    const call = (target: Target, tool: string, input: Wire) =>
+      callNative(this.hub, target, () => this.bearer(grant, target), session.native, request.headers, tool, input, signal, { wake: !list, touch: true });
+    const invoke = (target: Target, input: Wire) => call(target, name, input);
+    if (list) return this.list(grant, id, name, args, invoke);
 
     const owner = "peer:" + grant.id;
     if (name === "t3_attachment_prepare_upload") {
@@ -126,7 +131,7 @@ export class PeerMcp {
       const held = str(bundle.attachmentId);
       if (grant.access === "read-only" || !held) return invalid();
       const native = await this.hub.attachments.sendBundle(held, owner, target.vmId, async (upload, file) => {
-        const prepared = await this.call(grant, target, session.native, request.headers, "t3_attachment_prepare_upload", { upload }, signal);
+        const prepared = await call(target, "t3_attachment_prepare_upload", { upload });
         if (prepared instanceof Response || prepared.result?.isError) throw new Error();
         const slot = prepared.result?.structuredContent;
         const path = str(slot?.relativeUrl);
@@ -309,58 +314,69 @@ export class PeerMcp {
       result: toolResult({ [field]: items, nextCursor, ...(projects ? {} : { total, projectId: projectId ?? null, currentThreadId: null }) }),
     });
   }
+}
 
-  private async call(grant: Grant, target: Target, sessions: Map<string, string>, incoming: Headers, name: string, args: Wire, signal: AbortSignal) {
-    const release = this.hub.fleet.lease(target.vmId);
-    try {
-      const list = name === "t3_project_list" || name === "t3_thread_list";
-      const { send } = await destination(this.hub, target, signal, !list);
-      const headers = new Headers({ authorization: "Bearer " + (await this.bearer(grant, target)), accept: "application/json, text/event-stream" });
-      for (const key of ["t3-mode-limit", "t3-sender-thread", "t3-link-label"]) {
-        const value = incoming.get(key);
-        if (value) headers.set(key, value);
-      }
-      const post = (data: Wire) => send("/mcp", JSON.stringify(data), headers);
-      const tool = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: this.hub.into(args, target.vmId) } };
-      const existing = sessions.get(target.vmId);
-      const attach = (id: string) => {
-        headers.set("mcp-session-id", id);
-        headers.set("mcp-protocol-version", protocol);
-      };
-      const start = async () => {
-        headers.delete("mcp-session-id");
-        headers.delete("mcp-protocol-version");
-        const response = await post(initialize);
-        const session = response.headers.get("mcp-session-id");
-        await response.body?.cancel();
-        if (!response.ok || !session) return new Response(null, { status: response.ok ? 502 : response.status });
-        attach(session);
-        const ready = await post(initialized);
-        await ready.body?.cancel();
-        if (!ready.ok) return new Response(null, { status: ready.status });
-        sessions.set(target.vmId, session);
-        return post(tool);
-      };
-      if (existing) attach(existing);
-      let response = existing ? await post(tool) : await start();
-      // T3 returns 404 for a session lost across restart, before dispatching the tool.
-      if (existing && response.status === 404) {
-        await response.body?.cancel();
-        response = await start();
-      }
-      if (!response.ok) {
-        await response.body?.cancel();
-        return new Response(null, { status: response.status });
-      }
-      const { result, error } = await decode(response);
-      signal.throwIfAborted();
-      if (error) return { error };
-      if (!result) throw new Error();
-      const translated = this.hub.out(result, target.vmId) as typeof result;
-      if (translated.structuredContent && !translated.isError) return { result: toolResult(translated.structuredContent) };
-      return { result: translated };
-    } finally {
-      release();
+/** Calls a tool of a VM's own T3, signed in with that VM's credential for the link, so T3 there holds the call to the link's access. */
+export async function callNative(
+  hub: Hub,
+  target: Target | OwnApproval,
+  bearer: () => Promise<string>,
+  sessions: Map<string, string>,
+  incoming: Headers,
+  name: string,
+  args: Wire,
+  signal: AbortSignal,
+  /** Whether it may wake the VM, and whether it starts an awake one's idle time again. */
+  { wake, touch }: { wake: boolean; touch: boolean },
+) {
+  const release = hub.fleet.lease(target.vmId, { touch });
+  try {
+    const { send } = await destination(hub, target, signal, wake);
+    const headers = new Headers({ authorization: "Bearer " + (await bearer()), accept: "application/json, text/event-stream" });
+    for (const key of ["t3-mode-limit", "t3-sender-thread", "t3-link-label"]) {
+      const value = incoming.get(key);
+      if (value) headers.set(key, value);
     }
+    const post = (data: Wire) => send("/mcp", JSON.stringify(data), headers);
+    const tool = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: hub.into(args, target.vmId) } };
+    const existing = sessions.get(target.vmId);
+    const attach = (id: string) => {
+      headers.set("mcp-session-id", id);
+      headers.set("mcp-protocol-version", protocol);
+    };
+    const start = async () => {
+      headers.delete("mcp-session-id");
+      headers.delete("mcp-protocol-version");
+      const response = await post(initialize);
+      const session = response.headers.get("mcp-session-id");
+      await response.body?.cancel();
+      if (!response.ok || !session) return new Response(null, { status: response.ok ? 502 : response.status });
+      attach(session);
+      const ready = await post(initialized);
+      await ready.body?.cancel();
+      if (!ready.ok) return new Response(null, { status: ready.status });
+      sessions.set(target.vmId, session);
+      return post(tool);
+    };
+    if (existing) attach(existing);
+    let response = existing ? await post(tool) : await start();
+    // T3 returns 404 for a session lost across restart, before dispatching the tool.
+    if (existing && response.status === 404) {
+      await response.body?.cancel();
+      response = await start();
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      return new Response(null, { status: response.status });
+    }
+    const { result, error } = await decode(response);
+    signal.throwIfAborted();
+    if (error) return { error };
+    if (!result) throw new Error();
+    const translated = hub.out(result, target.vmId) as typeof result;
+    if (translated.structuredContent && !translated.isError) return { result: toolResult(translated.structuredContent) };
+    return { result: translated };
+  } finally {
+    release();
   }
 }

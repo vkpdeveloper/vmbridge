@@ -48,16 +48,9 @@ import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
 import { skillFromFile, skillFromFolderPick, skillsFromDrop, type SkillUpload } from "@/lib/skill-upload";
 import { api } from "./api.ts";
-import { Page, Section, type Tab } from "./Page.tsx";
+import { defaultTabs, skillTabs } from "./navigation.tsx";
+import { Page, Section } from "./Page.tsx";
 import { agentNames } from "./Accounts.tsx";
-
-type SkillsTab = "installed" | "machine" | "instructions";
-
-const tabs: Tab<SkillsTab>[] = [
-  { id: "installed", label: "Installed", icon: MagicWand01Icon },
-  { id: "machine", label: "This machine", icon: ComputerIcon },
-  { id: "instructions", label: "Instructions", icon: DocumentCodeIcon },
-];
 
 /** Past this many installed skills, a filter box helps find one. */
 const filterFrom = 6;
@@ -95,15 +88,13 @@ function EmptyState({ icon = MagicWand01Icon, title, children }: { icon?: IconSv
 }
 
 export function Skills({ overview }: { overview: Overview }) {
-  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault("installed"));
-  // Without files of its own (on Cloudflare Workers), VM Bridge has no machine to bring skills from.
-  const shown = overview.machine ? tabs : tabs.filter((entry) => entry.id !== "machine");
-  const current = shown.some((entry) => entry.id === tab) ? tab : "installed";
+  const tabs = skillTabs(overview);
+  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(defaultTabs(overview).skills));
   return (
-    <Page title="Skills" actions={<SyncState overview={overview} />} tabs={shown} tab={current} onTab={setTab}>
-      {current === "installed" && <InstalledSkills skills={overview.skills} />}
-      {current === "machine" && <LocalSkills overview={overview} />}
-      {current === "instructions" && <Instructions overview={overview} />}
+    <Page title="Skills" actions={<SyncState overview={overview} />} tabs={tabs} tab={tab} onTab={setTab}>
+      {tab === "installed" && <InstalledSkills skills={overview.skills} />}
+      {tab === "machine" && <LocalSkills overview={overview} />}
+      {tab === "instructions" && <Instructions overview={overview} />}
     </Page>
   );
 }

@@ -3,6 +3,8 @@
 use rune::tok::{TextStyle, motion};
 use rune::{Color, Cursor, El, Icon, Image, SurfaceFit, TextEdit, Transition, Tx, col, el, icon, row, spacer, text, text_input};
 
+use rune_kit::ScrollBarStyle;
+
 use super::icons;
 use super::logos;
 use super::moves;
@@ -92,12 +94,23 @@ pub fn button<M>(
     button.focusable(true).cursor(Cursor::Pointer).hover_fill(hover).press_scale(0.96).on_press(press)
 }
 
+/// Shows whenever there is more to see, whatever the Mac's own setting, and is wide enough to grab.
+pub fn scroll_bar() -> ScrollBarStyle {
+    ScrollBarStyle::neutral(true)
+        .always_visible()
+        .width(8.0)
+        .thumb(faint())
+        .thumb_hover(muted_text())
+        .thumb_press(foreground())
+        .min_thumb(40.0)
+}
+
 pub fn icon_button<M>(key: impl Into<String>, image: &'static Icon, label: &str, press: impl rune::IntoPressHandler<M>) -> El {
     el().key(key.into())
         .role("button")
         .label(label)
         .help(label)
-        .size(28.0, 28.0)
+        .size(32.0, 32.0)
         .center()
         .radius(8.0)
         .focusable(true)
@@ -109,7 +122,7 @@ pub fn icon_button<M>(key: impl Into<String>, image: &'static Icon, label: &str,
         .child(glyph(image, 16.0, muted_text()))
 }
 
-pub fn switch(key: &'static str, label: &str, on: bool, flip: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+fn switch(key: &'static str, label: &str, on: bool, flip: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     let knob = el().key(format!("{key}-knob")).size(14.0, 14.0).radius(7.0).fill(Color::WHITE).absolute(if on { 16.0 } else { 2.0 }, 2.0);
     el().key(key)
         .role("switch")
@@ -198,6 +211,12 @@ pub fn setting(title: impl Into<String>, detail: Option<String>, control: El) ->
     entry(title, detail.map(|detail| say(detail, SMALL, muted_text()).truncate()), control)
 }
 
+/// A `setting` with a switch. The whole line flips it, which is easier to hit than the switch. To VoiceOver
+/// there is only the switch.
+pub fn toggle(key: &'static str, title: &str, detail: Option<String>, on: bool, flip: impl Fn(&mut State, &mut Tx) + Copy + 'static) -> El {
+    setting(title, detail, switch(key, title, on, flip)).role("none").cursor(Cursor::Pointer).on_press(flip)
+}
+
 /// A `setting` whose second line is more than grey words.
 pub fn entry(title: impl Into<String>, detail: Option<El>, control: El) -> El {
     let words = col().grow(1.0).min_w(0.0).gap(1.0).child(say(title, BODY, foreground()).truncate()).children(detail);
@@ -219,6 +238,8 @@ pub fn private(state: &State, value: &str) -> El {
         .label(label)
         .help(label)
         .shrink()
+        .h(24.0)
+        .items_center()
         .radius(4.0)
         .focusable(true)
         .focus_ring(2.0, 1.0, primary().alpha(0.5))
@@ -272,6 +293,11 @@ pub fn logo(state: &State, name: &str, size: f32) -> El {
         Some(picture) => tile.child(picture),
         None => tile,
     }
+}
+
+/// A logo without its tile.
+pub fn mark(state: &State, name: &str, size: f32) -> Option<El> {
+    state.logos.get(name).map(|image| picture(image, size))
 }
 
 /// An agent's logo without its tile, or its initial when it has none.

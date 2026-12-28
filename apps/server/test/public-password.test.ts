@@ -66,6 +66,22 @@ test("turning the tunnel on takes the current password, and one of at least 12 c
   expect((await tunnel({ enabled: false })).value.cloudflare.enabled).toBe(false);
 }, 30_000);
 
+test("an open dashboard hears that the address is temporary as soon as the tunnel is on", async () => {
+  await setPassword(long);
+  bridge = await start({ dir, host: "127.0.0.1", port: 0 });
+  const cookie = await login(long);
+  const stream = await fetch(`http://127.0.0.1:${bridge.port}/admin/api/events`, { headers: { cookie } });
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  expect((await api("/network/cloudflare", cookie, { enabled: true, password: long })).status).toBe(200);
+  let heard = "";
+  while (!heard.includes('"temporaryAddress":true')) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("The stream ended.");
+    heard += value;
+  }
+  await reader.cancel();
+}, 5_000);
+
 test("an install that is already public with a short password keeps working, and says so", async () => {
   await setPassword(short);
   bridge = await start({ dir, host: "127.0.0.1", port: 0, publicUrl: "https://bridge.example.com" });
