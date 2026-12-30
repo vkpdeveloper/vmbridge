@@ -555,11 +555,10 @@ export class Admin {
         return json({ url: await this.deps.signIns[id].start(origin, `${resolved.pathname}${resolved.search}`) });
       }
       if (hasSignIn(id) && action === "disconnect" && method === "POST") {
-        const stillAwake = await this.sleepBeforeDisconnect(id);
-        const revoked = await this.deps.signIns[id].disconnect();
+        const left = await this.disconnect(id);
         note("secret-removed", `${signInProviders[id]} sign-in`);
         this.signInChanged(id);
-        return json({ provider: this.providerInfo(id), revoked, stillAwake } satisfies ProviderDisconnect);
+        return json({ provider: this.providerInfo(id), ...left } satisfies ProviderDisconnect);
       }
       if (action === "setup" && method === "POST") {
         if (!settings.get("providers").includes(id)) throw new BadRequest(`Add ${definition.label} first.`);
@@ -584,10 +583,8 @@ export class Admin {
         let stillAwake = 0;
         // A removed provider's sign-in is not kept alive there by the daily refresh.
         if (hasSignIn(id) && this.deps.signIns[id].connected()) {
-          stillAwake = await this.sleepBeforeDisconnect(id);
           // Deleting them needs the sign-in. One still being built takes about a minute, and nobody waits longer for it.
-          await Promise.race([dropped, sleep(60_000)]);
-          await this.deps.signIns[id].disconnect();
+          ({ stillAwake } = await this.disconnect(id, () => Promise.race([dropped, sleep(60_000)])));
           note("secret-removed", `${signInProviders[id]} sign-in`);
           this.signInChanged(id);
         }
@@ -1233,13 +1230,13 @@ export class Admin {
   }
 
   /**
-   * The VMs that could run on, billed, with nothing to stop them once this provider's sign-in is gone. Also with a key
-   * saved, as the key can be another account's. It wakes them again if it is not.
+   * The VMs that could run on, billed, with nothing to stop them once this provider's sign-in is gone, also those still
+   * being created. Also with a key saved, as the key can be another account's. It wakes them again if it is not.
    */
   private leftByDisconnect(id: SignInProviderId) {
     const { store, signIns } = this.deps;
     if (!providers[id].sleepOnDisconnect || !signIns[id].connected()) return [];
-    return store.vms().filter((vm) => vm.provider === id && vm.sandboxId && vm.state !== "gone");
+    return store.vms().filter((vm) => vm.provider === id && (vm.sandboxId ? vm.state !== "gone" : vm.state === "provisioning"));
   }
 
   private sleptByDisconnect(id: SignInProviderId) {
@@ -1249,9 +1246,23 @@ export class Admin {
   /** Puts them to sleep. One that fails does not hold up the disconnect. Returns how many failed. */
   private async sleepBeforeDisconnect(id: SignInProviderId): Promise<number> {
     const { fleet, hub } = this.deps;
-    // One marked asleep can still be on its way there, which needs the sign-in. The fleet waits for that, and does nothing to one that is there.
+    // One marked asleep can still be on its way there, which needs the sign-in. The fleet waits for that, and does nothing
+    // to one that is there. It also waits for one still being created.
     const slept = await Promise.allSettled(this.leftByDisconnect(id).map((vm) => (vm.state === "sleeping" ? fleet.sleep(vm.id) : hub.sleepNow(vm.id))));
     return slept.filter((result) => result.status === "rejected").length;
+  }
+
+  /** Gives up a provider's sign-in, once its VMs are asleep and `before` is done. Nothing starts there meanwhile. */
+  private async disconnect(id: SignInProviderId, before?: () => Promise<unknown>) {
+    const { fleet, signIns } = this.deps;
+    if (providers[id].sleepOnDisconnect) fleet.leaving.add(id);
+    try {
+      const stillAwake = await this.sleepBeforeDisconnect(id);
+      await before?.();
+      return { revoked: await signIns[id].disconnect(), stillAwake };
+    } finally {
+      fleet.leaving.delete(id);
+    }
   }
 
   /** A new connection, like a new key, tries a failed setup again and rechecks the provider. */

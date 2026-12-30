@@ -318,12 +318,13 @@ describe("House callback page", () => {
 describe("leaving House", () => {
   /**
    * Runs `leave` on a VM Bridge connected to House, with a base snapshot and VMs in `states`. `stopping` settles once
-   * House was asked to stop a VM, which takes it a moment. Returns the answer and what changed at House.
+   * House was asked to stop a VM, which takes it a moment. `answer` answers what the test is about. Returns the answer
+   * and what changed at House.
    */
   async function connected(
     states: string[],
     leave: (send: (method: string, path: string, body?: unknown) => Promise<Response>, stopping: Promise<void>) => Promise<Response>,
-    { apiKey = "", refuseStop = false } = {},
+    { apiKey = "", refuseStop = false, answer = async (_call: string): Promise<Response | undefined> => undefined } = {},
   ) {
     const stopping = Promise.withResolvers<void>();
     const dir = mkdtempSync(join(tmpdir(), "vmbridge-leave-house-"));
@@ -343,6 +344,8 @@ describe("leaving House", () => {
         if (refuseStop) return refused(403, "forbidden");
       }
       calls.push(call);
+      const answered = await answer(call);
+      if (answered) return answered;
       if (call === "POST /oauth/token") return json({ access_token: "access_1", refresh_token: "refresh_1", expires_in: 3600 });
       if (call === "GET /v1/connection") return json({ permissions: everything, accounts: [personal] });
       // House is then connected but not added, so no base snapshot build starts in the background.
@@ -368,8 +371,8 @@ describe("leaving House", () => {
       new Store(db, testEncryption).saveBase("house", "2x4", { snapshot: "snap_1", stamp: "s", createdAt: 0 });
       db.close();
       calls.length = 0;
-      const answer = await (await leave(send, stopping.promise)).json();
-      return { answer, changes: calls.filter((call) => !call.startsWith("GET")) };
+      const left = await (await leave(send, stopping.promise)).json();
+      return { answer: left, changes: calls.filter((call) => !call.startsWith("GET")) };
     } finally {
       await bridge.stop();
       globalThis.fetch = realFetch;
@@ -400,6 +403,42 @@ describe("leaving House", () => {
     });
     expect(answer).toMatchObject({ stillAwake: 0 });
     expect(changes).toEqual(["POST /v1/houses/7-maple-st/stop", "POST /oauth/revoke"]);
+  });
+
+  test.each([["a disconnect", "POST", "/disconnect"], ["a removal", "DELETE", ""]])("%s waits for a VM still being created, and nothing wakes it again", async (_, method, action) => {
+    const creating = Promise.withResolvers<void>();
+    let added = false;
+    let creates = 0;
+    const answer = async (call: string) => {
+      if (call === "GET /v1/houses" && added) return json({ houses: [], total: 0 });
+      if (call.endsWith("/files")) return new Response("x 0\n");
+      if (call.endsWith("/commands")) return json({ id: "cmd_1", state: "running" });
+      // A removal waits for this with the VM asleep already, long enough for a wake.
+      if (call.startsWith("DELETE /v1/snapshots/")) await Bun.sleep(1_000);
+      if (call !== "POST /v1/houses") return;
+      // The first is for the base snapshot, without which VMs start the slower way.
+      if (!creates++) return refused(403, "forbidden");
+      creating.resolve();
+      await Bun.sleep(200);
+    };
+    const { answer: left, changes } = await connected(
+      [],
+      async (send) => {
+        added = true;
+        expect((await send("POST", "/providers/house/add")).status).toBe(200);
+        const made = (async () => {
+          // Refused until the build of the base snapshot has failed.
+          while (!(await send("POST", "/vms", { provider: "house" })).ok) await Bun.sleep(20);
+        })();
+        await creating.promise;
+        const answered = await send(method, `/providers/house${action}`);
+        await made;
+        return answered;
+      },
+      { answer },
+    );
+    expect(left).toMatchObject({ provider: { signIn: { connected: false } }, stillAwake: 0 });
+    expect(changes.filter((call) => /\/(stop|resume|revoke)$/.test(call))).toEqual(["POST /v1/houses/7-maple-st/stop", "POST /oauth/revoke"]);
   });
 
   test("removing House says how many VMs it left awake", async () => {
