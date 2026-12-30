@@ -274,11 +274,14 @@ describe("Codex relay", () => {
     }
   });
 
-  test("a replacement connection clears Rex activity only when the resumed turn has finished", async () => {
+  test("only the saved turn contributes to Rex activity across a reconnect", async () => {
     const { vm, relay, activity } = await start();
     const first = await app(relay);
     vm.thread.status = "active";
-    await first.ask("thread/resume", { threadId: "t1" });
+    await first.ask("thread/resume", { threadId: "saved" });
+    await first.ask("thread/start", { ephemeral: true });
+    vm.say("thread/status/changed", { threadId: "t1", status: { type: "active", activeFlags: ["waitingOnApproval"] } });
+    await until(() => first.received.some((frame) => frame.method === "thread/status/changed"));
     vm.last().socket.terminate();
     await until(() => first.state.closed);
     expect(activity).toEqual(["working"]);
@@ -286,8 +289,27 @@ describe("Codex relay", () => {
     vm.thread.status = "idle";
     await second.ask("thread/resume", { threadId: "t2" });
     expect(activity).toEqual(["working"]);
-    await second.ask("thread/resume", { threadId: "t1" });
+    await second.ask("thread/resume", { threadId: "saved" });
     expect(activity).toEqual(["working", "done"]);
+  });
+
+  test("a failed resume clears the missing thread without announcing completion or masking later turns", async () => {
+    const { vm, relay, activity } = await start();
+    const first = await app(relay);
+    vm.thread.status = "active";
+    await first.ask("thread/resume", { threadId: "saved" });
+    vm.last().socket.terminate();
+    await until(() => first.state.closed);
+    const second = await app(relay);
+    vm.failing.add("thread/resume");
+    await second.ask("thread/resume", { threadId: "other" });
+    expect(activity).toEqual(["working"]);
+    await second.ask("thread/resume", { threadId: "saved" });
+    expect(activity).toEqual(["working", "clear"]);
+    await second.ask("thread/start");
+    vm.say("thread/status/changed", { threadId: "t1", status: { type: "idle" } });
+    await until(() => second.received.some((frame) => frame.method === "thread/status/changed"));
+    expect(activity).toEqual(["working", "clear", "working", "done"]);
   });
 
   test("a turn that ended leaves the app as idle as before", async () => {

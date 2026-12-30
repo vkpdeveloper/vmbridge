@@ -22,7 +22,7 @@ export interface TerminalAgent {
    * Runs the agent's app in this terminal until it closes. The terminal is the view's until `view.close`, which answers
    * the prompt written there. Answers the app's exit code.
    */
-  run(launched: { ready: Ready; session: SignIn; root: string; view: LaunchView; activity?: (state: "working" | "blocked" | "done") => void }): Promise<number>;
+  run(launched: { ready: Ready; session: SignIn; root: string; view: LaunchView; activity?: (state: "working" | "blocked" | "done" | "clear") => void }): Promise<number>;
 }
 
 export async function git(args: string[]) {

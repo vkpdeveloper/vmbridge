@@ -55,7 +55,7 @@ export interface RelayOptions {
   settings: Record<string, string>;
   /** The worktree on the VM. */
   directory: string;
-  activity?: (state: "working" | "blocked" | "done") => void;
+  activity?: (state: "working" | "blocked" | "done" | "clear") => void;
   /**
    * When the app last read the keyboard. A terminal's access time says so without the keys themselves. Linux moves it
    * every eight seconds at most, so there the VM wakes at the prompt.
@@ -82,7 +82,7 @@ class Connection {
   /** The app's first frame, which starts any connection to Codex. */
   private hello?: string;
   /** Requests of the app that Codex has not answered, by what they ask. */
-  private readonly asked = new Map<Id, string>();
+  private readonly asked = new Map<Id, { method: string; threadId?: string }>();
   /** The settings that requests of the app save, until Codex has. */
   private readonly saving = new Map<Id, string[]>();
   /** The threads a turn runs in. */
@@ -115,7 +115,7 @@ class Connection {
       this.wakingSince = Date.now();
     }
     this.hello ??= frame;
-    if (method && id !== undefined) this.asked.set(id, method);
+    if (method && id !== undefined) this.asked.set(id, { method, threadId: params?.threadId });
     // The app sends nothing of this computer's config to a server, so its own choices still win. The threads Codex does
     // not keep are the app's own, such as the one that names a thread, and bring what they need.
     if (method === "thread/start" && !params?.ephemeral) {
@@ -219,20 +219,25 @@ class Connection {
     if (!passed) this.pass(frame);
     if (method === "thread/status/changed" && params?.threadId) this.note(params.threadId, params.status);
     if (id === undefined || method) return;
-    const request = this.asked.get(id) ?? "";
+    const request = this.asked.get(id);
     this.asked.delete(id);
     // A default picked in the app, such as with /model, holds for its next threads too, as it does without a VM.
     if (!error) for (const setting of this.saving.get(id) ?? []) delete this.options.settings[setting];
     this.saving.delete(id);
+    if (!request || !opens.test(request.method)) return;
     const thread = result?.thread;
-    if (!opens.test(request) || !thread) return;
+    if (!thread) {
+      // A rejected resume leaves us unable to observe the previous turn. Clear its indicator without claiming it ended.
+      if (request.method === "thread/resume" && request.threadId && !this.threads.has(request.threadId)) this.report(request.threadId);
+      return;
+    }
     // A thread opened again can be in the middle of a turn, which Codex does not announce a second time.
+    if (!thread.ephemeral) this.threads.add(thread.id);
     this.note(thread.id, thread.status);
-    if (thread.ephemeral) return;
-    this.threads.add(thread.id);
     // Codex saves a thread at its first prompt and forgets one without any once its connection drops, which leaves the
     // app unable to go on. An item saves it now. Codex keeps one of this type to itself: the model never gets it.
-    if (request === "thread/start") void this.ask({ id: `vb:${thread.id}`, method: "thread/inject_items", params: { threadId: thread.id, items: [{ type: "other" }] } });
+    if (request.method === "thread/start" && !thread.ephemeral)
+      void this.ask({ id: `vb:${thread.id}`, method: "thread/inject_items", params: { threadId: thread.id, items: [{ type: "other" }] } });
   }
 
   private pass(frame: string) {
@@ -243,10 +248,16 @@ class Connection {
   private note(threadId: string, status?: ThreadStatus) {
     if (status?.type === "active") this.active.add(threadId);
     else this.active.delete(threadId);
+    // Ephemeral work affects reconnects, but only saved threads can report their status again afterwards.
+    if (this.threads.has(threadId)) this.report(threadId, status);
+  }
+
+  private report(threadId: string, status?: ThreadStatus) {
     if (!this.options.activity) return;
     if (status?.type === "active") this.reported.set(threadId, status.activeFlags?.length ? "blocked" : "working");
     else if (!this.reported.delete(threadId)) return;
-    this.options.activity(!this.reported.size ? "done" : [...this.reported.values()].includes("blocked") ? "blocked" : "working");
+    if (!this.reported.size) return this.options.activity(status?.type === "idle" ? "done" : "clear");
+    this.options.activity([...this.reported.values()].includes("blocked") ? "blocked" : "working");
   }
 
   private lost(vm: WebSocket) {
@@ -256,14 +267,14 @@ class Connection {
     this.saving.clear();
     // VM Bridge takes the connection before the VM is up. The app sends nothing after its hello until Codex answers it,
     // so without an answer the hello can go out again.
-    if (!this.held && this.hello && [...this.asked.values()].includes("initialize")) this.held = [this.hello];
+    if (!this.held && this.hello && [...this.asked.values()].some(({ method }) => method === "initialize")) this.held = [this.hello];
     // Nothing held has left this machine, so it can wait for the next try. The app would not know that, and would leave
     // it to the user to send the prompt again.
     if (this.held && Date.now() - this.wakingSince < wakeLimitMs) {
       this.retry = setTimeout(() => void this.connect(), wakeRetryMs);
       return;
     }
-    if ((this.held && !this.early) || this.active.size > 0 || [...this.asked.values()].some((method) => !reads.test(method))) return this.app.terminate();
+    if ((this.held && !this.early) || this.active.size > 0 || [...this.asked.values()].some(({ method }) => !reads.test(method))) return this.app.terminate();
     for (const id of this.asked.keys()) this.refuse(id);
     this.asked.clear();
     this.held = null;
