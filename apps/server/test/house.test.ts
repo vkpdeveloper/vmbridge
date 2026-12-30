@@ -116,18 +116,18 @@ describe("House VMs", () => {
   });
 
   test("an organization's API key is refused before a VM starts, as every member could open it", async () => {
-    const { provider, sent } = oneHouse((call) => (call.path === "/houses" && call.body.private ? refused(403, "person_required") : undefined), null);
+    const { provider, sent } = oneHouse((call) => (call.path === "/connection" ? json({ accounts: [team] }) : undefined), null);
     await expect(provider.checkKey()).rejects.toThrow("belongs to a House organization");
     await expect(provider.create(newVm)).rejects.toThrow("Connect House instead");
-    // Only the question, with a size House does not have.
-    expect(sent("POST", "/houses").map((call) => call.body)).toEqual([{ size: "none", private: true }, { size: "none", private: true }]);
+    expect(sent("POST", "/houses")).toEqual([]);
   });
 
   test("a personal API key is asked about once", async () => {
-    const { provider, sent } = oneHouse((call) => (call.path === "/houses" && call.body.private ? refused(400, "org_required") : undefined), null);
+    const { provider, sent } = oneHouse((call) => (call.path === "/connection" ? json({ accounts: [personal] }) : undefined), null);
     await provider.create(newVm);
     await provider.create({ ...newVm, key: "vm-2" });
-    expect(sent("POST", "/houses").map((call) => call.body.size)).toEqual(["none", "small", "small"]);
+    expect(sent("GET", "/connection")).toHaveLength(1);
+    expect(sent("POST", "/houses")).toHaveLength(2);
   });
 
   test("a create that is tried again after another account was connected is private there too", async () => {

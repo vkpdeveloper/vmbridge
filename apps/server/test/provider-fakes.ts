@@ -458,9 +458,9 @@ const houseRoute: Route = (account, { method, url, headers, body }) => {
     created_at: `${vm.createdAt.slice(0, -1)}12Z`,
     purpose: vm.request.purpose,
   });
+  // The key is a person's own, not an organization's.
+  if (path === "/connection") return { accounts: [{ id: "acct_1", name: "personal", org: false }] };
   if (path === "/houses" && method === "POST") {
-    // What House says of a private VM in a personal account, before it looks at the size.
-    if (body.size === "none") return problem(400, "org_required");
     if (account.refuseCreate) return refuse(account.refuseCreate, "No VM for you.");
     const vm = account.add(body);
     account.vms.delete(vm.id);

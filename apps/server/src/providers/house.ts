@@ -315,19 +315,15 @@ export function house(options: HouseOptions): HouseProvider {
 
   /**
    * What an organization's API key starts is open to everyone in the organization, and VMs hold the person's sign-ins.
-   * House names no account for a key, so this asks it for a private house, which it refuses for every key, and says why.
-   * No such size exists, so nothing could start.
+   * The key itself does not show whose it is, so this asks House.
    */
   async function checkKey() {
     if (credentials.accountId() !== null) return;
     const key = await credentials.token();
     if (key === ownKey) return;
-    try {
-      await client.request({ method: "POST", path: "/houses", idempotencyKey: "check-key", body: { size: "none", private: true }, detail: "message" });
-    } catch (error) {
-      const code = failureCode(error);
-      if (code === "person_required") throw fail("This API key belongs to a House organization, whose members could open your VMs and the sign-ins on them. Connect House instead, or use a key of your personal account.", "auth");
-      if (code !== "org_required") throw error;
+    const { accounts } = (await client.json({ method: "GET", path: "/connection" })) as unknown as { accounts: { org: boolean }[] };
+    if (accounts.some((account) => account.org)) {
+      throw fail("This API key belongs to a House organization, whose members could open your VMs and the sign-ins on them. Connect House instead, or use a key of your personal account.", "auth");
     }
     ownKey = key;
   }
