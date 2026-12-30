@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { LinkSquare02Icon, Settings01Icon } from "@hugeicons/core-free-icons";
-import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type KeySetup, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderLimit, type ProviderListing, type ProviderDisconnect, raisedLimitVcpus, releaseWarning, type SelectOption, signInIds, signInOutcomes, signInProviders } from "@vmbridge/contracts";
+import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type KeySetup, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderRemoval, type ProviderLimit, type ProviderListing, type ProviderDisconnect, raisedLimitVcpus, releaseWarning, type SelectOption, signInIds, signInOutcomes, signInProviders } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -325,10 +325,16 @@ function removalWarning(provider: ProviderInfo, vms: number) {
   if (vms === 0) return "You can add it again later.";
   const free = provider.sizes.every((size) => size.runningHourly === 0 && size.asleepHourly === 0);
   const stay = `${vms === 1 ? "1 VM stays" : `${vms} VMs stay`} on ${provider.label}${free ? "" : " and may still cost money"}.`;
+  const asleep = provider.signIn && provider.signIn.sleeps > 0 ? " Awake ones go to sleep first." : "";
   // Without a key of its own, VM Bridge reaches them only through the sign-in, which ends with the provider.
-  if (!provider.signIn?.connected || provider.secretsSet.length > 0) return stay;
-  const asleep = provider.signIn.sleeps > 0 ? " Awake ones go to sleep first." : "";
+  if (!provider.signIn?.connected || provider.secretsSet.length > 0) return `${stay}${asleep}`;
   return `${stay}${asleep} VM Bridge signs out of ${provider.label}, so it can no longer put ${vms === 1 ? "it" : "them"} to sleep or delete ${vms === 1 ? "it" : "them"}.`;
+}
+
+/** Says which VMs a disconnect or a removal left running. */
+function warnStillAwake(provider: ProviderInfo, stillAwake: number) {
+  if (stillAwake === 0) return;
+  toast.warning(`${stillAwake === 1 ? "1 VM" : `${stillAwake} VMs`} could not be put to sleep. Stop ${stillAwake === 1 ? "it" : "them"} on ${provider.label}, or you keep paying.`);
 }
 
 /** Removes a provider. Deleting its VMs too is a second step, which names them and the work on them. */
@@ -342,7 +348,8 @@ function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider:
   const drop = provider.existingMachines ? "release" : "delete";
 
   const remove = async (message: string) => {
-    const next = await api<ProviderInfo>(`/providers/${provider.id}`, { method: "DELETE" });
+    const { provider: next, stillAwake } = await api<ProviderRemoval>(`/providers/${provider.id}`, { method: "DELETE" });
+    warnStillAwake(provider, stillAwake);
     toast.success(message);
     setOpen(false);
     onRemoved(next);
@@ -565,7 +572,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderListi
     save.run(async () => {
       const { provider: next, revoked, stillAwake } = await api<ProviderDisconnect>(`/providers/${provider.id}/disconnect`, { body: {} });
       onSaved(next);
-      if (stillAwake > 0) toast.warning(`${stillAwake === 1 ? "1 VM" : `${stillAwake} VMs`} could not be put to sleep. Stop ${stillAwake === 1 ? "it" : "them"} on ${provider.label}, or you keep paying.`);
+      warnStillAwake(provider, stillAwake);
       if (revoked) toast.success(`${provider.label} disconnected.`);
       else toast.warning(`${provider.label} is disconnected here, but ${provider.label} could not be reached to end the access. Remove VM Bridge in your ${provider.label} account settings.`);
     });

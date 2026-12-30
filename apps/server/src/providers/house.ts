@@ -249,6 +249,8 @@ type Request = Omit<HttpRequest<"api">, "sandboxId">;
 
 export type HouseProvider = Provider<{ client: HttpClient<"api"> }, "pause" | "snapshot" | "snapshot-delete" | "size"> & {
   client: HttpClient<"api">;
+  /** Refuses an API key that belongs to an organization. */
+  checkKey(): Promise<void>;
   /** Every house the credentials reach. One without a key is not VM Bridge's, or its purpose was changed. */
   houses(): Promise<SandboxInfo[]>;
   /** Waits until a port's address has answered once. The answers after that are quick. */
@@ -308,21 +310,46 @@ export function house(options: HouseOptions): HouseProvider {
     }
   }
 
+  /** The API key House last said is one person's. */
+  let ownKey: string | undefined;
+
+  /**
+   * What an organization's API key starts is open to everyone in the organization, and VMs hold the person's sign-ins.
+   * House names no account for a key, so this asks it for a private house, which it refuses for every key, and says why.
+   * No such size exists, so nothing could start.
+   */
+  async function checkKey() {
+    if (credentials.accountId() !== null) return;
+    const key = await credentials.token();
+    if (key === ownKey) return;
+    try {
+      await client.request({ method: "POST", path: "/houses", idempotencyKey: "check-key", body: { size: "none", private: true }, detail: "message" });
+    } catch (error) {
+      const code = failureCode(error);
+      if (code === "person_required") throw fail("This API key belongs to a House organization, whose members could open your VMs and the sign-ins on them. Connect House instead, or use a key of your personal account.", "auth");
+      if (code !== "org_required") throw error;
+    }
+    ownKey = key;
+  }
+
   async function create(input: CreateInput): Promise<SandboxInfo> {
     if (input.network !== undefined && input.network !== "all") throw fail("VM Bridge does not limit internet access on House.", "unsupported");
     if (input.timeoutMs !== undefined || input.idleTimeoutMs !== undefined) throw fail("VM Bridge sets a House VM's timers itself.", "unsupported");
     const purpose = purposeOf(input.key, input.labels);
-    const account = credentials.accountId();
     const deadline = Date.now() + 5 * 60_000;
     const base = requestId(input.key ?? crypto.randomUUID());
     let made: House;
     for (let used = 0; ; ) {
       const request_id = used ? `${base}.${used}` : base;
+      await checkKey();
+      // Read for each try and sent with it, as the person can connect another account meanwhile.
+      const account = credentials.accountId();
       try {
         made = (await machine(
           client.json({
             method: "POST",
             path: "/houses",
+            headers: account ? { "x-house-org": account } : {},
             // House knows a repeated create by its `request_id`, so one whose answer was lost is sent again.
             idempotencyKey: request_id,
             body: {
@@ -504,7 +531,19 @@ export function house(options: HouseOptions): HouseProvider {
       private readonly onChunk: (chunk: OutputChunk) => void,
     ) {}
 
-    /** Passes on what came since the last read. `exitCode` once the command ended, `more` when there may be more now. */
+    /** Reads on until nothing more comes, for a command that has ended. Returns the exit code the recorder wrote. */
+    async last(signal?: AbortSignal): Promise<number | undefined> {
+      for (;;) {
+        const { grew, exitCode } = await this.next(signal);
+        if (exitCode !== undefined) return exitCode;
+        if (!grew) {
+          this.finish();
+          return undefined;
+        }
+      }
+    }
+
+    /** Passes on what came since the last read. `exitCode` once the command ended. */
     async next(signal?: AbortSignal): Promise<{ grew: boolean; exitCode?: number }> {
       let data: Uint8Array;
       try {
@@ -563,9 +602,7 @@ export function house(options: HouseOptions): HouseProvider {
           if (now === "lost") throw fail("The VM stopped while the command ran.", "provider", id);
           if (now !== "running") {
             // Its last output can have come just before it ended.
-            const last = await output.next(signal);
-            output.finish();
-            return { exitCode: last.exitCode ?? exit_code ?? null, timedOut: false };
+            return { exitCode: (await output.last(signal)) ?? exit_code ?? null, timedOut: false };
           }
         }
         failingSince = undefined;
@@ -632,7 +669,7 @@ export function house(options: HouseOptions): HouseProvider {
       await kill(id, command);
       command = undefined;
       // What it printed until then.
-      await output.next().catch(() => {});
+      await output.last().catch(() => {});
       output.finish();
       return stopped;
     } catch (error) {
@@ -682,6 +719,7 @@ export function house(options: HouseOptions): HouseProvider {
     // A house is one Linux machine, so every command sees every process.
     procActivity: true,
     client,
+    checkKey,
     houses,
     opened,
 
@@ -761,6 +799,7 @@ export const houseProvider: ProviderDefinition = {
       },
 
       async verify() {
+        await provider.checkKey();
         await provider.client.json({ method: "GET", path: "/houses", query: { limit: 1 } });
       },
 

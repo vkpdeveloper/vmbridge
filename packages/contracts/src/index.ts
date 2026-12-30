@@ -193,6 +193,9 @@ export interface ProviderDisconnect {
   stillAwake: number;
 }
 
+/** What `DELETE /providers/<id>` answers. */
+export type ProviderRemoval = Omit<ProviderDisconnect, "revoked">;
+
 /**
  * The base snapshot new VMs on a provider start from, at the size they get by default. While the first one builds,
  * no VM is created there. After a failure, VMs there start the slower way without one.

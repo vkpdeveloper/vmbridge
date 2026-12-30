@@ -2,12 +2,15 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { localKey } from "../src/bun/key.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
+import { openEncryption } from "../src/encryption.ts";
 import { dashboardKey, databasePath, start } from "../src/index.ts";
 import { house, houseProvider } from "../src/providers/house.ts";
 import { houseApp } from "../src/providers/house-sign-in.ts";
 import { sizeOf } from "../src/providers/index.ts";
 import { OAuthSignIn } from "../src/providers/oauth-sign-in.ts";
+import { Secrets } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { GET as relay } from "../../landing/app/house/callback/route.ts";
 import { testEncryption } from "./key.ts";
@@ -73,10 +76,10 @@ const createdAt = "2026-12-30T10:00:00.12345Z";
 const id = `7-maple-st#${Date.parse("2026-12-30T10:00:00.123Z")}450`;
 
 /** The driver on an account of one house. `answer` answers what the test is about. Everything else works. */
-function oneHouse(answer: (sent: Sent) => Response | undefined | Promise<Response | undefined> = () => undefined, accountId: string | null = null) {
+function oneHouse(answer: (sent: Sent) => Response | undefined | Promise<Response | undefined> = () => undefined, accountId: string | null | (() => string) = "personal") {
   const calls: Sent[] = [];
   const provider = house({
-    credentials: { token: async () => "access_1", refresh: async () => {}, accountId: () => accountId, secretValues: () => ["access_1"] },
+    credentials: { token: async () => "access_1", refresh: async () => {}, accountId: () => (typeof accountId === "function" ? accountId() : accountId), secretValues: () => ["access_1"] },
     fetch: async (input, init) => {
       const url = new URL(input);
       const text = init.body instanceof Uint8Array ? "" : String(init.body ?? "");
@@ -110,6 +113,35 @@ describe("House VMs", () => {
     await provider.create(newVm);
     expect(sent("POST", "/houses")[0]!.body.private).toBe(true);
     expect(sent("POST", "/houses")[0]!.headers.get("x-house-org")).toBe("org_1");
+  });
+
+  test("an organization's API key is refused before a VM starts, as every member could open it", async () => {
+    const { provider, sent } = oneHouse((call) => (call.path === "/houses" && call.body.private ? refused(403, "person_required") : undefined), null);
+    await expect(provider.checkKey()).rejects.toThrow("belongs to a House organization");
+    await expect(provider.create(newVm)).rejects.toThrow("Connect House instead");
+    // Only the question, with a size House does not have.
+    expect(sent("POST", "/houses").map((call) => call.body)).toEqual([{ size: "none", private: true }, { size: "none", private: true }]);
+  });
+
+  test("a personal API key is asked about once", async () => {
+    const { provider, sent } = oneHouse((call) => (call.path === "/houses" && call.body.private ? refused(400, "org_required") : undefined), null);
+    await provider.create(newVm);
+    await provider.create({ ...newVm, key: "vm-2" });
+    expect(sent("POST", "/houses").map((call) => call.body.size)).toEqual(["none", "small", "small"]);
+  });
+
+  test("a create that is tried again after another account was connected is private there too", async () => {
+    let account = "personal";
+    const { provider, sent } = oneHouse(
+      (call) => {
+        if (call.path !== "/houses" || account !== "personal") return undefined;
+        account = "org_1";
+        return refused(409, "request_pending");
+      },
+      () => account,
+    );
+    await provider.create(newVm);
+    expect(sent("POST", "/houses").map((call) => [call.headers.get("x-house-org"), call.body.private])).toEqual([["personal", undefined], ["org_1", true]]);
   });
 
   test("a create waits for its first try, and starts a new house when the one that try made is deleted", async () => {
@@ -226,6 +258,25 @@ describe("commands in a House VM", () => {
     expect(long.stdout).toHaveLength(3_000_000);
   });
 
+  test("what a command printed at its very end all comes back, however much", async () => {
+    // Quiet for longer than VM Bridge waits before it asks whether the command still runs, which then has ended with more output than one read takes.
+    const log = Buffer.concat([...Array.from({ length: 150 }, () => Buffer.concat([Buffer.from("o 65536\n"), Buffer.alloc(65_536, "x")])), Buffer.from("x 0\n")]);
+    let ended = false;
+    const { provider } = oneHouse(({ method, path, query }) => {
+      if (path.endsWith("/commands/cmd_1")) {
+        ended = true;
+        return json({ id: "cmd_1", state: "exited", exit_code: 0 });
+      }
+      if (method !== "GET" || !path.endsWith("/files")) return undefined;
+      const from = Number(query.get("offset"));
+      return new Response(ended ? log.subarray(from, from + Number(query.get("length"))) : "");
+    });
+    let printed = 0;
+    const result = await provider.exec(id, { command: "true", cwd: "/", env: {}, timeoutMs: 20_000, onChunk: ({ text }) => void (printed += text.length) });
+    expect(result).toEqual({ exitCode: 0, timedOut: false });
+    expect(printed).toBe(150 * 65_536);
+  }, 15_000);
+
   test("a command does not wait for what it left running", async () => {
     const { run } = realCommands();
     const started = performance.now();
@@ -265,8 +316,16 @@ describe("House callback page", () => {
 });
 
 describe("leaving House", () => {
-  /** Runs `leave` on a VM Bridge connected to House, with a base snapshot and VMs in `states`. Returns its answer and what it changed at House. */
-  async function connected(states: string[], leave: (send: (method: string, path: string, body?: unknown) => Promise<Response>) => Promise<Response>) {
+  /**
+   * Runs `leave` on a VM Bridge connected to House, with a base snapshot and VMs in `states`. `stopping` settles once
+   * House was asked to stop a VM, which takes it a moment. Returns the answer and what changed at House.
+   */
+  async function connected(
+    states: string[],
+    leave: (send: (method: string, path: string, body?: unknown) => Promise<Response>, stopping: Promise<void>) => Promise<Response>,
+    { apiKey = "", refuseStop = false } = {},
+  ) {
+    const stopping = Promise.withResolvers<void>();
     const dir = mkdtempSync(join(tmpdir(), "vmbridge-leave-house-"));
     const keys = dashboardKey(dir);
     await keys.set("leave house test password");
@@ -278,6 +337,11 @@ describe("leaving House", () => {
       if (url.hostname !== "api.house.dev") return realFetch(input, init);
       const call = `${init?.method ?? "GET"} ${url.pathname}`;
       if (call.startsWith("DELETE /v1/snapshots/")) await Bun.sleep(100);
+      if (call.endsWith("/stop")) {
+        stopping.resolve();
+        await Bun.sleep(200);
+        if (refuseStop) return refused(403, "forbidden");
+      }
       calls.push(call);
       if (call === "POST /oauth/token") return json({ access_token: "access_1", refresh_token: "refresh_1", expires_in: 3600 });
       if (call === "GET /v1/connection") return json({ permissions: everything, accounts: [personal] });
@@ -300,10 +364,11 @@ describe("leaving House", () => {
       states.forEach((state, index) =>
         db.run("INSERT INTO vms (id, provider, name, size, state, created_at, sandbox_id) VALUES (?, 'house', ?, '2x4', ?, 0, ?)", state, state, state, id.replace("7-", `${7 + index}-`)),
       );
+      new Secrets(db, openEncryption(db, (create) => localKey(dir, create)).encryption).set("provider.house.apiKey", apiKey);
       new Store(db, testEncryption).saveBase("house", "2x4", { snapshot: "snap_1", stamp: "s", createdAt: 0 });
       db.close();
       calls.length = 0;
-      const answer = await (await leave(send)).json();
+      const answer = await (await leave(send, stopping.promise)).json();
       return { answer, changes: calls.filter((call) => !call.startsWith("GET")) };
     } finally {
       await bridge.stop();
@@ -319,9 +384,32 @@ describe("leaving House", () => {
     expect(changes).toEqual(["POST /v1/houses/7-maple-st/stop", "POST /oauth/revoke"]);
   });
 
+  test("a saved API key does not leave VMs awake, as it can be another account's", async () => {
+    const { answer, changes } = await connected(["ready"], (send) => send("POST", "/providers/house/disconnect"), { apiKey: "house_key" });
+    expect(answer).toMatchObject({ provider: { signIn: { connected: false } }, stillAwake: 0 });
+    expect(changes).toEqual(["POST /v1/houses/7-maple-st/stop", "POST /oauth/revoke"]);
+  });
+
+  test("a disconnect waits for a sleep that already runs", async () => {
+    const { answer, changes } = await connected(["ready"], async (send, stopping) => {
+      const asleep = send("POST", "/vms/ready/sleep", { force: true });
+      await stopping;
+      const left = await send("POST", "/providers/house/disconnect");
+      await asleep;
+      return left;
+    });
+    expect(answer).toMatchObject({ stillAwake: 0 });
+    expect(changes).toEqual(["POST /v1/houses/7-maple-st/stop", "POST /oauth/revoke"]);
+  });
+
+  test("removing House says how many VMs it left awake", async () => {
+    const { answer } = await connected(["ready"], (send) => send("DELETE", "/providers/house"), { refuseStop: true });
+    expect(answer).toMatchObject({ provider: { added: false }, stillAwake: 1 });
+  });
+
   test("removing House also deletes its base snapshots before it signs out", async () => {
     const { answer, changes } = await connected([], (send) => send("DELETE", "/providers/house"));
-    expect(answer).toMatchObject({ added: false, signIn: { connected: false } });
+    expect(answer).toMatchObject({ provider: { added: false, signIn: { connected: false } }, stillAwake: 0 });
     // The regular clean-up can ask for the same delete.
     expect(new Set(changes)).toEqual(new Set(["DELETE /v1/snapshots/snap_1", "POST /oauth/revoke"]));
     expect(changes.indexOf("DELETE /v1/snapshots/snap_1")).toBeLessThan(changes.indexOf("POST /oauth/revoke"));

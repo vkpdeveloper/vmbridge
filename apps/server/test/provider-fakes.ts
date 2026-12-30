@@ -459,6 +459,8 @@ const houseRoute: Route = (account, { method, url, headers, body }) => {
     purpose: vm.request.purpose,
   });
   if (path === "/houses" && method === "POST") {
+    // What House says of a private VM in a personal account, before it looks at the size.
+    if (body.size === "none") return problem(400, "org_required");
     if (account.refuseCreate) return refuse(account.refuseCreate, "No VM for you.");
     const vm = account.add(body);
     account.vms.delete(vm.id);

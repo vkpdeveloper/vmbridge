@@ -152,7 +152,7 @@ const published: Record<ProviderId, Published> = {
     sleeping: "Free. A stopped VM keeps its disk. After 14 days asleep, waking it can take a few minutes.",
     snapshots: "The base snapshot for new VMs needs the $100 plan or higher, which includes 50. Past that, $0.0448 a day each.",
     plans: "2 free hours without a card. From $20 a month, all of it paid back as VM time. 8 vCPU machines from $100 a month, 16 vCPU from $250. 7 day trial with a card.",
-    caveat: "Each plan includes a number of creates and wakes a minute, hour and day. Past it, each one costs $0.03 to $0.07.",
+    caveat: "Each plan includes a number of creates and wakes a minute, hour and day. Past it, each one costs $0.03 to $0.07, which the estimate and the budget leave out.",
   },
   instabox: {
     source: "https://instabox.sh/docs/pricing.md",

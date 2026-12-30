@@ -635,8 +635,8 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     <strong>Boat</strong> VMs start in the Boat environment you choose.
                   </>,
                   <>
-                    <strong>House</strong> connects with one click, and VM Bridge reaches only the houses it starts. Disconnecting puts them to sleep
-                    first. House also stops a VM that nothing has used for 30 minutes, even while VM Bridge is off.
+                    <strong>House</strong> connects with one click. Leave "Only the ones it starts" picked on its page, and VM Bridge cannot see your
+                    other houses. Disconnecting puts its VMs to sleep first. House also stops a VM that nothing has used for 30 minutes, even while VM Bridge is off.
                   </>,
                   <>
                     <strong>boxd</strong> wakes a sleeping VM on any request to it, so VM Bridge closes its connection before it puts one to sleep.
