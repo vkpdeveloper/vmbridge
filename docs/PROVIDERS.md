@@ -208,7 +208,7 @@ It makes about 20 VMs of the default size, one after another, and deletes each. 
 
 ## Status
 
-All eighteen drivers are built. ComputeSDK ran `scripts/live.ts computesdk` on 2026-12-24 without an agent turn, and OpenCode turns in a separate run (and is verified in `test:workerd`). AWS has only run against a fake AWS in unit tests, not on a real account. Docker (experimental) has not passed a full `scripts/live.ts` run: CI makes, uses, sleeps, wakes and deletes real containers with its driver (`apps/server/test/docker-live.test.ts`), without T3. SSH (experimental) has not either: its driver is tested against a real SSH server (`apps/server/test/ssh-machine.test.ts`) and with the SDK's own checks, without T3. All others have passed a full run. Cubicle ran `scripts/live.ts cubicle` on 2026-12-22 without an agent turn (and is verified in `test:workerd`). microsandbox ran `scripts/live.ts microsandbox` on 2026-12-19 without an agent turn (and is verified in `test:workerd`). House ran `scripts/live.ts house` on 2026-12-30 without an agent turn, and OpenCode turns in a separate run (and is verified in `test:workerd`). Agent37 ran `scripts/live.ts agent37` on 2026-12-17 without an agent turn. E2B, Freestyle and Superserve ran `scripts/live.ts <provider> --agent` on 2026-11-21 with the same steps as below. On 2026-11-21, Boat, boxd, Instabox and Railway each ran `scripts/live.ts <provider> --agent` at medium size: create, clone, one short Codex turn, sleep, reads while asleep, a new message that wakes the VM, a second turn, the checkout still there, delete. Daytona was not set up for that round, so its results below are from its own earlier runs without an agent turn.
+All eighteen drivers are built. ComputeSDK ran `scripts/live.ts computesdk` on 2026-12-24 without an agent turn, and OpenCode turns in a separate run (and is verified in `test:workerd`). AWS has only run against a fake AWS in unit tests, not on a real account. Docker (experimental) has not passed a full `scripts/live.ts` run: CI makes, uses, sleeps, wakes and deletes real containers with its driver (`apps/server/test/docker-live.test.ts`), without T3. SSH (experimental) has not either: its driver is tested against a real SSH server (`apps/server/test/ssh-machine.test.ts`) and with the SDK's own checks, without T3. All others have passed a full run. Cubicle ran `scripts/live.ts cubicle` on 2026-12-22 without an agent turn (and is verified in `test:workerd`). microsandbox ran `scripts/live.ts microsandbox` on 2026-12-19 without an agent turn (and is verified in `test:workerd`). House ran `scripts/live.ts house` on 2026-12-30 without an agent turn, and OpenCode, Claude Code and Codex turns in separate runs (and is verified in `test:workerd`). Agent37 ran `scripts/live.ts agent37` on 2026-12-17 without an agent turn. E2B, Freestyle and Superserve ran `scripts/live.ts <provider> --agent` on 2026-11-21 with the same steps as below. On 2026-11-21, Boat, boxd, Instabox and Railway each ran `scripts/live.ts <provider> --agent` at medium size: create, clone, one short Codex turn, sleep, reads while asleep, a new message that wakes the VM, a second turn, the checkout still there, delete. Daytona was not set up for that round, so its results below are from its own earlier runs without an agent turn.
 
 Verified live:
 
@@ -219,7 +219,7 @@ Verified live:
 Still unverified:
 
 - ComputeSDK: Claude Code and Codex turns. Only OpenCode has run there.
-- House: Claude Code and Codex turns, only OpenCode has run there. The 30 minute idle stop has not been seen to fire while VM Bridge was down.
+- House: the 30 minute idle stop has not been seen to fire while VM Bridge was down.
 - Pick the VM for me: an agent asking for more memory by itself (the live run made the request for it), and picking among several providers' own accounts (only in unit tests, at published prices).
 - boxd and Instabox safety-net idle timers do not suspend a VM while an agent turn is running. This needs a turn of 30 to 60 minutes.
 - The E2B, Freestyle, microsandbox and Superserve safety nets (60 minutes, or 12 hours on Superserve) have not been seen to fire. Agent37's did, set to 5 minutes: it put a VM to sleep whose container was still working, and a command every 2 minutes kept another awake. E2B accepted the timeout update VM Bridge sends on every wake.
@@ -351,6 +351,8 @@ Setup on Tensorlake's image showed that npm 12 skips install scripts, which left
 | Asleep: `vcs.refreshStatus` from VM Bridge's copy | 0.2 | 93 to 99 |
 
 In two more runs, OpenCode with a free model wrote a program in the cloned repository, ran it and committed it. After a sleep in the first of them, a second message woke the VM and the agent answered in the same session. **Connect House**, a disconnect that put an awake VM to sleep first, and removing House, which deleted its base snapshot, were run in a browser and on the same servers. So were the two refusals: more than one account, and a permission turned off.
+
+One more run the same day was on live house.dev. Claude Code and Codex each wrote a script in the cloned repository, ran it and committed it. After a sleep, a message woke the VM, and both agents found their script and ran it again. A disconnect then put the awake VM to sleep first.
 
 ### boxd live results (2026-11-21, medium size)
 
