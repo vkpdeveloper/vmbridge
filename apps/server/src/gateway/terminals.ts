@@ -1,4 +1,4 @@
-import { shellThreadPrefix } from "@vmbridge/contracts";
+import { notTyped, rexShellPrefix, shellThreadPrefix } from "@vmbridge/contracts";
 import { message, NotTrusted } from "../fleet.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import type { Hub } from "./hub.ts";
@@ -102,7 +102,7 @@ export class Terminals {
   private readonly watchers = new Set<(event: Wire) => void>();
   private readonly touched = new Map<string, number>();
   /** The shells a `vb shell` shows now. Nothing else can show them, so any other is closed (see `closeShell`). */
-  private readonly shells = new Set<string>();
+  private readonly shells = new Map<string, symbol>();
 
   constructor(private readonly hub: Hub) {
     const owners = hub.settings.get("terminalOwners");
@@ -272,13 +272,14 @@ export class Terminals {
     // sender T3 uses for split writes and query replies. Clear has no viewer identity.
     let backend = main;
     if (terminal && call.tag !== "terminal.clear") backend = connection?.main === main ? connection?.socket : undefined;
+    const report = isAgentReport(payload) || (String(payload.threadId).startsWith(rexShellPrefix) && typeof payload.data === "string" && notTyped.test(payload.data));
     if (!backend?.open) {
-      if (!main && call.tag === "terminal.write" && !isAgentReport(payload) && !quitsAgent(payload)) {
+      if (!main && call.tag === "terminal.write" && !report && !quitsAgent(payload)) {
         this.hub.prewake(vmId, "terminal input", agentIn(payload) ? viewer?.leaving.signal : undefined);
       }
       throw new Error("This terminal's VM is not connected, so nothing was sent. Try again once the terminal is back.");
     }
-    if (call.tag === "terminal.write" && !isAgentReport(payload)) this.touch(vmId);
+    if (call.tag === "terminal.write" && !report) this.touch(vmId);
     if (call.tag !== "terminal.clear") call.forwarded = true;
     const id = String(call.id);
     let done = false;
@@ -354,7 +355,8 @@ export class Terminals {
     if (!vmId) throw new Error("This terminal has no VM.");
     const viewer = attaching ? this.retain(client, vmId, payload) : undefined;
     const shell = attaching && isShell(payload);
-    if (shell) this.shells.add(key(payload));
+    const viewerId = Symbol();
+    if (shell) this.shells.set(key(payload), viewerId);
     const firstAttach = attaching && payload.resume !== true;
     let release = firstAttach ? this.hub.fleet.lease(vmId) : undefined;
     const initialized = () => {
@@ -407,7 +409,17 @@ export class Terminals {
       this.hub.off("awake", onAwake);
       this.hub.off("offline", onOffline);
       client.cancels.delete(id);
-      if (shell && this.shells.delete(key(payload))) this.closeShell(vmId, payload);
+      if (shell) {
+        // A new connection takes ownership before the old one times out, including when their closes race.
+        const id = key(payload);
+        const close = () => {
+          if (this.shells.get(id) !== viewerId) return;
+          this.shells.delete(id);
+          this.closeShell(vmId, payload);
+        };
+        if (!client.open() && String(payload.threadId).startsWith(rexShellPrefix)) setTimeout(close, this.hub.fleet.leaveMs);
+        else close();
+      }
     };
 
     const attach = async () => {

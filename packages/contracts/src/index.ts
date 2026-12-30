@@ -416,6 +416,8 @@ export interface PairingLink {
 /** A device paired with VM Bridge through a pairing link. */
 export interface ClientInfo {
   manageLinks: boolean;
+  /** The paired CLI installed the Rex actions. Independent of a live terminal connection. */
+  rexEnabled: boolean;
   access: DeviceAccess;
   id: string;
   name: string;
@@ -707,6 +709,8 @@ export type CopyEvent =
 
 /** What the thread ID of a `vb shell` starts with. T3 ties every terminal to a thread, and these belong to none. */
 export const shellThreadPrefix = "vb-shell-";
+/** Shells which reattach after a brief interruption in the connection to the bridge. */
+export const rexShellPrefix = `${shellThreadPrefix}rex-`;
 
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */
 export type SkillSource = "skills.sh" | "local" | "upload";

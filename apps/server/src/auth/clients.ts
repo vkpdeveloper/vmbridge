@@ -145,8 +145,8 @@ export class Clients {
   }
 
   list(connected: ReadonlySet<string>): ClientInfo[] {
-    return this.db.all<ClientRow>(
-      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at, manage_links, access, projects FROM clients WHERE revoked_at IS NULL AND expires_at > ? ORDER BY created_at",
+    return this.db.all<ClientRow & { rex_enabled: number }>(
+      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at, manage_links, access, projects, rex_enabled FROM clients WHERE revoked_at IS NULL AND expires_at > ? ORDER BY created_at",
       Date.now(),
     )
       .map((row) => ({
@@ -157,9 +157,14 @@ export class Clients {
         lastSeenAt: row.last_seen_at,
         lastConnectedAt: row.last_connected_at,
         connected: connected.has(row.id),
+        rexEnabled: row.rex_enabled === 1,
         manageLinks: row.manage_links === 1,
         access: accessOf(row),
       }));
+  }
+
+  setRexEnabled(clientId: string, enabled: boolean) {
+    this.db.run("UPDATE clients SET rex_enabled = ? WHERE id = ?", Number(enabled), clientId);
   }
 
   setManageLinks(clientId: string, enabled: boolean): boolean {

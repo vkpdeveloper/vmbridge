@@ -39,13 +39,14 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { toast } from "sonner";
 import { useAction } from "@/hooks/use-action";
 import { arrange, arrangeStacked, dropSpot, movesAfterDrop, withMoves, type Card, type Lane, type Point } from "@/lib/canvas-layout";
-import { sinceText } from "@/lib/devices";
+import { lastSeen, sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
 import { actionLabel, canMove, canSleep, costNow, isAwake, moving, onDemandPrice, removeLabel, sleepAction, startAction, vmStatus, vmSubtitle, vmTitle, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
 import { CapyLogo, Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { RexBadge } from "./RexBadge.tsx";
 import { DistrustButton, DistrustItem } from "./Distrust.tsx";
 import { VmLogsLink } from "./Logs.tsx";
 import { LargestFolders } from "./LargestFolders.tsx";
@@ -130,15 +131,17 @@ const connected = (
 );
 
 function DeviceCard({ data: { client, index } }: NodeProps<DeviceNode>) {
+  const seen = lastSeen(client);
   return (
     <SourceCard name={client.name} icon={<HugeiconsIcon icon={LaptopIcon} className="size-5" strokeWidth={1.75} />} index={index}>
       {client.connected ? (
         connected
       ) : (
         <div className="truncate text-[13px] text-muted-foreground" title={client.lastConnectedAt ? `Not connected since ${sinceText(client.lastConnectedAt, Date.now())}` : undefined}>
-          {client.lastConnectedAt ? `Last seen ${sinceText(client.lastConnectedAt, Date.now())}` : "Never connected"}
+          {seen ? `Last seen ${sinceText(seen, Date.now())}` : "Never connected"}
         </div>
       )}
+      {client.rexEnabled && <div className="mt-1.5 flex"><RexBadge /></div>}
     </SourceCard>
   );
 }

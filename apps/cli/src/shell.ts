@@ -1,52 +1,43 @@
 // `vmbridge shell`: a shell on a VM, in this terminal. T3 on the VM runs it, and VM Bridge passes keys and output on.
-import { shellThreadPrefix, type DeviceVm } from "@vmbridge/contracts";
+import { notTyped, rexShellPrefix, shellThreadPrefix, type DeviceVm } from "@vmbridge/contracts";
 import { signIn } from "./sign-in.ts";
 import { wakeNamed } from "./vms.ts";
+import { Connection, type Wire } from "./rpc-connection.ts";
 
-type Wire = Record<string, unknown>;
+interface RexShell {
+  ready: (vm: DeviceVm) => void;
+  directory: string;
+  status: (state: "working" | "blocked" | "done" | "clear", text?: string) => void;
+}
 
 /** The longest text T3 takes at once, in UTF-16 units. */
 const mostTyped = 65_536;
-const pingMs = 10_000;
-/** Pings without a sign of life after which the connection counts as lost. */
-const mostUnheard = 3;
-
 /** Switches off what a program cut short may have left on: mouse, focus and paste reports, key modes, colors, a hidden cursor. */
 const usual = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[<u\x1b[>4m\x1b[0m\x1b[?25h";
 
-/** Why a request failed, or null when it did not. */
-function failureOf(frame: Wire) {
-  const exit = frame.exit as { _tag?: string; cause?: { defect?: unknown; error?: { message?: unknown } }[] } | undefined;
-  if (exit?._tag !== "Failure") return null;
-  const { defect, error } = exit.cause?.[0] ?? {};
-  return String(defect ?? error?.message ?? "It gave no reason.");
-}
-
 const exitCode = ({ exitCode, exitSignal }: Wire) => (typeof exitSignal === "number" && exitSignal > 0 ? 128 + exitSignal : typeof exitCode === "number" ? exitCode : 1);
 
-export async function openShell(names: string[]) {
+export async function openShell(names: string[], rex?: RexShell) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("vb shell needs a terminal for its keys and its screen. For a single command there is vb exec.");
-  process.exitCode = await show(await wakeNamed("shell", names));
+  const vm = await wakeNamed("shell", names);
+  rex?.ready(vm);
+  process.exitCode = await show(vm, rex);
 }
 
 /** Shows a new shell on the VM until it ends, and answers its exit code. */
-async function show(vm: DeviceVm): Promise<number> {
+async function show(vm: DeviceVm, rex?: RexShell): Promise<number> {
   const { stdin, stdout } = process;
   const { url, token } = await signIn();
-  const address = new URL("/ws?orchestrationProtocol=2", url);
-  address.protocol = address.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(address, { headers: { authorization: `Bearer ${token}` } });
   const done = Promise.withResolvers<number>();
-
-  const answers = new Map<string, (frame: Wire) => void>();
-  let requests = 0;
-  const request = (tag: string, payload: Wire, answer: (frame: Wire) => void) => {
-    const id = String(++requests);
-    answers.set(id, answer);
-    socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
-  };
-
-  const terminal = { threadId: `${shellThreadPrefix}${crypto.randomUUID()}`, terminalId: "shell" };
+  let connection: Connection;
+  let retry: Timer | undefined;
+  let attempts = 0;
+  let cursor: { sessionGeneration?: string; afterSequence?: number } | undefined;
+  // Undefined accepts keys normally. Null blocks input that cannot be safely offered for review.
+  let draft: string | null | undefined;
+  let busy = false;
+  const prefix = rex ? rexShellPrefix : shellThreadPrefix;
+  const terminal = { threadId: `${prefix}${crypto.randomUUID()}`, terminalId: "shell" };
   const size = () => ({ cols: Math.min(stdout.columns || 80, 1000), rows: Math.min(stdout.rows || 24, 500) });
   /** The shell's process, once there is one. */
   let pid: number | null = null;
@@ -54,7 +45,7 @@ async function show(vm: DeviceVm): Promise<number> {
   let connected = false;
   /** Keys not sent yet. They go one write at a time, so they stay in order and none is sent twice. */
   let typed = "";
-  let sending = false;
+  let sending: symbol | undefined;
   /** Whether a program has the terminal's other screen, and the end of the output, as a sequence can come in two pieces. */
   let otherScreen = false;
   let tail = "";
@@ -66,41 +57,72 @@ async function show(vm: DeviceVm): Promise<number> {
     stdout.write(text);
   };
   const notice = (text: string) => stdout.write(`\r\n[${text.replace(/\p{Cc}/gu, "")}]\r\n`);
+  const status = () => {
+    if (draft === null) rex?.status("blocked", "Press Ctrl+C to discard input");
+    else if (draft && /[\r\n]$/.test(draft)) rex?.status("blocked", "Press Tab to review the line");
+    else rex?.status(busy ? "working" : "clear");
+  };
+
+  // A keystroke stream can cross a shell restart. Hold the rest of the line too, even after a pause.
+  const hold = (text: string) => {
+    if (text.length > mostTyped || !/^[^\p{Cc}]+(?:\r\n?|\n)?$/u.test(text)) {
+      draft = null;
+      notice("Input paused. Press Ctrl+C to discard it and start fresh.");
+      return;
+    }
+    // This notice precedes the new prompt. A second one on Enter would push it off the input line.
+    if (draft === undefined) notice("Line held. Press Tab to review or Ctrl+C to discard.");
+    draft = text;
+  };
 
   const send = () => {
     if (sending || !connected || !typed) return;
     let end = Math.min(typed.length, mostTyped);
     // Never half a character.
     if (end < typed.length && /[\ud800-\udbff]/.test(typed[end - 1]!)) end--;
-    sending = true;
+    const write = Symbol();
+    sending = write;
     // Only to this shell. Another in its place, after the VM lost its memory, must not get what was meant for it.
-    request("terminal.write", { ...terminal, data: typed.slice(0, end), ...(pid === null ? {} : { expectedPid: pid }) }, (frame) => {
-      sending = false;
-      const failure = failureOf(frame);
-      if (failure === null) {
+    connection.request("terminal.write", { ...terminal, data: typed.slice(0, end), ...(pid === null ? {} : { expectedPid: pid }) }, (frame) => {
+      if (sending !== write) return;
+      sending = undefined;
+      const failure = connection.failure(frame);
+      if (!failure) {
         typed = typed.slice(end);
         send();
       } else if (/nothing was sent/i.test(failure)) {
         // The keys woke it, and go out once its shell is back.
         connected = false;
+        rex?.status("working", "Waking VM");
         notice(`Waiting for ${vm.name} to wake. Ctrl+C leaves.`);
       } else done.reject(new Error(`The shell on ${vm.name} is gone: ${failure}`));
     });
   };
-  const resize = () => connected && request("terminal.resize", { ...terminal, ...size() }, () => {});
+  const resize = () => connected && connection.request("terminal.resize", { ...terminal, ...size() }, () => {});
 
   const receive = (event: Wire) => {
+    if (cursor && typeof event.sequence === "number") cursor.afterSequence = event.sequence;
     if (event.type === "output") return print(String(event.data));
+    if (rex && event.type === "activity" && event.hasRunningSubprocess !== busy) {
+      busy = event.hasRunningSubprocess === true;
+      if (draft === undefined) rex.status(busy ? "working" : "done");
+    }
     if (event.type === "exited") return done.resolve(exitCode(event));
     if (event.type === "error") return done.reject(new Error(String(event.message)));
     if (event.type !== "snapshot" && event.type !== "restarted") return;
     // The shell is there: at the start, or back after the VM slept.
     const snapshot = event.snapshot as Wire;
     if (snapshot.status === "error") return done.reject(new Error(String(snapshot.error ?? `The shell did not start on ${vm.name}.`)));
-    if (pid !== null && typeof snapshot.pid === "number" && snapshot.pid !== pid) {
-      typed = "";
+    const generation = typeof snapshot.sessionGeneration === "string" ? snapshot.sessionGeneration : undefined;
+    if (cursor && (event.type === "restarted" || cursor.sessionGeneration !== generation || pid !== snapshot.pid)) {
       notice(`${vm.name} did not keep its memory while it slept, so this is a new shell`);
+      if (rex && draft === undefined && (sending || typed)) hold(sending ? "" : typed);
+      sending = undefined;
+      typed = "";
     }
+    cursor = { sessionGeneration: generation, afterSequence: typeof snapshot.sequence === "number" ? snapshot.sequence : undefined };
+    busy = snapshot.hasRunningSubprocess === true;
+    status();
     if (typeof snapshot.pid === "number") pid = snapshot.pid;
     print(String(snapshot.history ?? ""));
     if (snapshot.status === "exited") return done.resolve(exitCode(snapshot));
@@ -109,36 +131,77 @@ async function show(vm: DeviceVm): Promise<number> {
     send();
   };
 
-  let unheard = 0;
-  const ping = setInterval(() => {
-    if (++unheard > mostUnheard) return lost();
-    if (socket.readyState === WebSocket.OPEN) socket.send('{"_tag":"Ping"}');
-  }, pingMs);
-  // VM Bridge closes a shell nobody shows any more.
-  const lost = () => done.reject(new Error("Lost the connection to VM Bridge, so the shell was closed."));
-  socket.onclose = socket.onerror = lost;
-  socket.onmessage = ({ data }) => {
-    unheard = 0;
-    const frame = JSON.parse(String(data)) as Wire;
-    const id = String(frame.requestId);
-    const answer = answers.get(id);
-    if (frame._tag === "Exit") answers.delete(id);
-    answer?.(frame);
-  };
-  socket.onopen = () => {
-    const { COLORTERM } = process.env;
-    request("terminal.attach", { ...terminal, cwd: `/vms/${vm.id}/workspace`, ...size(), ...(COLORTERM ? { env: { COLORTERM } } : {}) }, (frame) => {
-      if (frame._tag === "Chunk") return (frame.values as Wire[]).forEach(receive);
-      done.reject(new Error(failureOf(frame) ?? `The shell on ${vm.name} was closed.`));
+  const connect = () => {
+    connection = new Connection(new URL("/ws", url), token);
+    connection.use({
+      open() {
+        const { COLORTERM } = process.env;
+        const cwd = `/vms/${vm.id}/${rex?.directory ?? "workspace"}`;
+        const attach = { ...terminal, cwd, ...size(), ...(COLORTERM ? { env: { COLORTERM } } : {}), ...(cursor && { ...cursor, resume: true }) };
+        connection.request("terminal.attach", attach, (frame) => {
+          if (frame._tag === "Chunk") {
+            attempts = 0;
+            return (frame.values as Wire[]).forEach(receive);
+          }
+          done.reject(new Error(connection.failure(frame) || `The shell on ${vm.name} was closed.`));
+        });
+        // A reconnect must not wake an idle VM. Only explicit input should.
+        if (typed && cursor) connection.request("terminal.write", { ...terminal, data: "" });
+      },
+      lost() {
+        if (!rex || !cursor || attempts >= 5) return done.reject(new Error("Lost the connection to VM Bridge, so the shell was closed."));
+        if (!attempts) notice("Reconnecting to VM Bridge. Ctrl+C leaves.");
+        rex.status("working", "Reconnecting");
+        // We cannot tell whether the VM received an outstanding write.
+        if (sending) {
+          typed = "";
+          notice("Connection lost during input. Check the terminal before retrying.");
+          hold("");
+        }
+        sending = undefined;
+        connected = false;
+        retry = setTimeout(connect, 250 * 2 ** attempts++);
+      },
     });
   };
+  connect();
 
   const decoder = new TextDecoder();
   const type = (bytes: Buffer) => {
     const keys = decoder.decode(bytes, { stream: true });
+    if (!keys) return;
+    if (rex && notTyped.test(keys)) {
+      // A running program may need these replies. Never buffer them for another shell.
+      if (connected && draft === undefined) connection.request("terminal.write", { ...terminal, data: keys, expectedPid: pid });
+      return;
+    }
     // Nothing on the VM can take it, and there is no other way out.
     if (!connected && keys.includes("\x03")) return done.resolve(130);
-    typed += keys;
+    const wake = !connected && cursor && !typed;
+    if (draft !== undefined) {
+      if (keys === "\x03") {
+        draft = undefined;
+        status();
+        notice("Input discarded. Type a new command.");
+        return;
+      }
+      if (draft === null) {
+        if (/[\r\n]/.test(keys)) notice("Press Ctrl+C to resume typing.");
+        return;
+      }
+      if (keys !== "\t") {
+        hold(draft + keys);
+        if (draft === null || /[\r\n]/.test(keys)) status();
+        return;
+      }
+      // The user must supply a fresh Enter after seeing the line in the new shell.
+      typed = draft.replace(/[\r\n]+$/, "");
+      draft = undefined;
+      status();
+    } else {
+      typed += keys;
+    }
+    if (wake) connection.request("terminal.write", { ...terminal, data: "" });
     send();
   };
   const signals = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
@@ -161,9 +224,8 @@ async function show(vm: DeviceVm): Promise<number> {
   try {
     return await done.promise;
   } finally {
-    clearInterval(ping);
-    socket.onclose = socket.onerror = socket.onmessage = null;
-    socket.close();
+    clearTimeout(retry);
+    connection!.close();
     stdin.off("data", type);
     stdin.pause();
     stdout.off("resize", resize);

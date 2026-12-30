@@ -10,19 +10,20 @@ import { fstatSync } from "node:fs";
 import type { ServerWebSocket } from "bun";
 
 type Id = string | number;
+type ThreadStatus = { type: string; activeFlags?: string[] };
 interface Message {
   id?: Id;
   method?: string;
   params?: {
     threadId?: string;
-    status?: { type: string };
+    status?: ThreadStatus;
     ephemeral?: boolean | null;
     config?: Record<string, unknown> | null;
     cwd?: string | null;
     edits?: { keyPath: string }[];
   } | null;
   error?: unknown;
-  result?: { thread?: { id: string; ephemeral?: boolean; status?: { type: string } } } | null;
+  result?: { thread?: { id: string; ephemeral?: boolean; status?: ThreadStatus } } | null;
 }
 
 /** What only asks. The app does some of it by itself, such as reading usage limits every minute, so it wakes no VM. */
@@ -54,6 +55,7 @@ export interface RelayOptions {
   settings: Record<string, string>;
   /** The worktree on the VM. */
   directory: string;
+  activity?: (state: "working" | "blocked" | "done") => void;
   /**
    * When the app last read the keyboard. A terminal's access time says so without the keys themselves. Linux moves it
    * every eight seconds at most, so there the VM wakes at the prompt.
@@ -84,7 +86,7 @@ class Connection {
   /** The settings that requests of the app save, until Codex has. */
   private readonly saving = new Map<Id, string[]>();
   /** The threads a turn runs in. */
-  private readonly active = new Set<string>();
+  private readonly active = new Map<string, "working" | "blocked">();
   /** The threads the app opened, but for those Codex does not keep. */
   private readonly threads = new Set<string>();
   /** The relay's own requests. Their answers are not the app's. */
@@ -236,9 +238,10 @@ class Connection {
     if (this.app.send(frame) === 0) this.app.terminate();
   }
 
-  private note(threadId: string, status?: { type: string }) {
-    if (status?.type === "active") this.active.add(threadId);
-    else this.active.delete(threadId);
+  private note(threadId: string, status?: ThreadStatus) {
+    if (status?.type === "active") this.active.set(threadId, status.activeFlags?.length ? "blocked" : "working");
+    else if (!this.active.delete(threadId)) return;
+    if (this.options.activity) this.options.activity(!this.active.size ? "done" : [...this.active.values()].includes("blocked") ? "blocked" : "working");
   }
 
   private lost(vm: WebSocket) {

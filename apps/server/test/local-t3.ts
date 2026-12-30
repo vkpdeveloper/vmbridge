@@ -29,13 +29,14 @@ export function localT3(home: (vm: string) => string) {
   const restarts = new Map<string, number>();
   const listed = (vm: string) => [...(servers.get(vm)?.keys() ?? [])].map((port) => ({ host: "localhost", port, url: `http://localhost:${port}`, terminal: null }));
 
-  function start(vm: string, threadId: string, cols: number, rows: number) {
+  function start(vm: string, threadId: string, cols: number, rows: number, cwd: string) {
+    if (!/^\/workspace(?:\/|$)/.test(cwd) || cwd.split("/").includes("..")) throw new Error("Expected a VM workspace path.");
     const decoder = new TextDecoder();
     const tell = (event: object) => {
       for (const watcher of terminal.watchers) watcher(event);
     };
     const child = Bun.spawn(["bash", "--norc", "--noprofile"], {
-      cwd: `${home(vm)}/workspace`,
+      cwd: home(vm) + cwd,
       env: { PATH: process.env.PATH ?? "", HOME: home(vm), PS1: "vm$ ", TERM: "xterm-256color" },
       terminal: {
         cols,
@@ -70,10 +71,10 @@ export function localT3(home: (vm: string) => string) {
     }
     if (!tag.startsWith("terminal.")) return false;
     if (tag === "terminal.attach") {
-      const terminal = terminals.get(threadId) ?? start(vm, threadId, Number(payload.cols), Number(payload.rows));
+      const terminal = terminals.get(threadId) ?? start(vm, threadId, Number(payload.cols), Number(payload.rows), String(payload.cwd));
       terminal.watchers.add(chunk);
-      const after = typeof payload.afterSequence === "number" ? payload.afterSequence : 0;
       const { output, child } = terminal;
+      const after = payload.sessionGeneration === String(child.pid) && typeof payload.afterSequence === "number" ? payload.afterSequence : 0;
       const snapshot = { status: "running", pid: child.pid, history: output.slice(after).join(""), sequence: output.length, sessionGeneration: String(child.pid), incremental: after > 0 };
       chunk({ type: "snapshot", snapshot });
       return true;

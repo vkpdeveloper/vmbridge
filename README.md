@@ -100,6 +100,8 @@ vmbridge grok [--branch <name>]                   Open Grok Build on a VM, in a 
 vmbridge grok resume [<id>]                       Open a worktree again, picked from a list
 vmbridge droid [--branch <name>]                  Open Droid on a VM, in a new worktree
 vmbridge droid resume [<id>]                      Open a worktree again, picked from a list
+vmbridge rex setup|remove                         Add or remove VM Bridge actions in Rex
+vmbridge resume --json                            List this repository's sessions without waking a VM
 vmbridge resume [<id>]                            Open any agent's session again, picked from a list
 vmbridge ls                                       List the VMs
 vmbridge new [--provider <id>] [--size <id>]      Make a VM
@@ -175,6 +177,30 @@ Two providers are experimental. Each shows under **Accounts** only when VM Bridg
 - Your own Linux machines, over SSH: `--enable-ssh-provider`, `VMBRIDGE_ENABLE_SSH_PROVIDER`
 
 See [docs/PROVIDERS.md](docs/PROVIDERS.md).
+
+## Rex
+
+Run `vb rex setup` on the machine running [Rex](https://www.superlogical.com/rex) with its CLI on your
+path and VM Bridge paired. Search for **VM Bridge** in the Rex command palette.
+**Settings > Devices** and the **Canvas** show **Rex enabled** on that computer, even while
+its terminals are closed. Running `vb rex remove` clears the indicator.
+
+- **Start agent** opens an agent from the current Git repository. Its companion shell opens on the
+  same VM in the same worktree, including files you haven't committed.
+- **Resume session** lists this repository's branches and pull requests without waking VMs. It focuses
+  an existing agent pane in this Rex session when possible.
+- **Open VM shell** opens a terminal in `/workspace`.
+- **Manage VMs** lets you create a VM with your defaults, wake or sleep one, or forward a port.
+  Close the forwarding pane to stop the tunnel.
+
+VM Bridge's idle settings still apply. Typing in a sleeping shell wakes its VM. If the shell lost
+its memory, the shell holds the rest of the line as you type. Press Tab to review it, then Enter
+to run it. Ctrl+C discards held input, including multiline pastes. After a Rex server
+restart, restored panes wait for Enter before reconnecting. A restored shell starts a new process.
+Use the updated VM Bridge server as well as the CLI for reconnection after a network interruption.
+
+`vb rex config` prints the Lua actions. Run `vb rex setup` again after moving the executable or
+updating the actions. `vb rex remove` removes the managed block from your Rex configuration.
 
 ## Menu bar app
 

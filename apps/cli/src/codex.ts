@@ -70,10 +70,10 @@ export const codex: TerminalAgent = {
   label: "Codex",
   prompt: "finished",
   check: checkCodex,
-  async run({ ready, session, root, view }) {
+  async run({ ready, session, root, view, activity }) {
     // Before the view closes, so the prompt is printed when this is refused.
     const resume = resumeArguments(ready.sessionId);
-    const relay = codexRelay(new URL(ready.path, session.url), { password: ready.password, settings: localSettings(), directory: ready.directory });
+    const relay = codexRelay(new URL(ready.path, session.url), { password: ready.password, settings: localSettings(), directory: ready.directory, activity });
     const { text } = view.close();
     try {
       const child = Bun.spawn(

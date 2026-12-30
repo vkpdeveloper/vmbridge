@@ -5,7 +5,7 @@ import { accessLabel, failingDevices, failingMs, failingReason, t3PairLink } fro
 
 const now = 1_800_000_000_000;
 const event = (over: Partial<TrafficEvent>): TrafficEvent => ({ id: 1, at: now, kind: "http", operation: "GET /api/projects", clientId: "desk", status: "ok", ...over });
-const device = (over: Partial<ClientInfo>): ClientInfo => ({ id: "desk", manageLinks: true, access: { level: "full", projects: null }, name: "Desk", createdAt: 0, expiresAt: now + failingMs, lastSeenAt: null, lastConnectedAt: null, connected: false, ...over });
+const device = (over: Partial<ClientInfo>): ClientInfo => ({ id: "desk", manageLinks: true, rexEnabled: false, access: { level: "full", projects: null }, name: "Desk", createdAt: 0, expiresAt: now + failingMs, lastSeenAt: null, lastConnectedAt: null, connected: false, ...over });
 
 test("a device's requests are failing while its latest one failed recently", () => {
   const failed = event({ at: now - 60_000, operation: "Refused 3 requests to /ws", status: "error", reason: "expired ticket" });

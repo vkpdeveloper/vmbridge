@@ -50,6 +50,8 @@ Usage:
   vmbridge grok resume [<id>]                          Open a worktree again, picked from a list
   vmbridge droid [--branch <name>]                     Open Droid on a VM, in a new worktree of this repository
   vmbridge droid resume [<id>]                         Open a worktree again, picked from a list
+  vmbridge rex setup|remove                            Add or remove the VM Bridge actions in Rex
+  vmbridge resume --json                               List this repository’s sessions without waking any VM
   vmbridge resume [<id>]                               Open any agent's session again, picked from a list
   vmbridge ls                                          List the VMs
   vmbridge new [--provider <id>] [--size <id>]         Make a VM, such as --provider boat --size 4x8
@@ -342,7 +344,9 @@ async function main() {
     case "run":
       return run(serverOptions(values));
     case "resume":
-      return resume(terminalAgents, subcommand);
+      return resume(terminalAgents, subcommand, values.json);
+    case "rex":
+      return (await import("./rex.ts")).rex(terminalAgents, positionals.slice(1), values.branch);
     case "start":
       return startService();
     case "stop":

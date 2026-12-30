@@ -22,7 +22,7 @@ export interface TerminalAgent {
    * Runs the agent's app in this terminal until it closes. The terminal is the view's until `view.close`, which answers
    * the prompt written there. Answers the app's exit code.
    */
-  run(launched: { ready: Ready; session: SignIn; root: string; view: LaunchView }): Promise<number>;
+  run(launched: { ready: Ready; session: SignIn; root: string; view: LaunchView; activity?: (state: "working" | "blocked" | "done") => void }): Promise<number>;
 }
 
 export async function git(args: string[]) {
@@ -77,7 +77,7 @@ export async function launch(agent: TerminalAgent, options: { branch?: string })
  * Opens one of this repository's sessions again, in the agent it was made for: the one named, or one picked from those
  * VM Bridge noted, last used first. With one agent it is only among that one's. Listing wakes no VM.
  */
-export async function resume(agents: TerminalAgent[], name: string | undefined) {
+export async function resume(agents: TerminalAgent[], name: string | undefined, json = false) {
   const only = agents.length === 1 ? agents[0]! : null;
   const found = await repository();
   const again = (agent: TerminalAgent, name: string) => open(agent, Promise.resolve(found), () => ({ branch: null, resume: name }), []);
@@ -87,6 +87,10 @@ export async function resume(agents: TerminalAgent[], name: string | undefined) 
     const { response } = await ask(`/api/vmbridge/${only?.kind ?? "worktrees"}?${new URLSearchParams({ remote: found.remote, ...(noted ? { noted: "1" } : {}) })}`, { method: "GET" });
     return (await response.json()) as OpenCodeWorktrees;
   };
+  if (json) {
+    if (name) throw new Error("Usage: vb resume --json");
+    return console.log(JSON.stringify(await list(false)));
+  }
   const inItsAgent = ({ agent, name }: Pick<OpenCodeWorktree, "agent" | "name">) => again(only ?? agents.find(({ kind }) => kind === agent)!, name);
   if (name) {
     const named = async (noted: boolean) => (await list(noted)).worktrees.find((worktree) => worktree.name === name);

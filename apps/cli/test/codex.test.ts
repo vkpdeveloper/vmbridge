@@ -105,20 +105,21 @@ const keyboard = { readAt: 0 };
 
 async function start(settings: Record<string, string> = {}) {
   const vm = bridge();
-  const relay = codexRelay(vm.url, { password: "session", settings, directory, readAt: () => keyboard.readAt });
+  const activity: string[] = [];
+  const relay = codexRelay(vm.url, { password: "session", settings, directory, readAt: () => keyboard.readAt, activity: (state) => activity.push(state) });
   closers.push(relay.stop);
-  return { vm, relay };
+  return { vm, relay, activity };
 }
 
 /** An app past its hello, with thread t1 open. */
 async function opened(settings?: Record<string, string>) {
-  const { vm, relay } = await start(settings);
+  const { vm, relay, activity } = await start(settings);
   const codex = await app(relay);
   await codex.ask("initialize", { clientInfo: { name: "codex-tui" } });
   codex.socket.send('{"method":"initialized"}');
   await codex.ask("thread/start", { ephemeral: false, config: { "features.goals": false } });
   await until(() => vm.methods().includes("thread/inject_items"));
-  return { vm, codex };
+  return { vm, codex, activity };
 }
 
 describe("Codex relay", () => {
@@ -274,9 +275,11 @@ describe("Codex relay", () => {
   });
 
   test("a turn that ended leaves the app as idle as before", async () => {
-    const { vm, codex } = await opened();
-    for (const type of ["active", "idle"]) vm.say("thread/status/changed", { threadId: "t1", status: { type } });
-    await until(() => codex.received.filter((frame) => frame.method === "thread/status/changed").length === 2);
+    const { vm, codex, activity } = await opened();
+    for (const status of [{ type: "active" }, { type: "active", activeFlags: ["waitingOnApproval"] }, { type: "idle" }])
+      vm.say("thread/status/changed", { threadId: "t1", status });
+    await until(() => codex.received.filter((frame) => frame.method === "thread/status/changed").length === 3);
+    expect(activity).toEqual(["working", "blocked", "done"]);
     vm.last().socket.close();
     await Bun.sleep(50);
     expect(codex.state.closed).toBe(false);

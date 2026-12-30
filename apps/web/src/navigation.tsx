@@ -63,7 +63,7 @@ export const settingsTabs = [
   { id: "vms", label: "VMs", icon: ComputerIcon, keywords: "machine name pick size idle sleep after timeout t3 version feedback cards fleet agent access other" },
   { id: "repos", label: "Repositories", icon: GitBranchIcon, keywords: "repos projects rules setup scripts" },
   { id: "env", label: "Environment", icon: CommandLineIcon, keywords: "env variables secrets dotenv" },
-  { id: "devices", label: "Devices", icon: LaptopIcon, keywords: "pair connect link qr clients browsers access sessions" },
+  { id: "devices", label: "Devices", icon: LaptopIcon, keywords: "pair connect link qr clients browsers access sessions rex terminal" },
   { id: "notifications", label: "Notifications", icon: Notification01Icon, keywords: "alerts phone chat browser slack ntfy webhook" },
   { id: "addresses", label: "Addresses", icon: GlobalIcon, keywords: "url test connection network local tailscale https cloudflare tunnel domain" },
   { id: "updates", label: "Updates", icon: Download04Icon, keywords: "release upgrade version automatic menu bar app menubar" },

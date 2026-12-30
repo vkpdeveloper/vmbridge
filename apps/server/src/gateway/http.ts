@@ -386,6 +386,11 @@ export class T3Gateway {
     if ((launchedAgent(path) || path === worktreesPath) && this.openCodeWorktrees) return this.openCodeWorktrees(request, client.id);
     if (/^\/api\/vmbridge\/vms(\/|$)/.test(path) && this.vms) return this.vms(request);
     if (path === "/api/vmbridge/tokens" && request.method === "POST") return this.createToken(request, client.name, from.address);
+    if (path === "/api/vmbridge/rex" && (request.method === "PUT" || request.method === "DELETE")) {
+      this.clients.setRexEnabled(client.id, request.method === "PUT");
+      this.hub.fleet.emit("changed");
+      return new Response(null, { status: 204 });
+    }
     if (path === "/api/vmbridge/exec" && request.method === "POST" && this.commands) return this.command(this.commands, request, client.id);
     if (path.startsWith(copiesPath)) return copyRequest(this.hub, request, url);
     if (/^\/api\/vmbridge\/ports\/\d+$/.test(path) && request.method === "GET") return portRequest(this.hub, this.rpc.localServers, url);

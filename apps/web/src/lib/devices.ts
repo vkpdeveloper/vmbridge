@@ -42,6 +42,12 @@ export function accessLabel({ level, projects }: DeviceAccess, known: Pick<Proje
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
 const dayFormat = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
 
+/** A Rex device can use the CLI without ever opening a long-lived terminal connection. */
+export function lastSeen(client: ClientInfo) {
+  if (!client.rexEnabled) return client.lastConnectedAt;
+  return Math.max(client.lastConnectedAt ?? 0, client.lastSeenAt ?? 0) || null;
+}
+
 /** A wall-clock time, with the day when it is not today, such as "15:50" or "24 Nov, 15:50". */
 export function sinceText(at: number, now: number) {
   const today = new Date(now).toDateString() === new Date(at).toDateString();

@@ -24,12 +24,13 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { useAction } from "@/hooks/use-action";
-import { accessLabel, failingReason, sinceText, t3PairLink } from "@/lib/devices";
+import { accessLabel, failingReason, lastSeen, sinceText, t3PairLink } from "@/lib/devices";
 import { Access } from "./Access.tsx";
 import { ago, api, loopback, useTick } from "./api.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { Row, useList } from "./motion.tsx";
 import { Section } from "./Page.tsx";
+import { RexBadge } from "./RexBadge.tsx";
 
 export function Devices({ overview, traffic }: { overview: Overview; traffic: TrafficEvent[] }) {
   const now = useTick(15_000);
@@ -78,6 +79,13 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
           </ItemGroup>
         )}
         {manage.error && <FieldError>{manage.error}</FieldError>}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+          Enable Rex on a paired computer
+          <div className="flex items-center gap-1 rounded-lg border bg-muted/30 pl-3">
+            <code className="font-mono text-xs text-foreground">vb rex setup</code>
+            <CopyButton value="vb rex setup" label="Copy Rex setup command" />
+          </div>
+        </div>
       </Section>
 
       {pending.length > 0 && (
@@ -285,30 +293,29 @@ function Device({ client, access, failing, now, busy, onManageLinks, onRemove }:
   onManageLinks: (enabled: boolean) => void;
   onRemove: () => void;
 }) {
+  const seen = lastSeen(client);
+  const away = seen ? `${client.rexEnabled ? "Last seen" : "Not connected since"} ${sinceText(seen, now)}` : "Never connected";
   return (
-    <Item variant="outline">
+    <Item variant="outline" className="@container">
       <ItemMedia variant="icon">
         <HugeiconsIcon icon={LaptopIcon} strokeWidth={1.75} />
       </ItemMedia>
       <ItemContent className="min-w-0">
-        <ItemTitle>
-          {client.name}
+        <ItemTitle className="max-w-full flex-wrap gap-y-1">
+          <span className="truncate">{client.name}</span>
           {client.connected && (
             <Badge variant="secondary" className="gap-1.5">
               <span className="size-1.5 rounded-full bg-success" />
               Connected
             </Badge>
           )}
+          {client.rexEnabled && <RexBadge />}
         </ItemTitle>
-        <ItemDescription>
-          {client.connected
-            ? `Paired ${ago(client.createdAt, now)}`
-            : `${client.lastConnectedAt ? `Not connected since ${sinceText(client.lastConnectedAt, now)}` : "Never connected"}, paired ${ago(client.createdAt, now)}`}
-        </ItemDescription>
+        <ItemDescription>{client.connected ? "Paired" : `${away}, paired`} {ago(client.createdAt, now)}</ItemDescription>
         {access && <ItemDescription className="break-words">{access}</ItemDescription>}
         {failing && <ItemDescription className="text-destructive">Its requests are failing: {failing}</ItemDescription>}
       </ItemContent>
-      <ItemActions className="w-full justify-between sm:w-auto sm:gap-5">
+      <ItemActions className="w-full justify-between @xl:w-auto @xl:gap-5">
         {!access && (
           <label className="flex items-center gap-2 text-sm">
             <Switch
@@ -317,8 +324,8 @@ function Device({ client, access, failing, now, busy, onManageLinks, onRemove }:
               disabled={busy}
               onCheckedChange={onManageLinks}
             />
-            <span className="sm:hidden">Manage links</span>
-            <span className="hidden sm:inline">Manage linked environments</span>
+            <span className="@xl:hidden">Manage links</span>
+            <span className="hidden @xl:inline">Manage linked environments</span>
           </label>
         )}
         <AlertDialog>
