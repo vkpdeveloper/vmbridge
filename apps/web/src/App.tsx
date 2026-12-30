@@ -47,7 +47,8 @@ export function App() {
   // A fresh bridge, or a logged in one that never finished onboarding, goes there. Once finished, onboarding goes to the dashboard.
   const screen = !auth ? null : !auth.hasPassword || (auth.authenticated && !auth.onboarded) ? "onboarding" : auth.authenticated ? "dashboard" : "login";
   useEffect(() => {
-    if (screen === "onboarding" && location.pathname !== onboardingPath) history.replaceState(null, "", onboardingPath);
+    // With what a provider's page came back with, such as `?house=one-account`, which the provider step says.
+    if (screen === "onboarding" && location.pathname !== onboardingPath) history.replaceState(null, "", onboardingPath + location.search);
     if (screen === "dashboard" && location.pathname === onboardingPath) history.replaceState(null, "", "/dashboard");
   }, [screen]);
 

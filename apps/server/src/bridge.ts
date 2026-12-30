@@ -17,7 +17,9 @@ import { T3Gateway } from "./gateway/http.ts";
 import { openCodeLauncher } from "./gateway/opencode-launch.ts";
 import { OpenCodeGateway } from "./gateway/opencode.ts";
 import { VmPorts } from "./gateway/vm-ports.ts";
-import { BoatSignIn } from "./providers/boat-sign-in.ts";
+import { boatApp } from "./providers/boat-sign-in.ts";
+import { houseApp } from "./providers/house-sign-in.ts";
+import { OAuthSignIn, type SignIns } from "./providers/oauth-sign-in.ts";
 import { Hub } from "./gateway/hub.ts";
 import { LinkedTasks } from "./gateway/linked-tasks.ts";
 import { WaitingAgents } from "./gateway/waiting-agents.ts";
@@ -74,8 +76,8 @@ export function openBridge(runtime: BridgeRuntime) {
   const agents = new AgentAuth(db, settings, encryption);
 
   const fleet = new Fleet(store, settings, secrets, traffic, agents, skills, runtime.openSocket);
-  const boat = new BoatSignIn(secrets);
-  fleet.signIns = { boat };
+  const signIns: SignIns = { boat: new OAuthSignIn(boatApp, secrets), house: new OAuthSignIn(houseApp, secrets) };
+  fleet.signIns = signIns;
   fleet.readInitFile = async (repo, hadOne) => fetchRepoFile(repo, initFileName, initMaxBytes, await fleet.githubToken(repo), hadOne);
   fleet.readWorkflow = async (repo, path) => fetchRepoFile(repo, path, workflowMaxBytes, await fleet.githubToken(repo));
   skills.on("changed", () => {
@@ -149,7 +151,7 @@ export function openBridge(runtime: BridgeRuntime) {
     if (fleet.moving(vmId)) void moves.dismiss(vmId).catch(() => {});
   });
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, mcp, mcpTunnels, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, linkedTasks, waitingAgents, moves, notifications, gateway, commands, opencode, ports, clients, auth };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, mcp, mcpTunnels, fleet, signIns, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, linkedTasks, waitingAgents, moves, notifications, gateway, commands, opencode, ports, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

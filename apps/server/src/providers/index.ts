@@ -18,6 +18,7 @@ import { cubicleProvider } from "./cubicle.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { dockerProvider } from "./docker.ts";
 import { e2bProvider } from "./e2b.ts";
+import { houseProvider } from "./house.ts";
 import { microsandboxProvider } from "./microsandbox.ts";
 import { sshProvider } from "./ssh-machine.ts";
 import { vastProvider } from "./vast.ts";
@@ -467,6 +468,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   docker: dockerProvider,
   e2b: e2bProvider,
   freestyle: freestyleProvider,
+  house: houseProvider,
   instabox: instaboxProvider,
   microsandbox: microsandboxProvider,
   railway: railwayProvider,

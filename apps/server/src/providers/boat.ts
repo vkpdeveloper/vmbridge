@@ -4,13 +4,14 @@ import { createHttpClient, type ExecInput, type ExecResult, type Fetch, type Fil
 import type { SelectOption } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
 import { quote } from "../vm/runtime.ts";
+import { signInOrKey } from "./oauth-sign-in.ts";
 import { notFound, sdkDriver } from "./sdk.ts";
-import { bySize, required, shape, type Box, type Credentials, type ProviderConfig, type ProviderDefinition } from "./types.ts";
+import { bySize, required, shape, type Box, type Credentials, type ProviderDefinition } from "./types.ts";
 
 /**
  * Boat (boat.dev) over its HTTP API (https://boat.dev/api/v1), as a sandbox-sdk provider, so the SDK builds the same
  * `Box` on top. It reads its token on every request, so a signed-in connection's tokens can refresh while it runs
- * (see boat-sign-in.ts). An API key works the same way.
+ * (see oauth-sign-in.ts). An API key works the same way.
  *
  * VMs keep the SDK's Boat conventions, so VMs from earlier releases still list and connect: the key and labels are
  * deflated into the VM name, and commands run as the VM's user with /workspace made on first use.
@@ -576,30 +577,6 @@ export function boat(options: BoatOptions): BoatProvider {
   };
 }
 
-/**
- * What each request authenticates with: the sign-in while it is connected, otherwise the saved API key. Read for every
- * request, because VMs already open keep the provider they were opened with: after a disconnect, or a key saved or
- * replaced later, they use what is saved now instead of failing until they reconnect.
- */
-export function boatCredentials(config: ProviderConfig): Credentials {
-  const { signIn } = config;
-  const key = () => (config.latest?.() ?? config.values).apiKey || null;
-  const keyToken = () => {
-    const value = key();
-    if (value) return value;
-    // Disconnected with no key saved: the sign-in says to connect again.
-    if (signIn) return signIn.token();
-    throw new SandboxError("Add a Boat API key or connect Boat in Accounts.", { code: "auth", provider: "boat" });
-  };
-  return {
-    token: async () => (signIn?.connected() ? signIn.token() : keyToken()),
-    // A key cannot be refreshed: a refused one stays refused.
-    refresh: async () => (signIn?.connected() ? signIn.refresh() : undefined),
-    // The key the driver opened with too, in case an error still carries it.
-    secretValues: () => [...(signIn?.secretValues() ?? []), config.values.apiKey, key()].filter((value): value is string => Boolean(value)),
-  };
-}
-
 export const boatProvider: ProviderDefinition = {
   id: "boat",
   label: "Boat",
@@ -629,7 +606,7 @@ export const boatProvider: ProviderDefinition = {
   open(config) {
     const signedIn = () => config.signIn?.connected() === true;
     if (!signedIn()) required(config, "apiKey", "Boat API key");
-    const provider = boat({ credentials: boatCredentials(config) });
+    const provider = boat({ credentials: signInOrKey("boat", config) });
     const { client } = provider;
     const base = sdkDriver({ id: "boat", provider, sleep: "pause" });
 

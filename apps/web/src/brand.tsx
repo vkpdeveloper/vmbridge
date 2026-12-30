@@ -15,6 +15,7 @@ import daytona from "./assets/providers/daytona.png";
 import docker from "./assets/providers/docker.svg";
 import e2b from "./assets/providers/e2b.png";
 import freestyle from "./assets/providers/freestyle.png";
+import house from "./assets/providers/house.svg";
 import instabox from "./assets/providers/instabox.svg";
 import microsandbox from "./assets/providers/microsandbox.svg";
 import railway from "./assets/providers/railway.svg";
@@ -52,6 +53,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   docker: { src: docker, tile: "bg-[#1d63ed]", inset: "p-[14%]" },
   e2b: { src: e2b, tile: "bg-black", inset: "" },
   freestyle: { src: freestyle, tile: "bg-white", inset: "p-[18%]" },
+  house: { src: house, tile: "bg-white", inset: "p-[18%]" },
   ssh: { src: ssh, tile: "bg-[#18181b]", inset: "p-[20%]" },
   superserve: { src: superserve, tile: "bg-[#141414]", inset: "" },
   vast: { src: vast, tile: "bg-black", inset: "p-[22%]" },

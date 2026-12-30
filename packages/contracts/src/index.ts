@@ -5,7 +5,7 @@ export { portableGrokSettings } from "./grok-settings.ts";
 export { portablePiSettings, themesNamed } from "./pi-settings.ts";
 export { isCtrl, notTyped } from "./terminal-keys.ts";
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "computesdk", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "computesdk", "cubicle", "daytona", "docker", "e2b", "freestyle", "house", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 /** A provider's ID in usage history, which outlives support for it: it can be one no longer in `providerIds`. */
@@ -132,7 +132,7 @@ export interface ProviderInfo {
   autoSize: boolean;
   /** The latest background failure on this provider not since put right, such as a VM or snapshot it could not delete. */
   problem: string | null;
-  /** Present for providers VM Bridge can connect to by signing in (Boat), instead of pasting a key. */
+  /** Present for providers VM Bridge can connect to by signing in (Boat, House), instead of pasting a key. */
   signIn: ProviderSignIn | null;
 }
 
@@ -153,25 +153,44 @@ export interface ProviderListing extends ProviderInfo {
   keySetup: KeySetup | null;
 }
 
+/** The providers VM Bridge can connect to by signing in, with their names. */
+export const signInProviders = { boat: "Boat", house: "House" } as const satisfies Partial<Record<ProviderId, string>>;
+export type SignInProviderId = keyof typeof signInProviders;
+export const signInIds = Object.keys(signInProviders) as SignInProviderId[];
+export const hasSignIn = (id: string): id is SignInProviderId => Object.hasOwn(signInProviders, id);
+
 /**
- * How a Boat connect ended, sent back to the dashboard as `?boat=`. Only these words, never free text, so a link
- * someone else made cannot show its own message in the dashboard.
+ * How a connect ended, sent back to the dashboard under the provider's ID, such as `?boat=`. Only these words, never
+ * free text, so a link someone else made cannot show its own message in the dashboard.
  */
-export const boatOutcomes = {
-  connected: "Boat connected.",
-  invalid: "This Boat sign-in link is not for this VM Bridge. Connect again.",
-  expired: "The Boat sign-in took too long. Connect again.",
-  denied: "Boat access was not allowed.",
-  refused: "Boat did not accept the sign-in. Connect again.",
-  "not-added": "Boat is connected, but could not be added. Add it below.",
-  failed: "The Boat sign-in failed. Connect again.",
+export const signInOutcomes = {
+  connected: (label: string) => `${label} connected.`,
+  invalid: (label: string) => `This ${label} sign-in link is not for this VM Bridge. Connect again.`,
+  expired: (label: string) => `The ${label} sign-in took too long. Connect again.`,
+  denied: (label: string) => `${label} access was not allowed.`,
+  refused: (label: string) => `${label} did not accept the sign-in. Connect again.`,
+  permissions: (label: string) => `VM Bridge needs every permission it asks for. Connect ${label} again and leave them all on.`,
+  "one-account": (label: string) => `VM Bridge works in one ${label} account. Connect again and pick only that one.`,
+  "not-added": (label: string) => `${label} is connected, but could not be added. Add it below.`,
+  failed: (label: string) => `The ${label} sign-in failed. Connect again.`,
 } as const;
-export type BoatOutcome = keyof typeof boatOutcomes;
+export type SignInOutcome = keyof typeof signInOutcomes;
 
 export interface ProviderSignIn {
   connected: boolean;
-  /** The connected account's email or login, when the provider said. */
+  /** The connected account's email, login or name, when the provider said. */
   account: string | null;
+  /** The awake VMs a disconnect puts to sleep first, as nothing could stop them after it (House). */
+  sleeps: number;
+}
+
+/** What `/providers/<id>/disconnect` answers. */
+export interface ProviderDisconnect {
+  provider: ProviderInfo;
+  /** False when the provider could not be reached to end VM Bridge's access. */
+  revoked: boolean;
+  /** Awake VMs that could not be put to sleep first. */
+  stillAwake: number;
 }
 
 /**
