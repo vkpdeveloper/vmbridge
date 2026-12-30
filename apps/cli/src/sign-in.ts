@@ -119,9 +119,9 @@ async function refusal(response: Response, url: string) {
 
 /**
  * Sends a request to VM Bridge with the saved sign-in. When VM Bridge has signed this terminal out, one on the VM Bridge
- * machine pairs again on its own; elsewhere the user has to sign in again.
+ * machine pairs again on its own. A request pinned to a particular device must never switch to another pairing.
  */
-export async function ask(path: string, init: RequestInit) {
+export async function ask(path: string, init: RequestInit, device?: SignIn) {
   const send = (signIn: SignIn) =>
     fetch(new URL(path, signIn.url), {
       ...init,
@@ -129,12 +129,12 @@ export async function ask(path: string, init: RequestInit) {
     }).catch(() => {
       throw new Error(`Could not reach VM Bridge at ${signIn.url}. Is it running?`);
     });
-  let session = await signIn();
+  let session = device ?? await signIn();
   let response = await send(session);
   if (response.status === 401 && session.given) {
     throw new Error("VM Bridge did not accept VMBRIDGE_TOKEN. It was removed under Devices, or went unused for 30 days. Make a new one with `vb token ci`.");
   }
-  if (response.status === 401) {
+  if (response.status === 401 && !device) {
     // Unless another request has signed in again already.
     if (savedSignIn()?.token === session.token) rmSync(signInPath(), { force: true });
     if (!session.local) throw new Error("VM Bridge signed this terminal out. Sign in again with `vmbridge login <pairing link>`.");

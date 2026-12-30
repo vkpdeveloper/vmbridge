@@ -304,6 +304,27 @@ describe("terminal RPC", () => {
     third.hub.close();
   });
 
+  test("a snapshot after restart gives Rex time to reclaim its shell, then closes only abandoned shells", async () => {
+    const { hub, store } = setup({});
+    const threads = ["vb-shell-plain", "vb-shell-rex-back", "vb-shell-rex-gone"];
+    hub.settings.set("terminalOwners", threads.map((threadId) => ({ threadId, terminalId: "term-1", vmId: "vm1" })));
+    hub.close();
+
+    const vm = fakeVm();
+    const next = start(store, { vm1: vm.backend });
+    const closed = () => vm.sent("terminal.close").map(({ payload }) => payload.threadId);
+    const terminals = threads.map((id) => summary(id, "/workspace", true));
+    vm.chunk("subscribeTerminalMetadata", { type: "snapshot", managerId: "m1", terminals });
+    expect(closed()).toEqual(["vb-shell-plain"]);
+    await next.rpc.handle(client().rpcClient, request(1, "terminal.attach", {
+      threadId: "vb-shell-rex-back", terminalId: "term-1", cwd: "/vms/vm1/workspace", resume: true,
+    }));
+    await Bun.sleep(next.fleet.leaveMs + 10);
+    expect(closed()).toEqual(["vb-shell-plain", "vb-shell-rex-gone"]);
+    vm.chunk("subscribeTerminalMetadata", { type: "snapshot", managerId: "m1", terminals: [] });
+    next.hub.close();
+  });
+
   test("startup drops missing and gone VMs, and the same manager can report a close missed during restart", async () => {
     const { hub, store } = setup({});
     const draft = { threadId: "draft", terminalId: "term-1", vmId: "vm1", managerId: "m1" };

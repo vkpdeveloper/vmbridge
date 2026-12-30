@@ -132,13 +132,14 @@ const connected = (
 
 function DeviceCard({ data: { client, index } }: NodeProps<DeviceNode>) {
   const seen = lastSeen(client);
+  const label = seen ? `Last seen ${sinceText(seen, Date.now())}` : undefined;
   return (
     <SourceCard name={client.name} icon={<HugeiconsIcon icon={LaptopIcon} className="size-5" strokeWidth={1.75} />} index={index}>
       {client.connected ? (
         connected
       ) : (
-        <div className="truncate text-[13px] text-muted-foreground" title={client.lastConnectedAt ? `Not connected since ${sinceText(client.lastConnectedAt, Date.now())}` : undefined}>
-          {seen ? `Last seen ${sinceText(seen, Date.now())}` : "Never connected"}
+        <div className="truncate text-[13px] text-muted-foreground" title={label}>
+          {label ?? "Never connected"}
         </div>
       )}
       {client.rexEnabled && <div className="mt-1.5 flex"><RexBadge /></div>}

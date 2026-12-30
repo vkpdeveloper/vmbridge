@@ -274,6 +274,22 @@ describe("Codex relay", () => {
     }
   });
 
+  test("a replacement connection clears Rex activity only when the resumed turn has finished", async () => {
+    const { vm, relay, activity } = await start();
+    const first = await app(relay);
+    vm.thread.status = "active";
+    await first.ask("thread/resume", { threadId: "t1" });
+    vm.last().socket.terminate();
+    await until(() => first.state.closed);
+    expect(activity).toEqual(["working"]);
+    const second = await app(relay);
+    vm.thread.status = "idle";
+    await second.ask("thread/resume", { threadId: "t2" });
+    expect(activity).toEqual(["working"]);
+    await second.ask("thread/resume", { threadId: "t1" });
+    expect(activity).toEqual(["working", "done"]);
+  });
+
   test("a turn that ended leaves the app as idle as before", async () => {
     const { vm, codex, activity } = await opened();
     for (const status of [{ type: "active" }, { type: "active", activeFlags: ["waitingOnApproval"] }, { type: "idle" }])

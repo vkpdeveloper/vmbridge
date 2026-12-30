@@ -38,8 +38,11 @@ esac
     expect(enabled()).toEqual([]);
     expect((await run("setup")).err).toBe("");
     expect(enabled()).toEqual(["Terminal"]);
-    expect((await run("remove")).err).toBe("");
+    const removed = await bridge.vb(["rex", "remove"], bridge.dir, { REX_BIN_DIR: bridge.dir, VMBRIDGE_TOKEN: "unrelated" });
+    expect(removed.err).toBe("");
     expect(enabled()).toEqual([]);
+    const lua = (await bridge.vb(["rex", "config"], bridge.dir, { VMBRIDGE_HOME: "custom home" })).out;
+    expect(lua).toContain(join(bridge.dir, "custom home"));
   } finally {
     await bridge.stop();
   }
@@ -75,11 +78,11 @@ test("Rex reconnects to its worktree, keeps a cold-start draft unsent, and resto
     const login = await Bun.file(file).json();
     await Bun.write(file, JSON.stringify({ ...login, url: `http://127.0.0.1:${address.port}` }));
     const cli = join(import.meta.dir, "../src/index.ts");
-    const pane = (argv: string[]) => {
+    const pane = (argv: string[], dataDir?: string) => {
       let screen = "";
       const child = Bun.spawn(argv, {
         cwd: bridge.dir,
-        env: { PATH: process.env.PATH, HOME: bridge.dir, VMBRIDGE_HOME: home, TERM: "xterm-256color", REX_BLOCK: "test", OSC7577_TOKEN: "local-test" },
+        env: { PATH: process.env.PATH, HOME: bridge.dir, VMBRIDGE_HOME: dataDir, TERM: "xterm-256color", REX_BLOCK: "test", OSC7577_TOKEN: "local-test" },
         terminal: { cols: 110, rows: 30, data: (_, bytes) => void (screen += Buffer.from(bytes).toString()) },
       });
       children.add(child);
@@ -90,11 +93,12 @@ test("Rex reconnects to its worktree, keeps a cold-start draft unsent, and resto
       };
     };
 
-    const shell = pane([process.execPath, cli, "rex", "shell", vm.id, worktree]);
+    const shell = pane([process.execPath, cli, "rex", "shell", vm.id, worktree], home);
     await shell.shown("vm$ ");
     const encoded = /:argv=([^:]+):cwd=/.exec(shell.screen())![1]!;
     const command = encoded.split(",").map((part) => Buffer.from(part, "base64").toString());
-    expect(command.slice(2, 6)).toEqual(["rex", "restore", "shell", vm.id]);
+    expect(command.slice(-6, -2)).toEqual(["rex", "restore", "shell", vm.id]);
+    expect(command.join(" ")).toContain(home);
     expect(command.join(" ")).not.toContain(login.token);
     shell.type("kept=alive; cat untracked\r");
     await shell.shown("only in the agent worktree");

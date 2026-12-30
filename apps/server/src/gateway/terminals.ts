@@ -101,7 +101,7 @@ export class Terminals {
   private readonly vms = new Map<string, VmTerminals>();
   private readonly watchers = new Set<(event: Wire) => void>();
   private readonly touched = new Map<string, number>();
-  /** The shells a `vb shell` shows now. Nothing else can show them, so any other is closed (see `closeShell`). */
+  /** The current viewer or pending cleanup for each shell. A new attach supersedes either. */
   private readonly shells = new Map<string, symbol>();
 
   constructor(private readonly hub: Hub) {
@@ -409,17 +409,7 @@ export class Terminals {
       this.hub.off("awake", onAwake);
       this.hub.off("offline", onOffline);
       client.cancels.delete(id);
-      if (shell) {
-        // A new connection takes ownership before the old one times out, including when their closes race.
-        const id = key(payload);
-        const close = () => {
-          if (this.shells.get(id) !== viewerId) return;
-          this.shells.delete(id);
-          this.closeShell(vmId, payload);
-        };
-        if (!client.open() && String(payload.threadId).startsWith(rexShellPrefix)) setTimeout(close, this.hub.fleet.leaveMs);
-        else close();
-      }
+      if (shell && this.shells.get(key(payload)) === viewerId) this.releaseShell(vmId, payload, !client.open());
     };
 
     const attach = async () => {
@@ -573,14 +563,22 @@ export class Terminals {
     }
   }
 
-  /**
-   * Ends a shell once its `vb shell` is gone, as after a dropped connection. What runs in it would hold the VM awake with
-   * nobody to see it. One on a VM that is not connected is closed when the VM lists it again (see `receive`).
-   */
-  private closeShell(vmId: string, { threadId, terminalId }: Wire) {
-    this.hub.fleet.backend(vmId)?.request("terminal.close", { threadId, terminalId, deleteHistory: true }, (frame) => {
-      if (frame._tag === "Exit" && (frame.exit as Wire)._tag === "Success") this.forget(vmId, { threadId, terminalId });
-    });
+  /** Rex reconnects after a dropped socket or a bridge restart. An explicit close never waits. */
+  private releaseShell(vmId: string, terminal: Wire, disconnected: boolean) {
+    const id = key(terminal);
+    const { threadId, terminalId } = terminal;
+    const close = () => {
+      this.shells.delete(id);
+      this.hub.fleet.backend(vmId)?.request("terminal.close", { threadId, terminalId, deleteHistory: true }, (frame) => {
+        if (frame._tag === "Exit" && (frame.exit as Wire)._tag === "Success") this.forget(vmId, { threadId, terminalId });
+      });
+    };
+    if (!disconnected || !String(threadId).startsWith(rexShellPrefix)) return close();
+    const pending = Symbol();
+    this.shells.set(id, pending);
+    setTimeout(() => {
+      if (this.shells.get(id) === pending) close();
+    }, this.hub.fleet.leaveMs);
   }
 
   /** A VM can confirm an existing reservation, but cannot claim another VM's terminal. */
@@ -611,7 +609,9 @@ export class Terminals {
       }
       if (changed) this.saveDrafts();
       this.broadcast(this.snapshot());
-      for (const terminal of (event.terminals ?? []) as Wire[]) if (isShell(terminal) && !this.shells.has(key(terminal))) this.closeShell(vmId, terminal);
+      for (const terminal of (event.terminals ?? []) as Wire[]) {
+        if (isShell(terminal) && !this.shells.has(key(terminal))) this.releaseShell(vmId, terminal, true);
+      }
     } else if (event.type === "upsert" && event.terminal && owned(event.terminal as Wire)) {
       const terminal = this.hub.out(event.terminal, vmId) as Wire;
       vm.terminals.set(key(terminal), terminal);

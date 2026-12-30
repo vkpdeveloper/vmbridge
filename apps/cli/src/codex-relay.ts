@@ -86,7 +86,7 @@ class Connection {
   /** The settings that requests of the app save, until Codex has. */
   private readonly saving = new Map<Id, string[]>();
   /** The threads a turn runs in. */
-  private readonly active = new Map<string, "working" | "blocked">();
+  private readonly active = new Set<string>();
   /** The threads the app opened, but for those Codex does not keep. */
   private readonly threads = new Set<string>();
   /** The relay's own requests. Their answers are not the app's. */
@@ -96,6 +96,7 @@ class Connection {
     private readonly app: ServerWebSocket<unknown>,
     private readonly target: URL,
     private readonly options: RelayOptions,
+    private readonly reported: Map<string, "working" | "blocked">,
   ) {
     void this.connect();
   }
@@ -212,6 +213,7 @@ class Connection {
     const own = id !== undefined && !method && this.own.get(id);
     if (own) {
       this.own.delete(id);
+      if (result?.thread) this.note(result.thread.id, result.thread.status);
       return own();
     }
     if (!passed) this.pass(frame);
@@ -239,9 +241,12 @@ class Connection {
   }
 
   private note(threadId: string, status?: ThreadStatus) {
-    if (status?.type === "active") this.active.set(threadId, status.activeFlags?.length ? "blocked" : "working");
-    else if (!this.active.delete(threadId)) return;
-    if (this.options.activity) this.options.activity(!this.active.size ? "done" : [...this.active.values()].includes("blocked") ? "blocked" : "working");
+    if (status?.type === "active") this.active.add(threadId);
+    else this.active.delete(threadId);
+    if (!this.options.activity) return;
+    if (status?.type === "active") this.reported.set(threadId, status.activeFlags?.length ? "blocked" : "working");
+    else if (!this.reported.delete(threadId)) return;
+    this.options.activity(!this.reported.size ? "done" : [...this.reported.values()].includes("blocked") ? "blocked" : "working");
   }
 
   private lost(vm: WebSocket) {
@@ -286,6 +291,8 @@ export function codexRelay(target: URL, options: RelayOptions) {
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
   const socketUrl = new URL(target);
   socketUrl.protocol = target.protocol === "https:" ? "wss:" : "ws:";
+  // A turn can finish while the app replaces its connection. Only the resumed status can tell us.
+  const reported = new Map<string, "working" | "blocked">();
   const server = Bun.serve<{ connection?: Connection }>({
     hostname: "127.0.0.1",
     port: 0,
@@ -298,7 +305,7 @@ export function codexRelay(target: URL, options: RelayOptions) {
       maxPayloadLength: maxFrame,
       // The app stays connected for as long as it runs, however long this computer sleeps.
       idleTimeout: 0,
-      open: (app) => void (app.data.connection = new Connection(app, socketUrl, options)),
+      open: (app) => void (app.data.connection = new Connection(app, socketUrl, options, reported)),
       message: (app, frame) => app.data.connection?.received(String(frame)),
       close: (app) => app.data.connection?.end(),
     },

@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { compiled } from "@vmbridge/server/local";
+import { dirname, resolve } from "node:path";
+import { compiled, dataDir } from "@vmbridge/server/local";
 import { notTyped } from "@vmbridge/contracts";
 import { launch, repository, resume, type TerminalAgent } from "./launch.ts";
 import { openShell } from "./shell.ts";
 import { ask, savedSignIn, signIn } from "./sign-in.ts";
 import actions from "./rex.lua" with { type: "text" };
 
-const program = compiled ? [process.execPath] : [process.execPath, Bun.main];
+// Rex may run outside the shell that did setup. Pin the same directory in actions, splits and trusted restores.
+const program = [process.execPath, ...(compiled ? [] : [Bun.main]), `--rex-home=${resolve(dataDir())}`];
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const base64 = (text: string) => Buffer.from(text).toString("base64");
 
@@ -61,9 +62,10 @@ async function setup(lua: string | null) {
   console.log(lua ? "Open the Rex command palette and search for VM Bridge." : "Removed VM Bridge from Rex.");
 
   // Only report a change Rex accepted. Removal must still work after a device is unpaired.
-  if (!lua && (!savedSignIn() || process.env.VMBRIDGE_URL || process.env.VMBRIDGE_TOKEN)) return;
+  const device = lua ? undefined : savedSignIn();
+  if (device === null) return;
   try {
-    await ask("/api/vmbridge/rex", { method: lua ? "PUT" : "DELETE", signal: AbortSignal.timeout(5_000) });
+    await ask("/api/vmbridge/rex", { method: lua ? "PUT" : "DELETE", signal: AbortSignal.timeout(5_000) }, device);
   } catch (error) {
     console.error(`Could not update the Rex status in VM Bridge. ${error instanceof Error ? error.message : error} Run \`vb rex ${lua ? "setup" : "remove"}\` again to retry.`);
   }
@@ -146,8 +148,7 @@ export async function rex(agents: TerminalAgent[], args: string[], branch?: stri
         try {
           rexCommand(["block", "rename", block, "--", `${ready.project} · ${ready.name}`]);
           if (!restoring) {
-            const env = process.env.VMBRIDGE_HOME ? ["--env", "VMBRIDGE_HOME"] : [];
-            rexCommand(["split", "-b", block, "--focus=false", "--label", ready.vm, "--cwd", root, ...env, "--", ...program, "rex", "shell", ready.vmId, ready.directory.slice(1)]);
+            rexCommand(["split", "-b", block, "--focus=false", "--label", ready.vm, "--cwd", root, "--", ...program, "rex", "shell", ready.vmId, ready.directory.slice(1)]);
           }
         } catch (error) {
           // Losing the Rex control socket must not discard an agent that's already on the VM.
