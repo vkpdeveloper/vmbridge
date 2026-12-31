@@ -140,7 +140,8 @@ export class Wrapped {
   /** The copy from an older T3 release only counts for a lost VM, of which it is all there is. */
   private async year(vmId: string, isLost: boolean) {
     const { store, fleet } = this.hub;
-    if (isLost || store.wrappedRelease(vmId) === this.release(vmId)) return store.wrapped<WrappedHistory>(vmId);
+    const copy = store.wrapped<WrappedHistory>(vmId);
+    if (isLost || (copy && store.wrappedRelease(vmId) === this.release(vmId))) return copy;
     const backend = fleet.backend(vmId);
     return backend ? this.read(vmId, backend, answerMs).catch(() => null) : null;
   }

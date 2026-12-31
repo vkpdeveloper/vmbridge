@@ -195,6 +195,14 @@ test("after a T3 update, the copy from the release before does not stand in for 
   hub.close();
 });
 
+test("a copy that cannot be opened any more is read again", async () => {
+  const { wrapped, store, hub } = setup({ vm1: year({ a: { at: day, usd: 1 } }) });
+  await wrapped();
+  store.db.run("UPDATE wrapped_copies SET data = ?", testEncryption.seal("{}", "another key's"));
+  expect(await wrapped()).toMatchObject({ _tag: "Success", value: { threads: ["a"] } });
+  hub.close();
+});
+
 test("a sleeping VM's thread gives only the lists T3 asks for, and one that was never saved is no thread T3 may skip", async () => {
   const { ask, store, fallAsleep, hub, woken } = setup({ vm1: null });
   fallAsleep("vm1");
