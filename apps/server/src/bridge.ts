@@ -112,6 +112,8 @@ export function openBridge(runtime: BridgeRuntime) {
   const facts = new VmFacts(store, budget, fleet, (vmId) => hub.fleetLinks?.reach(vmId));
   agents.onChange = () => {
     fleet.emit("changed");
+    // The limits T3 shows are those of the sign-in in use now, also while no VM is awake to report anything.
+    hub.emit("config");
     void hub.credentialsChanged().catch(() => {});
   };
   const notifications = new Notifications(secrets, settings, store, traffic);
