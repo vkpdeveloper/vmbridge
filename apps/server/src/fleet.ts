@@ -515,7 +515,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       (provider) => this.driver(provider),
       traffic,
       () => this.labels(),
-      (provider) => this.settings.get("providers").includes(provider),
+      (provider) => !this.leaving.has(provider) && this.settings.get("providers").includes(provider),
       (repository) => this.githubToken(repository),
       () => this.emit("changed"),
     );

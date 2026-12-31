@@ -1252,14 +1252,18 @@ export class Admin {
     return slept.filter((result) => result.status === "rejected").length;
   }
 
-  /** Gives up a provider's sign-in, once its VMs are asleep and `before` is done. Nothing starts there meanwhile. */
+  /**
+   * Gives up a provider's sign-in, once its VMs are asleep, those building a base snapshot are deleted and `before` is
+   * done. Nothing starts there meanwhile.
+   */
   private async disconnect(id: SignInProviderId, before?: () => Promise<unknown>) {
     const { fleet, signIns } = this.deps;
-    if (providers[id].sleepOnDisconnect) fleet.leaving.add(id);
+    const stops = providers[id].sleepOnDisconnect === true && signIns[id].connected();
+    if (stops) fleet.leaving.add(id);
     try {
-      const stillAwake = await this.sleepBeforeDisconnect(id);
+      const [awake, building] = await Promise.all([this.sleepBeforeDisconnect(id), stops ? fleet.bases.stop(id) : 0]);
       await before?.();
-      return { revoked: await signIns[id].disconnect(), stillAwake };
+      return { revoked: await signIns[id].disconnect(), stillAwake: awake + building };
     } finally {
       fleet.leaving.delete(id);
     }

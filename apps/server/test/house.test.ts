@@ -441,6 +441,31 @@ describe("leaving House", () => {
     expect(changes.filter((call) => /\/(stop|resume|revoke)$/.test(call))).toEqual(["POST /v1/houses/7-maple-st/stop", "POST /oauth/revoke"]);
   });
 
+  test.each([["a disconnect", "POST", "/disconnect"], ["a removal", "DELETE", ""]])("%s first deletes the VM of a base snapshot still being built", async (_, method, action) => {
+    const creating = Promise.withResolvers<void>();
+    let added = false;
+    const answer = async (call: string) => {
+      if (call === "GET /v1/houses" && added) return json({ houses: [], total: 0 });
+      if (call.endsWith("/files")) return new Response("x 0\n");
+      if (call.endsWith("/commands")) return json({ id: "cmd_1", state: "running" });
+      if (call !== "POST /v1/houses") return;
+      creating.resolve();
+      await Bun.sleep(200);
+    };
+    const { answer: left, changes } = await connected(
+      [],
+      async (send) => {
+        added = true;
+        expect((await send("POST", "/providers/house/add")).status).toBe(200);
+        await creating.promise;
+        return send(method, `/providers/house${action}`);
+      },
+      { answer },
+    );
+    expect(left).toMatchObject({ provider: { signIn: { connected: false } }, stillAwake: 0 });
+    expect(changes.filter((call) => /^DELETE .*-st$|revoke$/.test(call))).toEqual(["DELETE /v1/houses/7-maple-st", "POST /oauth/revoke"]);
+  });
+
   test("removing House says how many VMs it left awake", async () => {
     const { answer } = await connected(["ready"], (send) => send("DELETE", "/providers/house"), { refuseStop: true });
     expect(answer).toMatchObject({ provider: { added: false }, stillAwake: 1 });
