@@ -303,7 +303,8 @@ export class Attachments {
     });
     if (!response.ok) throw new Error(`The T3 server on VM ${vmId} refused attachment '${upload.name}' (${response.status}).`);
     signal?.throwIfAborted();
-    if (keep) {
+    // One that a launch had kept stays for the other launches, whatever else sends it.
+    if (keep || this.db.one("SELECT 1 FROM attachment_copies WHERE upload_id = ?", upload.id)) {
       // Nothing to note once the client has deleted the upload meanwhile.
       this.db.run("INSERT INTO attachment_copies (upload_id, vm_id, vm_attachment_id) SELECT id, ?, ? FROM attachment_uploads WHERE id = ?", vmId, attachmentId, upload.id);
       return attachmentId;

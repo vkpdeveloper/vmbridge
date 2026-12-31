@@ -2054,11 +2054,9 @@ export class Rpc {
     progress("Finding a VM for this project");
 
     const routed = scheduled
-      ? await this.hub.scheduleTarget(tag, payload, signal).then((vmId) => ({ vmId, payload: this.hub.into(payload, vmId), claim: undefined }))
+      ? await this.hub.scheduleTarget(tag, payload, signal).then((vmId) => ({ vmId, payload: this.hub.into(payload, vmId), claim: undefined, unreserve: undefined }))
       : await this.hub.prepare(tag, payload, mutating && !intentional, progress, signal);
     const { vmId } = routed;
-    /** The thread that placement counts on its VM until T3 lists it. */
-    const reserved = tag === "orchestration.launchThread" ? str(routed.payload.threadId) : undefined;
     check();
 
     const canRead = () => tag !== "projects.readFile" || this.fence.canReadFile(client.access, payload, vmId);
@@ -2223,7 +2221,7 @@ export class Rpc {
         if (ok && tag === "orchestration.dispatchCommand" && payload.type === "message.dispatch") this.hub.messageAccepted(String(payload.threadId), sentAt);
         this.traffic.record({ kind: "rpc", operation: tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
         // T3 started none, so it takes no room from the next one. After a lost connection it may have.
-        if (reserved && !ok && backend.open) this.hub.settleLaunch(reserved);
+        if (!ok && backend.open) routed.unreserve?.();
         if (launching) this.hub.reportSetup(launching, ok ? "Workspace handed to T3" : "T3 could not start the thread.", ok ? "done" : "failed");
       };
       try {
@@ -2237,7 +2235,7 @@ export class Rpc {
       unsettled = first?.threadId;
     } catch (error) {
       if (!signal.aborted) release();
-      if (reserved) this.hub.settleLaunch(reserved);
+      routed.unreserve?.();
       throw error;
     } finally {
       signal.removeEventListener("abort", release);

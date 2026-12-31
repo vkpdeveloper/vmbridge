@@ -2187,15 +2187,18 @@ export class Hub extends EventEmitter<HubEvents> {
     const launching = tag === "orchestration.launchThread";
     // Known before placement, so placement can count it toward its VM's load.
     let threadId = launching ? (previous?.threadId ?? str(payload.threadId) ?? crypto.randomUUID()) : undefined;
+    /** Stops counting the thread toward its VM's load, if this request made it count. */
+    let unreserve: (() => void) | undefined;
     const reserve = (id: string, vmId: string) => {
       signal?.throwIfAborted();
       const launch = { vmId, at: Date.now() };
       this.launches.set(id, launch);
-      signal?.addEventListener("abort", () => {
+      unreserve = () => {
         if (this.launches.get(id) !== launch) return;
         this.launches.delete(id);
         this.busyNotices.delete(id);
-      }, { once: true });
+      };
+      signal?.addEventListener("abort", unreserve, { once: true });
     };
     // A thread asking for the checkout itself rather than a worktree of its own.
     const inCheckout = (payload.workspaceStrategy as Wire | undefined)?.type === "root";
@@ -2206,6 +2209,8 @@ export class Hub extends EventEmitter<HubEvents> {
       if (launching && !previous && !this.mayHold(project, vmId)) {
         throw new Error(`New threads${project ? ` of ${project.title}` : ""} cannot start on ${this.store.vm(vmId)?.name ?? "this VM"}. Start in a new worktree instead.`);
       }
+      // Sent again after a try that failed, which no longer counts.
+      if (previous && threadId && !this.launches.has(threadId)) reserve(threadId, vmId);
     }
     else if (homeMethods.has(tag)) vmId = this.homeVm() ?? (await this.fleet.any());
     else if (project && allocate) {
@@ -2285,7 +2290,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const owned = threadId ?? created;
     const claim = owned ? () => this.store.setThreadVm(owned, vmId) : undefined;
     if (!signal) claim?.();
-    return { vmId, payload: outgoing, claim };
+    return { vmId, payload: outgoing, claim, unreserve };
   }
 
   /** Counts a launch by the ID its thread got from T3 rather than the one it was placed with, or not at all when none started. */

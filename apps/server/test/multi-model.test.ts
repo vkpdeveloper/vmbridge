@@ -90,29 +90,27 @@ function setup() {
     expect((await hub.attachments.receive(value.relativeUrl.split("/").at(-1)!, body)).status).toBe(204);
     return { ...image, id: value.attachmentId };
   };
+  const launch = (model: string, attachments: Wire[] = []) => ({
+    commandId: crypto.randomUUID(),
+    creationSource: "web",
+    threadId: `${model}-${crypto.randomUUID()}`,
+    projectId: "p1",
+    title: "Add search",
+    generateTitle: true,
+    modelSelection: { instanceId: "codex", model },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
+    initialMessage: { messageId: crypto.randomUUID(), text: "Add search", attachments },
+  });
   /** What T3's web client sends for one prompt to several models (`useMultipleModelSend`): a launch for each, all at once. */
-  const send = (models: string[], attachments: Wire[] = []) =>
-    Promise.all(
-      models.map((model) =>
-        call("orchestration.launchThread", {
-          commandId: crypto.randomUUID(),
-          creationSource: "web",
-          threadId: `${model}-${crypto.randomUUID()}`,
-          projectId: "p1",
-          title: "Add search",
-          generateTitle: true,
-          modelSelection: { instanceId: "codex", model },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
-          initialMessage: { messageId: crypto.randomUUID(), text: "Add search", attachments },
-        }),
-      ),
-    );
+  const send = (models: string[], attachments?: Wire[]) => Promise.all(models.map((model) => call("orchestration.launchThread", launch(model, attachments))));
   /** The launches each VM got, by model, oldest VM first. */
   const placed = () => store.vms().map((vm) => launches.filter((launch) => launch.vm === vm.sandboxId).map(({ payload }) => (payload.modelSelection as Wire).model));
   const created = () => vms.events.filter((event) => event.startsWith("create")).length;
-  return { ...vms, store, settings, fleet, hub, call, upload, send, uploads, launches, faults, placed, created };
+  /** The threads placement counts on each VM. */
+  const counted = () => store.vms().map((vm) => fleet.load(vm).turns);
+  return { ...vms, store, settings, fleet, hub, call, upload, launch, send, counted, uploads, launches, faults, placed, created };
 }
 
 const outcomes = (exits: Wire[]) => exits.map((exit) => exit._tag);
@@ -152,6 +150,30 @@ describe("one prompt to several models", () => {
     expect(created()).toBe(0);
     expect(placed()).toEqual([expect.arrayContaining(models(3))]);
     expect(uploads.size).toBe(1);
+  });
+
+  test("a message that takes the attachment to another VM leaves it for the launches still to come", async () => {
+    const { call, upload, send, launches, placed } = setup();
+    const attachment = await upload();
+    await send(["first"], [attachment]);
+    await send(models(7));
+    const { threadId } = launches.find((launch) => launch.vm === "machine2")!.payload;
+    const message = { type: "message.dispatch", commandId: "m1", threadId, messageId: "m1", text: "Like this", attachments: [attachment] };
+    expect((await call("orchestration.dispatchCommand", message))._tag).toBe("Success");
+    expect(outcomes(await send(["last"], [attachment]))).toEqual(["Success"]);
+    expect(placed().map((on) => on.length)).toEqual([4, 4, 1]);
+  });
+
+  test("a launch sent again counts once on its VM, whichever of the two fails", async () => {
+    const { call, upload, launch, faults, counted } = setup();
+    const again = launch("model1", [await upload()]);
+    let tries = 0;
+    faults.upload = async () => ++tries > 1;
+    expect([(await call("orchestration.launchThread", again))._tag, counted()]).toEqual(["Failure", [0]]);
+    expect([(await call("orchestration.launchThread", again))._tag, counted()]).toEqual(["Success", [1]]);
+    // T3 has the thread but has not listed it yet.
+    faults.launch = () => "T3 is busy.";
+    expect([(await call("orchestration.launchThread", again))._tag, counted()]).toEqual(["Failure", [1]]);
   });
 
   test("a launch T3 refuses fails alone, and trying it again needs no other VM", async () => {
