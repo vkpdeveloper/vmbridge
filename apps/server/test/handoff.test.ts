@@ -154,6 +154,24 @@ test("native project migration confirms the imported worktree, retains the sourc
   expect(t.leases.size).toBe(0);
 });
 
+test("a thread whose message waits for a sign-in moves only once that message is sent", async () => {
+  const t = setup();
+  const antigravity = { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true, checkedAt: "2026-12-31T00:00:00.000Z" };
+  t.hub.mergeVmProviders("source", [{ ...antigravity, status: "warning", auth: { status: "unauthenticated" }, models: [] }]);
+  t.hub.holdCommand({ type: "message.dispatch", commandId: "held", threadId: "original", modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" } }, "antigravity", true);
+  for (const [tag, payload] of [["threads.moveWorkspace", move], ["threadHandoff.start", start]] as const) {
+    expect(JSON.stringify(await t.call(tag, payload))).toContain("still waiting to be sent");
+  }
+  expect(t.requests.some((row) => row.tag === "threadHandoff.start")).toBe(false);
+  expect(t.leases.size).toBe(0);
+
+  t.hub.mergeVmProviders("source", [{ ...antigravity, status: "ready", auth: { status: "authenticated" }, models: [{ slug: "gemini-4-neon" }] }]);
+  expect(await t.call("threads.moveWorkspace", move)).toMatchObject({ _tag: "Success" });
+  const tags = t.requests.map((row) => row.tag);
+  expect(tags.indexOf("orchestration.dispatchCommand")).toBeLessThan(tags.indexOf("threadHandoff.start"));
+  expect(tags.filter((tag) => tag === "orchestration.dispatchCommand")).toHaveLength(1);
+});
+
 test("interrupt during preflight cannot start a transfer, send a late reply or leak either lease", async () => {
   const t = setup();
   const waiting = Promise.withResolvers<unknown>();

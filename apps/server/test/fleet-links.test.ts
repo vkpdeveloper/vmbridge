@@ -246,6 +246,15 @@ test("a launch goes to the repository's VM once, and a message wakes a sleeping 
   expect(t.wakes).toEqual(["b", "c"]);
 });
 
+test("an agent's message does not overtake one that waits for the user to sign in", async () => {
+  const t = setup();
+  await t.start();
+  t.hub.mergeVmProviders("b", [{ instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true, status: "warning", auth: { status: "unauthenticated" }, models: [], checkedAt: at }]);
+  t.hub.holdCommand({ type: "message.dispatch", commandId: "held", threadId: "t-b", modelSelection: { instanceId: "antigravity", model: "m" } }, "antigravity", true);
+  expect((await t.call("a", "t3_thread_send", { threadId: "t-b", message: "x" })).value).toMatchObject({ code: "orchestration_error", message: expect.stringContaining("Nothing was sent.") });
+  expect(t.calls.filter((call) => call.tool === "t3_thread_send")).toEqual([]);
+});
+
 test("no call goes on to a machine the other VM is linked to", async () => {
   const t = setup();
   await t.start();

@@ -965,7 +965,8 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * Waits until a connected VM has been sent the commands VM Bridge holds for it, so a command sent after them reaches
-   * it after them, as it would reach T3 after them. Fails when a setting held for the thread a message goes to was
+   * it after them, as it would reach T3 after them. Those of a thread that waits for a sign-in or its launch stay held
+   * (see `waitsBehindHeld`). Fails when a setting held for the thread a message goes to was
    * refused, in this replay or an earlier one: T3 clients send those settings just before a message and stop when one
    * fails, so the message would otherwise run with the setting the user moved away from. Only that message fails.
    */
