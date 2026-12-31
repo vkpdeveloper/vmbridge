@@ -143,6 +143,17 @@ const published: Record<ProviderId, Published> = {
     snapshots: "No separate price. Free plan: 10 snapshots.",
     plans: "Every plan includes 200 vCPU hours and 400 GiB hours a month. Free stops at the allowance; Hobby is $50 a month.",
   },
+  house: {
+    source: "https://docs.house.dev/plans-and-billing",
+    asOf: "2026-12-30",
+    running: { perSize: { "2x4": 0.018, "4x8": 0.036, "8x16": 0.072, "16x32": 0.2 } },
+    asleep: 0,
+    storageGibMonth: null,
+    sleeping: "Free. A stopped VM keeps its disk. After 14 days asleep, waking it can take a few minutes.",
+    snapshots: "Not used. New VMs start sooner without one.",
+    plans: "2 free hours without a card. From $20 a month, all of it paid back as VM time. 8 vCPU machines from $100 a month, 16 vCPU from $250. 7 day trial with a card.",
+    caveat: "Each plan includes a number of creates and wakes a minute, hour and day. Past it, each one costs $0.03 to $0.07, which the estimate and the budget leave out.",
+  },
   instabox: {
     source: "https://instabox.sh/docs/pricing.md",
     asOf: "2026-12-24",

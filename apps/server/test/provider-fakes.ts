@@ -445,7 +445,55 @@ export function fakeDocker() {
   return { account, engine, open: (_key?: string, _latest?: () => Record<string, string>): Driver => providers.docker.open({ values: {} }) };
 }
 
-const routes = { bead: e2bRoute, daytona: daytonaRoute, e2b: e2bRoute, freestyle: freestyleRoute, railway: railwayRoute, superserve: superserveRoute };
+/** House's API. A VM's ID in `account.vms` is the driver's: its address, then when it was made. */
+const houseRoute: Route = (account, { method, url, headers, body }) => {
+  const sent = headers.get("authorization");
+  if (sent !== `Bearer ${account.key}`) return badKey(sent);
+  const problem = (status: number, code: string) => Response.json({ error: { code, message: `${code}.` } }, { status });
+  const path = url.pathname.replace(/^\/v1/, "");
+  // To the microsecond, without the zeros at the end, as House says it.
+  const house = (vm: FakeVm) => ({
+    id: vm.id.split("#")[0],
+    state: vm.awake ? "ready" : "stopped",
+    created_at: `${vm.createdAt.slice(0, -1)}12Z`,
+    purpose: vm.request.purpose,
+  });
+  // The key is a person's own, not an organization's.
+  if (path === "/connection") return { accounts: [{ id: "acct_1", name: "personal", org: false }] };
+  if (path === "/houses" && method === "POST") {
+    if (account.refuseCreate) return refuse(account.refuseCreate, "No VM for you.");
+    const vm = account.add(body);
+    account.vms.delete(vm.id);
+    vm.id = `${account.calls.length}-maple-st#${Date.parse(vm.createdAt)}120`;
+    account.vms.set(vm.id, vm);
+    return house(vm);
+  }
+  if (path === "/houses") return { houses: [...account.vms.values()].map(house), total: account.vms.size };
+  const [, saved] = /^\/snapshots\/([^/]+)$/.exec(path) ?? [];
+  if (saved) return method === "DELETE" && account.snapshots.delete(saved) ? {} : problem(404, "not_found");
+  const [, address, action] = /^\/houses\/([^/]+)(?:\/(\w+))?/.exec(path) ?? [];
+  const vm = [...account.vms.values()].find((entry) => entry.id.startsWith(`${address}#`));
+  if (!vm) return problem(404, "not_found");
+  if (url.searchParams.get("created_at") !== `${vm.createdAt.slice(0, -1)}120Z`) return problem(409, "house_replaced");
+  if (action === "snapshots") return { id: account.snapshot(), state: "ready" };
+  // The end of what a command wrote, which is all these commands say.
+  if (action === "files") return method === "GET" ? new Response("x 0\n") : {};
+  if (action === "commands") return { id: "cmd_1", state: "running" };
+  if (action === "stop") {
+    if (!vm.awake) return problem(409, "house_not_running");
+    vm.awake = false;
+  } else if (action === "resume") {
+    if (vm.awake) return problem(409, "house_not_stopped");
+    vm.awake = true;
+  } else if (method === "DELETE") account.vms.delete(vm.id);
+  else if (method === "PATCH") {
+    if (account.setupFails) return problem(400, "invalid_purpose");
+    Object.assign(vm.request, body);
+  }
+  return house(vm);
+};
+
+const routes = { bead: e2bRoute, daytona: daytonaRoute, e2b: e2bRoute, freestyle: freestyleRoute, house: houseRoute, railway: railwayRoute, superserve: superserveRoute };
 export type FakedProvider = keyof typeof routes | "docker";
 
 /** Points the global fetch at a new, empty account of this provider, until `restoreProviders`. */

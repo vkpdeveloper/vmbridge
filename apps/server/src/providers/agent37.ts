@@ -82,7 +82,7 @@ export const agent37Provider: ProviderDefinition = {
   open(config) {
     required(config, "apiKey", "Agent37 API key");
     // A VM keeps the driver it was opened with, so VMs already awake read the key saved now (as Boat does, see
-    // `boatCredentials`): they use a new key, and stop once it is removed.
+    // `signInOrKey`): they use a new key, and stop once it is removed.
     const saved = () => (config.latest?.() ?? config.values).apiKey ?? "";
     const region = regions.find((entry) => entry.value === config.values.region)?.value;
     const adapter = (machine: { type?: "vm"; template?: string }) =>

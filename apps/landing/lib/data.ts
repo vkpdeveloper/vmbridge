@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk" | "aws";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "house" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk" | "aws";
 
 export interface Provider {
   id: ProviderId;
@@ -88,6 +88,22 @@ export const providers: Provider[] = [
     idleMinutes: 30,
     reach: "Preview host with a cookie",
     safetyNet: "Stops 12 h after start",
+  },
+  {
+    id: "house",
+    name: "House",
+    logo: "/providers/house.svg",
+    tile: "#fff",
+    inset: "18%",
+    color: "#ff299e",
+    sleep: "Stop, disk kept",
+    wake: "Resume",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 4 GB",
+    idleMinutes: 30,
+    reach: "Private link with a token header",
+    safetyNet: "Stops after 30 min idle",
+    measured: { ready: "28 to 55 s", wakeSeconds: [18, 25], browseMs: 198 },
   },
   {
     id: "boxd",
@@ -454,7 +470,7 @@ export const faq = [
   {
     question: "How do sleep and wake work?",
     answer:
-      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default (30 on Boat, microsandbox and Vast.ai), with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
+      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default (30 on Boat, House, microsandbox and Vast.ai), with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
   },
   {
     question: "Where are my data and keys stored?",

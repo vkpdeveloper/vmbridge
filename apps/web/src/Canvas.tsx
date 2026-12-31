@@ -1036,12 +1036,14 @@ export function VmDetails({
   const title = vmTitle(vm, overview.projects);
   const sleep = sleepAction(vm);
   const start = startAction(vm);
+  // A House ID is its address, as House shows it, then when it was made.
+  const sandboxId = vm.provider === "house" ? vm.sandboxId?.split("#")[0] : vm.sandboxId;
   const sandbox = vm.providerPage ? (
     <a href={vm.providerPage} target="_blank" rel="noreferrer" className="underline underline-offset-3 hover:text-primary">
-      {vm.sandboxId}
+      {sandboxId}
     </a>
   ) : (
-    vm.sandboxId
+    sandboxId
   );
   const onDemand = onDemandPrice(vm.cost);
   const rows: [string, ReactNode][] = [

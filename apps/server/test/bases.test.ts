@@ -502,6 +502,67 @@ describe("setting up a provider", () => {
     expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
   });
 
+  test.each([["on record", 0], ["still being created", 50]])("stopping a provider's builds deletes a build VM %s, and none starts there while it is disconnected", async (_, createMs) => {
+    const { fleet, store, driver, events } = setup();
+    const { create } = driver;
+    const creating = Promise.withResolvers<void>();
+    driver.create = async (input) => {
+      creating.resolve();
+      await Bun.sleep(createMs);
+      return create(input);
+    };
+    driver.snapshot = () => new Promise<string>(() => {});
+    fleet.prepareBase("boxd");
+    await creating.promise;
+    if (!createMs) await until(() => Boolean(store.base("boxd", "2x8")?.builder));
+
+    fleet.leaving.add("boxd");
+    expect(await fleet.bases.stop("boxd")).toBe(0);
+    expect(events).toEqual(["create sb1", "destroy sb1"]);
+    expect(store.builders()).toEqual([]);
+    fleet.prepareBase("boxd", true);
+    await fleet.bases.settled();
+    expect(events).toHaveLength(2);
+  });
+
+  test("stopping a provider's builds counts the build VMs that can still be there", async () => {
+    const refused = setup();
+    refused.driver.snapshot = () => new Promise<string>(() => {});
+    refused.driver.destroy = async () => Promise.reject(new Error("Provider is down."));
+    refused.fleet.prepareBase("boxd");
+    await until(() => refused.store.builders("boxd").length === 1);
+    expect(await refused.fleet.bases.stop("boxd")).toBe(1);
+
+    const late = setup();
+    const { create } = late.driver;
+    const begun = Promise.withResolvers<void>();
+    late.driver.create = async (input) => {
+      begun.resolve();
+      await Bun.sleep(50);
+      return create(input);
+    };
+    const { destroy } = late.driver;
+    late.driver.destroy = async () => Promise.reject(new Error("Provider is down."));
+    late.fleet.prepareBase("boxd");
+    await begun.promise;
+    expect(await late.fleet.bases.stop("boxd")).toBe(1);
+    // Kept on record, so a later try deletes it.
+    late.driver.destroy = destroy;
+    await late.fleet.bases.reap("boxd");
+    expect(late.events).toEqual(["create sb1", "destroy sb1"]);
+    expect(late.store.builders()).toEqual([]);
+
+    const slow = setup();
+    const creating = Promise.withResolvers<void>();
+    slow.driver.create = () => {
+      creating.resolve();
+      return new Promise<Box>(() => {});
+    };
+    slow.fleet.prepareBase("boxd");
+    await creating.promise;
+    expect(await slow.fleet.bases.stop("boxd", 20)).toBe(1);
+  });
+
   test("removing a provider does not wait for a build that was given up", async () => {
     const { fleet, store, settings, driver } = setup();
     driver.snapshot = () => new Promise<string>(() => {});

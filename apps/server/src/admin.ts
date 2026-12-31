@@ -20,7 +20,13 @@ import {
   type VmInfo,
   type VmSize,
   type OpenCodeConnection,
-  type BoatOutcome,
+  hasSignIn,
+  type ProviderDisconnect,
+  type ProviderRemoval,
+  type SignInOutcome,
+  type SignInProviderId,
+  signInIds,
+  signInProviders,
   type AccessAction,
   type AccessReport,
   type DeviceAccess,
@@ -49,7 +55,7 @@ import { newToken } from "./auth/tokens.ts";
 import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { putAway, str, threadActivity, type Wire } from "./gateway/types.ts";
-import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
+import { SignInError, type SignIns } from "./providers/oauth-sign-in.ts";
 import { defaultIdleMinutes, defaultInstaboxTemplate, hasSize, isProvider, machineLabel, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import type { Notifications } from "./notifications.ts";
 import { envVars, machineName, repoEnvVars, saveEnvVars, saveRepoEnvVars, type Secrets, type Settings } from "./settings.ts";
@@ -63,6 +69,7 @@ import type { Updates } from "./updates.ts";
 import { hoursElsewhere, type Usage } from "./usage.ts";
 import { asleepDiskOnly, priceIs, pricedSizes } from "./pricing.ts";
 import { usualWake } from "./wake-times.ts";
+import { sleep } from "./runtime.ts";
 import { spotRisk, spotRiskWindowMs } from "./spot-risk.ts";
 import type { Budget } from "./budget.ts";
 import { heldBy } from "./given.ts";
@@ -111,7 +118,7 @@ export interface AdminDeps {
   secrets: Secrets;
   store: Store;
   fleet: Fleet;
-  boat: BoatSignIn;
+  signIns: SignIns;
   hub: Hub;
   moves: Moves;
   traffic: Traffic;
@@ -212,6 +219,9 @@ export class Admin {
   /** Event streams of the menu bar app on this machine that take care of notices: it shows them, or the user turned them off there. */
   private notifiers = 0;
 
+  /** Each provider's latest disconnect, for the next one to wait for. */
+  private readonly disconnecting = new Map<SignInProviderId, Promise<unknown>>();
+
   constructor(private readonly deps: AdminDeps) {}
 
   /** The menu bar app takes care of notices on this machine, so VM Bridge must not show them. */
@@ -250,9 +260,10 @@ export class Admin {
         if (!cookie) return json({ error: "This setup link does not work. Open the link printed in the terminal where VM Bridge is running." }, 401);
         return withCookie(cookie);
       }
-      // Before the session check: Boat's page sends the browser here from another site, which never brings the
-      // dashboard's SameSite=Strict cookie. The sign-in's state is what proves the person started it (see BoatSignIn).
-      if (path === "/providers/boat/callback" && request.method === "GET") return await this.boatCallback(request, address);
+      // Before the session check: a provider's page sends the browser here from another site, which never brings the
+      // dashboard's SameSite=Strict cookie. The sign-in's state is what proves the person started it (see OAuthSignIn).
+      const signIn = signInIds.find((id) => path === `/providers/${id}/callback`);
+      if (signIn && request.method === "GET") return await this.signInCallback(signIn, request, address);
       if (path === "/mcp/callback" && request.method === "GET") return await this.mcpCallback(request, address);
       if (!auth.authenticated(request)) return json({ error: "Log in first." }, 401);
       return await this.route(request, path, origin);
@@ -535,22 +546,22 @@ export class Admin {
         await this.addProvider(id);
         return json(this.providerInfo(id));
       }
-      if (id === "boat" && action === "connect" && method === "POST") {
+      if (hasSignIn(id) && action === "connect" && method === "POST") {
         const back = (await body(request)).back;
         // Checked after the URL parser has resolved it, as the redirect back will be: `/dashboard/..//x` is `//x`.
         const resolved = typeof back === "string" ? new URL(back, "http://bridge") : null;
         if (!resolved || resolved.origin !== "http://bridge" || !/^\/dashboard(\/|$)/.test(resolved.pathname)) {
           throw new BadRequest("Say which dashboard page to come back to.");
         }
-        // The address the browser uses, which sameOrigin checked against the host. Boat's page sends it back there.
+        // The address the browser uses, which sameOrigin checked against the host. The provider's page sends it back there.
         const origin = request.headers.get("origin") ?? new URL(request.url).origin;
-        return json({ url: await this.deps.boat.start(origin, `${resolved.pathname}${resolved.search}`) });
+        return json({ url: await this.deps.signIns[id].start(origin, `${resolved.pathname}${resolved.search}`) });
       }
-      if (id === "boat" && action === "disconnect" && method === "POST") {
-        const revoked = await this.deps.boat.disconnect();
-        note("secret-removed", "Boat sign-in");
+      if (hasSignIn(id) && action === "disconnect" && method === "POST") {
+        const left = await this.disconnect(id);
+        note("secret-removed", `${signInProviders[id]} sign-in`);
         this.signInChanged(id);
-        return json({ provider: this.providerInfo(id), revoked });
+        return json({ provider: this.providerInfo(id), ...left } satisfies ProviderDisconnect);
       }
       if (action === "setup" && method === "POST") {
         if (!settings.get("providers").includes(id)) throw new BadRequest(`Add ${definition.label} first.`);
@@ -568,18 +579,20 @@ export class Admin {
         const remaining = settings.get("providers").filter((entry) => entry !== id);
         settings.set("providers", remaining);
         // Its base snapshots are billed until deleted, so a failure stays on the provider in Accounts.
-        void fleet.bases.drop(id).catch((error) =>
+        const dropped = fleet.bases.drop(id).catch((error) =>
           this.deps.traffic.record({ kind: "provider", operation: "remove provider", provider: id, status: "error", reason: message(error) }),
         );
         if (settings.get("defaultProvider") === id) settings.set("defaultProvider", remaining[0] ?? null);
-        // A removed provider's sign-in is not kept alive on Boat by the daily refresh.
-        if (id === "boat" && this.deps.boat.status().connected) {
-          await this.deps.boat.disconnect();
-          note("secret-removed", "Boat sign-in");
+        let stillAwake = 0;
+        // A removed provider's sign-in is not kept alive there by the daily refresh.
+        if (hasSignIn(id) && this.deps.signIns[id].connected()) {
+          // Deleting them needs the sign-in. One still being built takes about a minute, and nobody waits longer for it.
+          ({ stillAwake } = await this.disconnect(id, () => Promise.race([dropped, sleep(60_000)])));
+          note("secret-removed", `${signInProviders[id]} sign-in`);
           this.signInChanged(id);
         }
         this.providersChanged();
-        return json(this.providerInfo(id));
+        return json({ provider: this.providerInfo(id), stillAwake } satisfies ProviderRemoval);
       }
     }
 
@@ -1180,8 +1193,7 @@ export class Admin {
       .map((field) => field.key);
     const all = providerValues(settings, secrets, id);
     const { sizes, defaultSize } = this.deps.fleet.machineSizes(id);
-    // Boat is the only provider with a sign-in.
-    const signIn = definition.signIn ? this.deps.boat.status() : null;
+    const signIn = hasSignIn(id) ? { ...this.deps.signIns[id].status(), sleeps: this.sleptByDisconnect(id).length } : null;
     return {
       id,
       label: definition.label,
@@ -1220,6 +1232,53 @@ export class Admin {
     this.providersChanged();
   }
 
+  /**
+   * The VMs that could run on, billed, with nothing to stop them once this provider's sign-in is gone, also those still
+   * being created. Also with a key saved, as the key can be another account's. It wakes them again if it is not.
+   */
+  private leftByDisconnect(id: SignInProviderId) {
+    const { store, signIns } = this.deps;
+    if (!providers[id].sleepOnDisconnect || !signIns[id].connected()) return [];
+    return store.vms().filter((vm) => vm.provider === id && (vm.sandboxId ? vm.state !== "gone" : vm.state === "provisioning"));
+  }
+
+  private sleptByDisconnect(id: SignInProviderId) {
+    return this.leftByDisconnect(id).filter((vm) => vm.state !== "sleeping");
+  }
+
+  /** Puts them to sleep. One that fails does not hold up the disconnect. Returns how many failed. */
+  private async sleepBeforeDisconnect(id: SignInProviderId): Promise<number> {
+    const { fleet, hub } = this.deps;
+    // One marked asleep can still be on its way there, which needs the sign-in. The fleet waits for that, and does nothing
+    // to one that is there. It also waits for one still being created.
+    const slept = await Promise.allSettled(this.leftByDisconnect(id).map((vm) => (vm.state === "sleeping" ? fleet.sleep(vm.id) : hub.sleepNow(vm.id))));
+    return slept.filter((result) => result.status === "rejected").length;
+  }
+
+  /** Gives up a provider's sign-in. One at a time, as a second one would take the sign-in the first still needs. */
+  private disconnect(id: SignInProviderId, before?: () => Promise<unknown>) {
+    const turn = (this.disconnecting.get(id) ?? Promise.resolve()).then(() => this.signOut(id, before));
+    this.disconnecting.set(id, turn.catch(() => {}));
+    return turn;
+  }
+
+  /**
+   * Gives up the sign-in once the provider's VMs are asleep, those building a base snapshot are deleted and `before` is
+   * done. Nothing starts there meanwhile.
+   */
+  private async signOut(id: SignInProviderId, before?: () => Promise<unknown>) {
+    const { fleet, signIns } = this.deps;
+    const stops = providers[id].sleepOnDisconnect === true && signIns[id].connected();
+    if (stops) fleet.leaving.add(id);
+    try {
+      const [awake, building] = await Promise.all([this.sleepBeforeDisconnect(id), stops ? fleet.bases.stop(id) : 0]);
+      await before?.();
+      return { revoked: await signIns[id].disconnect(), stillAwake: awake + building };
+    } finally {
+      fleet.leaving.delete(id);
+    }
+  }
+
   /** A new connection, like a new key, tries a failed setup again and rechecks the provider. */
   private signInChanged(id: ProviderId) {
     const { fleet, settings } = this.deps;
@@ -1230,7 +1289,7 @@ export class Admin {
     this.providersChanged();
   }
 
-  /** The browser comes back here from an MCP server's sign-in: from another site, as from Boat's, so without the cookie. */
+  /** The browser comes back here from an MCP server's sign-in: from another site, as from a provider's, so without the cookie. */
   private async mcpCallback(request: Request, address: string): Promise<Response> {
     const { outcome, name } = await this.deps.mcp.finishSignIn(new URL(request.url).searchParams);
     if (outcome === "connected") recordAccess(this.deps.store.db, "secret-changed", { device: browserName(request), address }, `MCP server ${name}`);
@@ -1240,37 +1299,38 @@ export class Admin {
   }
 
   /**
-   * Where Boat's page sends the browser after the person chose (through VM Bridge's website, see BoatSignIn). Goes
-   * back to the dashboard page the connect started on, adding Boat when it is not added yet, with `boat=` and how it
-   * ended. Details go to the traffic log, not the address.
+   * Where the provider's page sends the browser after the person chose (through VM Bridge's website, see OAuthSignIn).
+   * Goes back to the dashboard page the connect started on, adding the provider when it is not added yet, with its ID and
+   * how it ended, such as `boat=connected`. Details go to the traffic log, not the address.
    */
-  private async boatCallback(request: Request, address: string): Promise<Response> {
-    const go = (back: string, outcome: BoatOutcome) => {
+  private async signInCallback(id: SignInProviderId, request: Request, address: string): Promise<Response> {
+    const label = signInProviders[id];
+    const go = (back: string, outcome: SignInOutcome) => {
       const url = new URL(back, "http://bridge");
-      url.searchParams.set("boat", outcome);
+      url.searchParams.set(id, outcome);
       return new Response(null, { status: 303, headers: { location: `${url.pathname}${url.search}`, "referrer-policy": "no-referrer", "cache-control": "no-store" } });
     };
     let back: string;
     try {
-      back = await this.deps.boat.finish(new URL(request.url).searchParams);
+      back = await this.deps.signIns[id].finish(new URL(request.url).searchParams);
     } catch (error) {
-      if (error instanceof BoatSignInError && error.unmatched) {
-        // Anyone can send these, and they change nothing, so they never flag Boat in the dashboard.
-        this.deps.traffic.refused({ path: "Boat sign-in callback", reason: error.message });
+      if (error instanceof SignInError && error.unmatched) {
+        // Anyone can send these, and they change nothing, so they never flag the provider in the dashboard.
+        this.deps.traffic.refused({ path: `${label} sign-in callback`, reason: error.message });
         return go("/dashboard?view=accounts&tab=provider", error.outcome);
       }
-      this.deps.traffic.record({ kind: "provider", operation: "connect Boat", provider: "boat", status: "error", reason: message(error) });
-      return go("/dashboard?view=accounts&tab=provider", error instanceof BoatSignInError ? error.outcome : "failed");
+      this.deps.traffic.record({ kind: "provider", operation: `connect ${label}`, provider: id, status: "error", reason: message(error) });
+      return go("/dashboard?view=accounts&tab=provider", error instanceof SignInError ? error.outcome : "failed");
     }
-    // Puts right an earlier failed connect, which would otherwise flag Boat for a day.
-    this.deps.traffic.record({ kind: "provider", operation: "connect Boat", provider: "boat", status: "ok" });
-    recordAccess(this.deps.store.db, "secret-changed", { device: browserName(request), address }, "Boat sign-in");
-    this.signInChanged("boat");
-    if (!this.deps.settings.get("providers").includes("boat")) {
+    // Puts right an earlier failed connect, which would otherwise flag the provider for a day.
+    this.deps.traffic.record({ kind: "provider", operation: `connect ${label}`, provider: id, status: "ok" });
+    recordAccess(this.deps.store.db, "secret-changed", { device: browserName(request), address }, `${label} sign-in`);
+    this.signInChanged(id);
+    if (!this.deps.settings.get("providers").includes(id)) {
       try {
-        await this.addProvider("boat");
+        await this.addProvider(id);
       } catch (error) {
-        this.deps.traffic.record({ kind: "provider", operation: "add provider", provider: "boat", status: "error", reason: message(error) });
+        this.deps.traffic.record({ kind: "provider", operation: "add provider", provider: id, status: "error", reason: message(error) });
         return go(back, "not-added");
       }
     }

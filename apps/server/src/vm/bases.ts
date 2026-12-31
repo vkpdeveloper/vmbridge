@@ -184,6 +184,25 @@ export class Bases {
     }
   }
 
+  /**
+   * Stops a provider's builds and deletes their VMs, before its sign-in goes and nothing can. Returns how many of those
+   * VMs can still be there.
+   */
+  async stop(provider: ProviderId, waitMs = 60_000) {
+    const keys = () => this.store.builders(provider).map(({ size, repo }) => baseKey(provider, size, repo));
+    const builds = [...this.building].filter(([key]) => key.startsWith(`${provider}:`));
+    for (const [key, { abort }] of builds) {
+      abort.abort();
+      this.building.delete(key);
+    }
+    if (builds.length) this.changed();
+    // One whose VM is not on record yet deletes it itself, once the provider's create returns.
+    const known = new Set(keys());
+    const creating = builds.filter(([key]) => !known.has(key));
+    const [ended] = await Promise.all([Promise.all(creating.map(([, { done }]) => this.intime(done, waitMs))), this.reap(provider)]);
+    return new Set([...keys(), ...creating.filter((_, index) => !ended[index]).map(([key]) => key)]).size;
+  }
+
   /** Deletes every base snapshot of a provider that is no longer added. Builds still running finish first. */
   async drop(provider: ProviderId) {
     await Promise.allSettled([...this.building].filter(([key]) => key.startsWith(`${provider}:`)).map(([, build]) => build.done));
@@ -262,11 +281,11 @@ export class Bases {
     return this.intime(this.remove(provider, size, builder, repo));
   }
 
-  /** Whether some work succeeds within `removeWaitMs`. It goes on after that. */
-  private async intime(work: Promise<void>) {
+  /** Whether some work succeeds within `waitMs`. It goes on after that. */
+  private async intime(work: Promise<void>, waitMs = this.removeWaitMs) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), this.removeWaitMs);
+      timer = setTimeout(() => resolve(false), waitMs);
     });
     try {
       return await Promise.race([work.then(() => true, () => false), late]);
@@ -314,7 +333,7 @@ export class Bases {
       .then(
         (built) => {
           this.failures.delete(key);
-          console.log(built ? `[base ${key}] ready in ${took()}` : `[base ${key}] build skipped: provider removed`);
+          console.log(built ? `[base ${key}] ready in ${took()}` : `[base ${key}] build skipped: provider removed or disconnecting`);
         },
         (error) => {
           // Given up already, and a newer build may run under the same key.
@@ -392,7 +411,9 @@ export class Bases {
           })
         : await driver.create(input);
       if (signal.aborted) {
-        await driver.destroy(box.id).catch((error) => this.record(provider, "delete base snapshot VM", "error", undefined, error));
+        // On record until deleted, so a failed delete is tried again. A newer build may have its own VM there by now.
+        if (!this.store.base(provider, size, repo)?.builder) this.store.saveBase(provider, size, { builder: box.id }, repo);
+        await this.remove(provider, size, box.id, repo).catch(() => {});
         signal.throwIfAborted();
       }
       this.store.saveBase(provider, size, { builder: box.id }, repo);

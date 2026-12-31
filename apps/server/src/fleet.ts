@@ -489,7 +489,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Reads a workflow of a GitHub repository from its default branch, null when it is not there. The bridge sets it. */
   readWorkflow?: (repo: string, path: string) => Promise<string | null>;
 
+  /** Providers whose sign-in is being given up. A VM that started there now would run on with nothing to stop it. */
+  readonly leaving = new Set<ProviderId>();
+
   private refuse(provider: ProviderId) {
+    if (this.leaving.has(provider)) throw new Error(`${providers[provider].label} is being disconnected.`);
     const reason = this.refusal(provider);
     if (reason) throw new BudgetReached(reason);
   }
@@ -511,7 +515,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       (provider) => this.driver(provider),
       traffic,
       () => this.labels(),
-      (provider) => this.settings.get("providers").includes(provider),
+      (provider) => !this.leaving.has(provider) && this.settings.get("providers").includes(provider),
       (repository) => this.githubToken(repository),
       () => this.emit("changed"),
     );

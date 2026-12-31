@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { dashboardKey, databasePath, start } from "../src/index.ts";
-import { boat, boatCredentials, boatProvider } from "../src/providers/boat.ts";
-import { BoatSignIn, boatClientId } from "../src/providers/boat-sign-in.ts";
+import { boat, boatProvider } from "../src/providers/boat.ts";
+import { boatApp } from "../src/providers/boat-sign-in.ts";
+import { OAuthSignIn, signInOrKey } from "../src/providers/oauth-sign-in.ts";
 import type { Credentials } from "../src/providers/types.ts";
 import { GET as relay } from "../../landing/app/boat/callback/route.ts";
 
@@ -26,7 +27,7 @@ const form = (init: RequestInit) => new URLSearchParams(String(init.body));
 /** Starts a connect and finishes it the way Boat's page would come back. */
 async function connected(fetcher: (url: string, init: RequestInit) => Promise<Response>) {
   const secrets = memorySecrets();
-  const signIn = new BoatSignIn(secrets, fetcher);
+  const signIn = new OAuthSignIn(boatApp, secrets, fetcher);
   const authorize = new URL(await signIn.start("https://bridge.example.ts.net", "/dashboard?view=accounts"));
   await signIn.finish(new URLSearchParams({ code: "code_1", state: authorize.searchParams.get("state")!, iss: "https://boat.dev" }));
   return { secrets, signIn, authorize };
@@ -48,7 +49,7 @@ describe("Boat sign-in", () => {
     });
 
     const params = authorize.searchParams;
-    expect(params.get("client_id")).toBe(boatClientId);
+    expect(params.get("client_id")).toBe(boatApp.clientId);
     expect(params.get("code_challenge_method")).toBe("S256");
     // No environments (whose secrets come with them). Full delete, so VMs an API key made stay deletable.
     const scope = params.get("scope")!.split(" ");
@@ -69,7 +70,7 @@ describe("Boat sign-in", () => {
 
   test("a callback with another state connects nothing, and a state works only once", async () => {
     const secrets = memorySecrets();
-    const signIn = new BoatSignIn(secrets, async () => json(tokens(1)));
+    const signIn = new OAuthSignIn(boatApp, secrets, async () => json(tokens(1)));
     const state = new URL(await signIn.start("https://bridge.example", "/dashboard")).searchParams.get("state")!;
 
     await expect(signIn.finish(new URLSearchParams({ code: "c", state: `${state}x` }))).rejects.toThrow("not for this VM Bridge");
@@ -291,8 +292,8 @@ describe("Boat credentials", () => {
   test("a VM opened while connected uses a key saved after a disconnect, and a replaced key, without reopening", async () => {
     let connected = true;
     const saved: Record<string, string> = {};
-    const signIn = { connected: () => connected, token: async () => "boat_access_1", refresh: async () => {}, secretValues: () => ["boat_access_1"] };
-    const credentials = boatCredentials({ values: {}, signIn, latest: () => saved });
+    const signIn = { connected: () => connected, token: async () => "boat_access_1", refresh: async () => {}, accountId: () => null, secretValues: () => ["boat_access_1"] };
+    const credentials = signInOrKey("boat", { values: {}, signIn, latest: () => saved });
     expect(await credentials.token()).toBe("boat_access_1");
 
     connected = false;
@@ -313,7 +314,7 @@ describe("Boat delete", () => {
       return json({ error: { code: "api_key_action_forbidden", message: "Missing sandbox.delete" } }, 403);
     }) as typeof fetch;
     try {
-      const signIn = { connected: () => true, token: async () => "boat_access_1", refresh: async () => {}, secretValues: () => ["boat_access_1"] };
+      const signIn = { connected: () => true, token: async () => "boat_access_1", refresh: async () => {}, accountId: () => null, secretValues: () => ["boat_access_1"] };
       const driver = boatProvider.open({ values: {}, signIn });
       await expect(driver.destroy("bx_made_by_key")).rejects.toThrow("Disconnect Boat in Accounts, connect it again, then delete.");
       expect(deletes).toContain("DELETE /api/v1/sandboxes/bx_made_by_key");

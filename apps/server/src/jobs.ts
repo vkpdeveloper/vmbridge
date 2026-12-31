@@ -1,5 +1,6 @@
+import { signInIds, signInProviders } from "@vmbridge/contracts";
 import type { Budget } from "./budget.ts";
-import type { BoatSignIn } from "./providers/boat-sign-in.ts";
+import type { SignIns } from "./providers/oauth-sign-in.ts";
 import { watchRunningMs, type Fleet } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
 import type { LinkedTasks } from "./gateway/linked-tasks.ts";
@@ -18,8 +19,8 @@ export interface Job {
 }
 
 /** VM Bridge's periodic work. Each run handles its own failures. */
-export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; waitingAgents: WaitingAgents; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; facts: VmFacts; traffic: Traffic }): Job[] {
-  const { hub, linkedTasks, waitingAgents, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic } = deps;
+export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; waitingAgents: WaitingAgents; fleet: Fleet; signIns: SignIns; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; facts: VmFacts; traffic: Traffic }): Job[] {
+  const { hub, linkedTasks, waitingAgents, fleet, signIns, stats, openCodeSessions, usage, budget, facts, traffic } = deps;
   let budgetLevel = budget.status().level;
   return [
     {
@@ -79,14 +80,14 @@ export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; waitingAg
     { name: "T3 update check", everyMs: 60 * 60_000, run: () => fleet.checkT3() },
     { name: "model list check", everyMs: 60 * 60_000, run: () => hub.checkModels() },
     // Hourly, so a restart never pushes it far past a day. It refreshes only a connection left unused for a day.
-    {
-      name: "Boat sign-in refresh",
+    ...signInIds.map((id) => ({
+      name: `${signInProviders[id]} sign-in refresh`,
       everyMs: 60 * 60_000,
       run: () =>
-        boat.keepFresh().catch((error) => {
-          traffic.record({ kind: "system", operation: "Boat sign-in refresh", status: "error", reason: error instanceof Error ? error.message : String(error) });
+        signIns[id].keepFresh().catch((error) => {
+          traffic.record({ kind: "system", operation: `${signInProviders[id]} sign-in refresh`, status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
-    },
+    })),
     // Often enough for the dashboard's high memory warning; opening a VM's details reads it right away.
     {
       name: "VM stats",

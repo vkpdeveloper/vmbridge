@@ -62,7 +62,7 @@ Object, so nothing has to be set up again.
   open, and starts, sleeps and wakes VMs.
 - **Alarms**: every 15 seconds an alarm runs the VM Bridge jobs that are due: putting idle VMs to
   sleep and reading OpenCode sessions (every 15 seconds), VM memory and disk (every 30 seconds),
-  usage and the budget (every minute), and Codex and Boat sign-ins (every hour). Alarms survive
+  usage and the budget (every minute), and Codex, Boat and House sign-ins (every hour). Alarms survive
   restarts, so the jobs keep running when nobody is connected.
 - **Static Assets**: the dashboard's files, served by Cloudflare without running the Worker, with
   the same security headers as the dashboard on Bun.

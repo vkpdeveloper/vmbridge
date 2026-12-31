@@ -280,8 +280,13 @@ export interface ProviderDefinition {
   page?(sandboxId: string, options: Record<string, string>): string;
   /** Hidden in Accounts unless enabled when VM Bridge starts (see `providerEnabled`) or already added. */
   experimental?: boolean;
-  /** It can be connected by signing in, instead of its key field (Boat, see boat-sign-in.ts). */
+  /** It can be connected by signing in, instead of its key field (Boat, House, see oauth-sign-in.ts). */
   signIn?: boolean;
+  /**
+   * Disconnecting its sign-in, with no key saved, puts its awake VMs to sleep first. Set where VM Bridge's connection to a
+   * VM keeps it awake (House): after a disconnect nothing could stop it, and the user would keep paying.
+   */
+  sleepOnDisconnect?: boolean;
   open(config: ProviderConfig): Driver;
 }
 
@@ -297,7 +302,7 @@ export interface ProviderConfig {
 }
 
 /** A sign-in that can be connected and disconnected while drivers and their VMs stay open. */
-export interface SignIn extends Credentials {
+export interface SignIn extends AccountCredentials {
   connected(): boolean;
 }
 
@@ -309,6 +314,12 @@ export interface Credentials {
   refresh(): Promise<void>;
   /** Values errors must never show. */
   secretValues(): string[];
+}
+
+/** Credentials that may reach several of a person's accounts. */
+export interface AccountCredentials extends Credentials {
+  /** The account to name in each request. Null: the token says enough. */
+  accountId(): string | null;
 }
 
 export function required(config: ProviderConfig, key: string, label: string): string {

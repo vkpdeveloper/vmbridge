@@ -279,7 +279,7 @@ bun run compile        # dist/vmbridge
               />
               <p>
                 Under <strong>Settings</strong>, <strong>VMs</strong> you choose the size for new VMs (by default each provider&apos;s own default,
-                listed under Providers below), how many idle minutes before its VMs sleep (5 by default, 30 on Boat, microsandbox and Vast.ai), and the T3 version to install on VMs. Left
+                listed under Providers below), how many idle minutes before its VMs sleep (5 by default, 30 on Boat, House, microsandbox and Vast.ai), and the T3 version to install on VMs. Left
                 empty, VMs take each T3 release once it is 3 days old: VM Bridge checks every hour and rebuilds its base snapshots, while new VMs keep
                 starting from the previous ones. A version you enter does not wait 3 days, such as one with an urgent fix. Clear it later and VMs stay
                 on it until a newer release is 3 days old. A VM updates T3 just before it sleeps, so you never wait for it. When a new model needs a
@@ -635,6 +635,10 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     <strong>Boat</strong> VMs start in the Boat environment you choose.
                   </>,
                   <>
+                    <strong>House</strong> connects with one click. Leave "Only the ones it starts" picked on its page, and VM Bridge cannot see your
+                    other houses. Disconnecting puts its VMs to sleep first. House also stops a VM that nothing has used for 30 minutes, even while VM Bridge is off.
+                  </>,
+                  <>
                     <strong>boxd</strong> wakes a sleeping VM on any request to it, so VM Bridge closes its connection before it puts one to sleep.
                   </>,
                   <>
@@ -688,7 +692,7 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     nothing else. It does not run on Cloudflare Workers.
                   </>,
                   <>
-                    <strong>Superserve</strong> has one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
+                    <strong>Superserve</strong> has one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong>, <strong>House</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
                   </>,
                 ]}
               />
@@ -1035,7 +1039,7 @@ npm install -g --prefix ~/.local vercel`}</Block>
                   ["An agent shows as signed out on a VM", "Add its sign-in under Accounts, or in your provider's dashboard if it supplies them."],
                   ["The pairing link does not work", "Links work once and expire after 15 minutes. Create a new one."],
                   ["The T3 server on a VM did not answer", "The VM may be busy or the provider slow. Check the VM on the dashboard, then retry."],
-                  ["Waking takes longer than usual", "Stopped VMs (Daytona, Boat, Vast.ai) start T3 cold, which adds a few seconds over a paused VM."],
+                  ["Waking takes longer than usual", "Stopped VMs (Daytona, Boat, House, Vast.ai) start T3 cold, which adds a few seconds over a paused VM."],
                   ["You forgot the dashboard password", <>Run <Code key="k">vmbridge password</Code> on the machine to set a new one.</>],
                 ]}
               />

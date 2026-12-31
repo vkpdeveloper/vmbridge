@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { LinkSquare02Icon, Settings01Icon } from "@hugeicons/core-free-icons";
-import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type KeySetup, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderLimit, type ProviderListing, raisedLimitVcpus, releaseWarning, type SelectOption } from "@vmbridge/contracts";
+import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type KeySetup, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderRemoval, type ProviderLimit, type ProviderListing, type ProviderDisconnect, raisedLimitVcpus, releaseWarning, type SelectOption, signInIds, signInOutcomes, signInProviders } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -234,17 +234,20 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
     const added = overview.providers.find((candidate) => candidate.id === entry.id);
     return added ? { ...entry, setup: added.setup, problem: added.problem, signIn: added.signIn, configured: added.configured } : entry;
   });
-  // Back from connecting Boat: the server says how it went in the address.
+  // Back from connecting a provider: the server says how it went in the address, such as `?boat=connected`.
   useEffect(() => {
     const url = new URL(location.href);
-    const outcome = url.searchParams.get("boat");
-    if (outcome === null) return;
-    url.searchParams.delete("boat");
+    const id = signInIds.find((entry) => url.searchParams.has(entry));
+    if (!id) return;
+    const outcome = url.searchParams.get(id)!;
+    url.searchParams.delete(id);
     history.replaceState(history.state, "", url);
-    setChosen("boat");
-    // Only the words the dashboard knows: anyone can make a link with `?boat=` in it.
-    if (outcome === "connected") toast.success(boatOutcomes.connected);
-    else if (Object.hasOwn(boatOutcomes, outcome)) toast.error(boatOutcomes[outcome as keyof typeof boatOutcomes]);
+    setChosen(id);
+    // Only the words the dashboard knows: anyone can make a link with an outcome in it.
+    if (!Object.hasOwn(signInOutcomes, outcome)) return;
+    const text = signInOutcomes[outcome as keyof typeof signInOutcomes](signInProviders[id]);
+    if (outcome === "connected") toast.success(text);
+    else toast.error(text);
   }, []);
   const provider = live.find((entry) => entry.id === chosen);
   const replace = (next: ProviderInfo) => setList((current) => current.map((entry) => (entry.id === next.id ? { ...entry, ...next } : entry)));
@@ -322,9 +325,16 @@ function removalWarning(provider: ProviderInfo, vms: number) {
   if (vms === 0) return "You can add it again later.";
   const free = provider.sizes.every((size) => size.runningHourly === 0 && size.asleepHourly === 0);
   const stay = `${vms === 1 ? "1 VM stays" : `${vms} VMs stay`} on ${provider.label}${free ? "" : " and may still cost money"}.`;
+  const asleep = provider.signIn && provider.signIn.sleeps > 0 ? " Awake ones go to sleep first." : "";
   // Without a key of its own, VM Bridge reaches them only through the sign-in, which ends with the provider.
-  if (!provider.signIn?.connected || provider.secretsSet.length > 0) return stay;
-  return `${stay} VM Bridge signs out of ${provider.label}, so it can no longer put ${vms === 1 ? "it" : "them"} to sleep or delete ${vms === 1 ? "it" : "them"}.`;
+  if (!provider.signIn?.connected || provider.secretsSet.length > 0) return `${stay}${asleep}`;
+  return `${stay}${asleep} VM Bridge signs out of ${provider.label}, so it can no longer put ${vms === 1 ? "it" : "them"} to sleep or delete ${vms === 1 ? "it" : "them"}.`;
+}
+
+/** Says which VMs a disconnect or a removal left running. */
+function warnStillAwake(provider: ProviderInfo, stillAwake: number) {
+  if (stillAwake === 0) return;
+  toast.warning(`${stillAwake === 1 ? "1 VM" : `${stillAwake} VMs`} could not be put to sleep. Stop ${stillAwake === 1 ? "it" : "them"} on ${provider.label}, or you keep paying.`);
 }
 
 /** Removes a provider. Deleting its VMs too is a second step, which names them and the work on them. */
@@ -338,7 +348,8 @@ function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider:
   const drop = provider.existingMachines ? "release" : "delete";
 
   const remove = async (message: string) => {
-    const next = await api<ProviderInfo>(`/providers/${provider.id}`, { method: "DELETE" });
+    const { provider: next, stillAwake } = await api<ProviderRemoval>(`/providers/${provider.id}`, { method: "DELETE" });
+    warnStillAwake(provider, stillAwake);
     toast.success(message);
     setOpen(false);
     onRemoved(next);
@@ -550,7 +561,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderListi
 
   const connect = () =>
     save.run(async () => {
-      // Named, not left to the default: once Boat is set up the default tab becomes Agent sign-in, which would hide the result.
+      // Named, not left to the default: once a provider is set up the default tab becomes Agent sign-in, which would hide the result.
       const back = new URL(location.href);
       back.searchParams.set("tab", "provider");
       const { url } = await api<{ url: string }>(`/providers/${provider.id}/connect`, { body: { back: `${back.pathname}${back.search}` } });
@@ -559,8 +570,9 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderListi
 
   const disconnect = () =>
     save.run(async () => {
-      const { provider: next, revoked } = await api<{ provider: ProviderInfo; revoked: boolean }>(`/providers/${provider.id}/disconnect`, { body: {} });
+      const { provider: next, revoked, stillAwake } = await api<ProviderDisconnect>(`/providers/${provider.id}/disconnect`, { body: {} });
       onSaved(next);
+      warnStillAwake(provider, stillAwake);
       if (revoked) toast.success(`${provider.label} disconnected.`);
       else toast.warning(`${provider.label} is disconnected here, but ${provider.label} could not be reached to end the access. Remove VM Bridge in your ${provider.label} account settings.`);
     });
@@ -709,9 +721,15 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderListi
               {connected ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="min-w-0 flex-1 truncate text-sm">{provider.signIn.account ? <Private>{provider.signIn.account}</Private> : "Connected"}</p>
-                  <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void disconnect()}>
-                    Disconnect
-                  </Button>
+                  {provider.signIn.sleeps > 0 ? (
+                    <ConfirmButton label="Disconnect" title={`Disconnect ${provider.label}?`} variant="outline" size="lg" className="px-4" disabled={save.busy} onConfirm={() => void disconnect()}>
+                      {provider.signIn.sleeps === 1 ? "1 VM is awake and goes" : `${provider.signIn.sleeps} VMs are awake and go`} to sleep first, which stops what runs there.
+                    </ConfirmButton>
+                  ) : (
+                    <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void disconnect()}>
+                      Disconnect
+                    </Button>
+                  )}
                 </div>
               ) : (
                 <Button type="button" variant="outline" size="lg" className="h-9 self-start px-4" disabled={save.busy} onClick={() => void connect()}>
