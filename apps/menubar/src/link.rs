@@ -9,8 +9,9 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::client::{Client, Failure};
-use crate::model::{Auth, Live, ModelProvider, Notice, Overview, ProjectIcon, Traffic};
+use crate::model::{Auth, Live, Notice, Overview, Traffic};
 use crate::saved;
+use crate::traffic::Recent;
 
 /// How long to wait before each try in a row to connect again. The last repeats.
 const RETRIES: [u64; 5] = [3, 5, 10, 15, 30];
@@ -29,7 +30,7 @@ pub enum Event {
     Online,
     Overview(Box<Overview>),
     /// The whole recent log.
-    Log(Vec<Traffic>),
+    Log(Recent),
     Traffic(Traffic),
     Notice(Notice),
     /// A project's or model provider's logo: its URL, bytes and type.
@@ -274,10 +275,12 @@ impl Worker {
             Err(failure) => return self.failed(failure),
         };
         if !auth.has_password {
+            self.icons.clear();
             (self.report)(Event::NotSetUp);
             return Next::Retry;
         }
         if !auth.authenticated {
+            self.icons.clear();
             let Some(password) = self.password.clone() else {
                 (self.report)(Event::SignedOut(None));
                 return Next::Idle;
@@ -404,16 +407,19 @@ impl Worker {
     }
 
     fn overview(&mut self, overview: Box<Overview>) {
-        let projects = overview.projects.iter().filter_map(|project| match &project.icon {
-            ProjectIcon::Image { url } => Some(url.clone()),
-            _ => None,
-        });
-        let sessions = overview.vms.iter().flat_map(|vm| &vm.open_code_sessions);
-        let mut logos: Vec<String> =
-            projects.chain(sessions.filter_map(|session| session.provider.as_ref().and_then(ModelProvider::logo))).collect();
+        let mut logos = Vec::new();
+        let mut active = HashSet::with_capacity(self.icons.len());
+        for url in overview.icon_urls() {
+            if let Some(known) = self.icons.take(url.as_ref()) {
+                active.insert(known);
+            } else if !active.contains(url.as_ref()) {
+                let url = url.into_owned();
+                active.insert(url.clone());
+                logos.push(url);
+            }
+        }
+        self.icons = active;
         (self.report)(Event::Overview(overview));
-        // Asked for once: what has no logo, or one that fails, shows its first letter.
-        logos.retain(|url| self.icons.insert(url.clone()));
         if logos.is_empty() {
             return;
         }
@@ -483,8 +489,15 @@ mod tests {
             _ if !signed_in => ("401 Unauthorized", "", r#"{"error":"Log in first."}"#.into()),
             "GET /overview" => {
                 let project = r#"{"id":"p1","title":"atlas","icon":{"kind":"image","url":"/admin/api/logo"}}"#;
-                ("200 OK", "", format!(r#"{{"vms":[{{"id":"vm1","name":"fern","state":"ready"}}],"projects":[{project}]}}"#))
+                (
+                    "200 OK",
+                    "",
+                    format!(
+                        r#"{{"vms":[{{"id":"vm1","name":"fern","state":"ready"}}],"projects":[{project}],"settings":{{"providerIdleMinutes":{{"instabox":5,"boat":35}}}}}}"#
+                    ),
+                )
             }
+            "PUT /settings" => ("200 OK", "", String::from_utf8(body).unwrap()),
             "GET /traffic" => ("200 OK", "", "[]".into()),
             _ => {
                 let event = r#"data: {"type":"notice","tag":"vm1","title":"fern is up","body":""}"#;
@@ -498,6 +511,22 @@ mod tests {
             }
         };
         write!(stream, "HTTP/1.1 {status}\r\n{cookie}content-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+    }
+
+    #[test]
+    fn timer_edits_merge_other_providers_and_reject_stale_values() {
+        let (origin, seen) = bridge();
+        let client = Client::new(&origin);
+        client.login("right").unwrap();
+        let sent = client.set_idle("instabox", Some(5), 10).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "providerIdleMinutes": {"instabox":10,"boat":35}
+            })
+        );
+        assert!(client.set_idle("boat", Some(30), 40).is_err());
+        assert_eq!(seen.lock().unwrap().iter().filter(|request| *request == "PUT /settings").count(), 1);
     }
 
     fn open(origin: &str, notifies: bool) -> (Link, Receiver<Event>) {

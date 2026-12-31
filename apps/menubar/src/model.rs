@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Overview {
     pub bridge: Bridge,
@@ -27,27 +27,62 @@ impl Overview {
         self.capy.as_ref().map_or(&[], |capy| &capy.sandboxes)
     }
 
+    pub fn has_row(&self, id: &str) -> bool {
+        if let Some(id) = id.strip_prefix("capy:") { self.sandboxes().iter().any(|vm| vm.id == id) } else { self.vm(id).is_some() }
+    }
+
     pub fn vm(&self, id: &str) -> Option<&Vm> {
         self.vms.iter().find(|vm| vm.id == id)
     }
 
+    pub fn moving(&self, vm: &Vm) -> bool {
+        if vm.r#move.as_ref().is_some_and(|m| !matches!(m.step.as_str(), "done" | "failed")) {
+            return true;
+        }
+        let Some(source) = &vm.moving_from else { return false };
+        let mut failed = false;
+        for transfer in self.vms.iter().filter(|v| v.name == *source).filter_map(|v| v.r#move.as_ref()) {
+            if !transfer.provider.is_empty() && transfer.provider != vm.provider {
+                continue;
+            }
+            match transfer.step.as_str() {
+                "failed" => failed = true,
+                "done" => {}
+                _ => return true,
+            }
+        }
+        !failed
+    }
+
+    pub fn icon_urls(&self) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        let projects = self.projects.iter().filter_map(|project| match &project.icon {
+            ProjectIcon::Image { url } => Some(Cow::Borrowed(url.as_str())),
+            _ => None,
+        });
+        let sessions = self.vms.iter().flat_map(|vm| &vm.open_code_sessions);
+        projects.chain(sessions.filter_map(|s| s.provider.as_ref()?.logo().map(Cow::Owned)))
+    }
+
     pub fn project(&self, id: Option<&str>) -> Option<&Project> {
-        self.projects.iter().find(|project| Some(project.id.as_str()) == id)
+        let id = id?;
+        self.projects.iter().find(|project| project.id == id)
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Capy {
     pub sandboxes: Vec<CapySandbox>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CapySandbox {
     pub id: String,
     pub name: String,
     pub provider: String,
+    pub provider_label: String,
     pub size_label: String,
     pub state: CapyState,
     /// Capy's ID of the dock it came through.
@@ -64,7 +99,7 @@ pub enum CapyState {
     Asleep,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Bridge {
     pub version: String,
@@ -73,7 +108,7 @@ pub struct Bridge {
     pub temporary_address: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Update {
     pub version: String,
@@ -83,19 +118,20 @@ pub struct Update {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Provider {
     pub id: String,
     pub label: String,
     pub is_default: bool,
+    pub default_idle_minutes: u32,
     pub setup: ProviderSetup,
     pub problem: Option<String>,
     pub sign_in: Option<ProviderSignIn>,
 }
 
 /// The snapshot new VMs start from.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProviderSetup {
     pub state: String,
@@ -106,21 +142,21 @@ pub struct ProviderSetup {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ProviderSignIn {
     pub connected: bool,
     pub account: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GitHub {
     pub login: String,
     pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgentProfile {
     pub id: String,
@@ -132,17 +168,27 @@ pub struct AgentProfile {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub machine_name: String,
     pub idle_minutes: u32,
+    pub provider_idle_minutes: Option<std::collections::BTreeMap<String, u32>>,
     /// VM Bridge installs new releases by itself. None where it can't.
     pub auto_update: Option<bool>,
 }
 
+impl Settings {
+    pub fn idle_for(&self, provider: &Provider) -> u32 {
+        match &self.provider_idle_minutes {
+            Some(times) => times.get(&provider.id).copied().unwrap_or(provider.default_idle_minutes),
+            None => self.idle_minutes,
+        }
+    }
+}
+
 /// T3 keeps reaching VM Bridge but never connects.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ConnectTrouble {
     pub since: i64,
@@ -150,7 +196,7 @@ pub struct ConnectTrouble {
 }
 
 /// A device paired with VM Bridge.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Device {
     pub id: String,
@@ -185,7 +231,7 @@ impl VmState {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Vm {
     pub id: String,
@@ -193,6 +239,14 @@ pub struct Vm {
     pub provider: String,
     pub provider_label: String,
     pub sandbox_id: Option<String>,
+    pub named: bool,
+    pub sleep_when_done: bool,
+    pub moved_to: Option<String>,
+    pub moving_from: Option<String>,
+    pub workflows: Vec<String>,
+    pub r#move: Option<VmMove>,
+    pub distrusted: Option<serde::de::IgnoredAny>,
+    pub full_disk: Option<serde::de::IgnoredAny>,
     pub size_label: String,
     /// A machine the user already has (SSH), which is released rather than deleted.
     pub existing_machine: bool,
@@ -216,13 +270,20 @@ pub struct Vm {
     pub spot_risk: Option<SpotRisk>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct VmMove {
+    pub provider: String,
+    pub step: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct T3Update {
     pub installing: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct SpotRisk {
     pub level: String,
@@ -255,14 +316,14 @@ impl SessionState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Activity {
     pub state: SessionState,
     pub since: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct T3Session {
     pub thread_id: String,
@@ -276,7 +337,7 @@ pub struct T3Session {
     pub pull_request: Option<PullRequest>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct SessionAgent {
     /// "claude", "codex" or "opencode", when it has a logo.
@@ -285,7 +346,7 @@ pub struct SessionAgent {
 }
 
 /// Who serves an OpenCode session's model. The ID names its logo.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ModelProvider {
     pub id: String,
@@ -302,7 +363,7 @@ impl ModelProvider {
 
 pub const MODEL_LOGOS: &str = "https://models.dev/logos/";
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OpenCodeSession {
     pub id: String,
@@ -314,7 +375,7 @@ pub struct OpenCodeSession {
     pub pull_request: Option<PullRequest>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct PullRequest {
     pub number: u64,
@@ -376,7 +437,7 @@ impl Vm {
 }
 
 /// Bytes used, of a total.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Used {
     pub used: f64,
@@ -389,7 +450,7 @@ impl Used {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Stats {
     pub at: i64,
@@ -402,7 +463,7 @@ pub struct Stats {
     pub gpus: Vec<Gpu>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Gpu {
     pub name: String,
@@ -414,14 +475,14 @@ pub struct Gpu {
 }
 
 /// In watts.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Power {
     pub draw: f64,
     pub limit: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Cpu {
     /// Share of all cores, 0 to 1.
@@ -430,7 +491,7 @@ pub struct Cpu {
     pub cores: f32,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Project {
     pub id: String,
@@ -442,7 +503,7 @@ pub struct Project {
     pub vm_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ProjectIcon {
     Image {
@@ -460,7 +521,7 @@ pub enum ProjectIcon {
     None,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Budget {
     pub monthly_usd: Option<f64>,
@@ -478,7 +539,7 @@ pub enum BudgetLevel {
     Over,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Estimate {
     pub amount: f64,
@@ -487,7 +548,7 @@ pub struct Estimate {
 }
 
 /// One line of VM Bridge's log.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Traffic {
     pub id: u64,
@@ -500,7 +561,7 @@ pub struct Traffic {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Notice {
     /// Notices with the same tag replace each other. A VM's use its id, and a new release's `UPDATE`.

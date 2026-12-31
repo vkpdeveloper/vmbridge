@@ -45,6 +45,14 @@ pub struct Client {
     cookie: Mutex<Option<String>>,
 }
 
+pub fn idle_update(settings: crate::model::Settings, provider: &str, previous: Option<u32>, minutes: u32) -> Answer<Value> {
+    let Some(mut times) = settings.provider_idle_minutes.filter(|times| times.get(provider).copied() == previous) else {
+        return Err(Failure::Refused(409, "Sleep settings changed. Try again.".into()));
+    };
+    times.insert(provider.to_owned(), minutes);
+    Ok(json!({ "providerIdleMinutes": times }))
+}
+
 impl Client {
     pub fn new(origin: &str) -> Self {
         Self { agent: Self::connections(Some(BODY)), origin: origin.to_owned(), cookie: Mutex::default() }
@@ -73,6 +81,16 @@ impl Client {
         read(self.send(method, path, body)?)
     }
 
+    pub fn set_idle(&self, provider: &str, previous: Option<u32>, minutes: u32) -> Answer<Value> {
+        #[derive(serde::Deserialize)]
+        struct Snapshot {
+            settings: crate::model::Settings,
+        }
+        let current: Snapshot = self.get("/overview")?;
+        let body = idle_update(current.settings, provider, previous, minutes)?;
+        self.call(Method::PUT, "/settings", Some(body))
+    }
+
     pub fn login(&self, password: &str) -> Answer<()> {
         let response = self.send(Method::POST, "/login", Some(json!({ "key": password })))?;
         let cookie = response.headers().get(header::SET_COOKIE).and_then(|value| value.to_str().ok());
@@ -99,7 +117,6 @@ impl Client {
                 return Err(Failure::Refused(response.status().as_u16(), "No such logo.".into()));
             }
             let drawing = response.body_mut().read_to_string().map_err(|error| Failure::Unreachable(error.to_string()))?;
-            // They take the color of the text around them, which on this panel is light.
             return Ok((drawing.replace("currentColor", "#fff").into_bytes(), "image/svg+xml".into()));
         }
         let path = url.strip_prefix("/admin/api").ok_or_else(|| Failure::Unreachable("Not a VM Bridge file.".into()))?;
@@ -122,7 +139,7 @@ impl Client {
         }
         for text in BufReader::new(response.into_body().into_reader()).lines() {
             let text = text.map_err(|error| Failure::Unreachable(error.to_string()))?;
-            if !line(text) {
+            if !text.is_empty() && !line(text) {
                 break;
             }
         }

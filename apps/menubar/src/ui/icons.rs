@@ -20,6 +20,10 @@ pub static BACK: Icon = icon(
     "back",
     r##"<path d="M15 6C15 6 9.00001 10.4189 9 12C8.99999 13.5812 15 18 15 18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##,
 );
+pub static UP: Icon = icon(
+    "up",
+    r##"<path d="M5 15l7-7 7 7" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/>"##,
+);
 pub static DOWN: Icon = icon(
     "down",
     r##"<path d="M18 9.00005C18 9.00005 13.5811 15 12 15C10.4188 15 6 9 6 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##,
@@ -30,12 +34,13 @@ pub static RIGHT: Icon = icon(
 );
 pub static OPEN: Icon = icon(
     "open",
-    r##"<path d="M9 6.65032C9 6.65032 15.9383 6.10759 16.9154 7.08463C17.8924 8.06167 17.3496 15 17.3496 15M16.5 7.5L6.5 17.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##,
+    r##"<path d="M7 5h12v12M18.5 5.5 5 19" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##,
 );
-pub static ADD: Icon = icon(
-    "add",
-    r##"<path d="M12.001 4.00101V20.001" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M20.001 12.001L4.00098 12.001" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##,
+pub static PASTE: Icon = icon(
+    "paste",
+    r##"<path d="M8 4.5C6.1 4.5 5 5.2 5 7.5V18C5 20.5 6 21.5 8.5 21.5H15.5C18 21.5 19 20.5 19 18V7.5C19 5.2 17.9 4.5 16 4.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M9.5 2.5H14.5C15.3 2.5 16 3.2 16 4V5C16 5.8 15.3 6.5 14.5 6.5H9.5C8.7 6.5 8 5.8 8 5V4C8 3.2 8.7 2.5 9.5 2.5Z" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5"/><path d="M8.5 11.5H15.5M8.5 16H13" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"/>"##,
 );
+pub static ADD: Icon = icon("add", r##"<path d="M12 4v16M4 12h16" stroke="currentColor" stroke-linecap="round" stroke-width="1.8"/>"##);
 pub static TRASH: Icon = icon(
     "trash",
     r##"<path d="M18.8516 16.3743L19.5 6H4.5L5.14839 16.3743C5.315 19.0401 5.39831 20.373 6.26426 21.1865C7.13021 22 8.46571 22 11.1367 22H12.8633C15.5343 22 16.8698 22 17.7357 21.1865C18.6017 20.373 18.685 19.0401 18.8516 16.3743Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M16 6H21M16 6L15.3778 4.34082C15.0007 3.33524 14.8122 2.83245 14.4402 2.50292C14.3213 2.39765 14.1904 2.3069 14.0501 2.2326C13.6109 2 13.074 2 12 2C10.926 2 10.3891 2 9.9499 2.2326C9.8096 2.3069 9.67865 2.39765 9.55982 2.50292C9.18783 2.83245 8.99928 3.33524 8.62219 4.34082L8 6M16 6H8M3 6H8" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M9.5 11V17M14.5 11V17" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##,
@@ -55,10 +60,6 @@ pub static POWER: Icon = icon(
 pub static ALERT: Icon = icon(
     "alert",
     r##"<path d="M13.9248 21H10.0752C5.44476 21 3.12955 21 2.27636 19.4939C1.42317 17.9879 2.60736 15.9914 4.97574 11.9985L6.90057 8.75333C9.17559 4.91778 10.3131 3 12 3C13.6869 3 14.8244 4.91777 17.0994 8.75332L19.0243 11.9985C21.3926 15.9914 22.5768 17.9879 21.7236 19.4939C20.8704 21 18.5552 21 13.9248 21Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M12 9V13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M12.125 16.75H12M12.25 16.75C12.25 16.8881 12.1381 17 12 17C11.8619 17 11.75 16.8881 11.75 16.75C11.75 16.6119 11.8619 16.5 12 16.5C12.1381 16.5 12.25 16.6119 12.25 16.75Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##,
-);
-pub static MESSAGE: Icon = icon(
-    "message",
-    r##"<path d="M21.9598 12.9919C21.6856 17.2342 18.3536 20.6134 14.1706 20.8915C13.4574 20.9389 12.7285 21.001 12 21.001C10.4054 21.001 8.95127 20.8637 7.44544 20.2902C7.44544 20.2902 5.56108 21.7589 3.69962 21.4587C3.31009 21.3959 3.11532 21.3644 3.00091 21.1343C2.8865 20.9042 3.00788 20.6756 3.25063 20.2185C3.65964 19.4483 3.92248 18.6737 3.80076 17.8306C3.73703 17.3892 3.50433 16.9974 3.27644 16.6136L3.26529 16.5948C2.62637 15.5188 2.12462 14.2975 2.04024 12.9919C1.98659 12.1617 1.98659 11.3019 2.04024 10.4717C2.31441 6.22935 5.64639 2.85011 9.8294 2.57205C11.2536 2.47738 12.7435 2.47719 14.1706 2.57205C18.3536 2.85011 21.6856 6.22935 21.9598 10.4717C22.0134 11.3019 22.0134 12.1617 21.9598 12.9919Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M8.75 14.501H15.25M8.75 9.50098H12.25" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##,
 );
 pub static CLOSE: Icon = icon(
     "close",
@@ -124,3 +125,19 @@ pub static LOGOUT: Icon = icon(
 );
 pub static MINUS: Icon =
     icon("minus", r##"<path d="M20 12L4 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>"##);
+pub static KEY: Icon = icon(
+    "key",
+    r##"<path d="M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-2l2-2zM16 7h.1" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>"##,
+);
+pub static DEVICES: Icon = icon(
+    "devices",
+    r##"<g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M11 16H4q-2 0-2-2V6q0-2 2-2h13q2 0 2 2v2M9 16v3M6 19h5"/><rect x="14" y="10" width="8" height="11" rx="1.8"/><path d="M17.5 18.5h1"/></g>"##,
+);
+pub static SETTINGS: Icon = icon(
+    "settings",
+    r##"<g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M10 2h4l.7 2.5 2 .9 2.3-1.2 2.3 3.6-1.9 1.9.2 2.4 2.2 1.5-1.4 4-2.7-.2-1.7 1.5.1 2.4-4.1.8-1.2-2.3-2.3-.6-2 1.3-2.9-3L5 15.4l-.6-2.2L2 12l.8-4 2.6-.1 1.3-1.7-.3-2.6L10 2Z"/><circle cx="12" cy="12" r="3.4"/></g>"##,
+);
+pub static BELL: Icon = icon(
+    "bell",
+    r##"<path d="M5.5 10a6.5 6.5 0 0 1 13 0c0 4.8 2.5 5.1 2.5 7H3c0-1.9 2.5-2.2 2.5-7ZM10 20q2 2.5 4 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>"##,
+);

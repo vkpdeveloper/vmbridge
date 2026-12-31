@@ -5,26 +5,35 @@ mod icons;
 mod kit;
 pub mod logos;
 pub mod moves;
+mod navigation;
+#[cfg(test)]
+mod parity;
 mod secrets;
 mod sessions;
 mod settings;
 mod signin;
 mod vms;
 
-use rune::tok::motion;
-use rune::{Align, Color, Cursor, Cx, El, FocusGroupAxis, ScrollSpec, Side, Tx, col, el, row, spacer};
+pub(crate) use vms::removal;
+
+use rune::{Align, Color, Cursor, Cx, El, ScrollSpec, Side, Tx, col, el, row, spacer};
 use rune_kit::ScrollBar;
 
 use crate::alerts::{Goes, Highlight};
-use crate::format::{count, now_ms};
-use crate::state::{Menu, State, Status, Tab};
+use crate::format::count;
+use crate::state::{Menu, Pager, ReturnTo, State, Status, Tab};
 use kit::{BODY, Look, SMALL, SMALL_STRONG, STRONG, button, glyph, icon_button, say};
 
 /// The width never changes. The height is the most the panel takes until it knows its screen: it is as tall as its page.
 pub const SIZE: (f32, f32) = (400.0, 620.0);
-/// Room for an open menu or a question over a short page.
-const MIN_HEIGHT: f32 = 360.0;
-const RADIUS: f32 = 12.0;
+/// The least a page takes, so a list of one VM does not leave the panel mostly empty.
+const MIN_HEIGHT: f32 = 240.0;
+/// Room for an open menu or a question over a short page, and for the pages before there is anything to list.
+const ROOMY_HEIGHT: f32 = 390.0;
+/// The bar that scrolls a page with clicks.
+const PAGER_HEIGHT: f32 = 40.0;
+pub const RADIUS: f32 = 22.0;
+pub const MATERIAL_LIMIT: usize = 6;
 
 const TABS: [(Tab, &str, &str); 5] = [
     (Tab::Vms, "tab-vms", "VMs"),
@@ -39,54 +48,73 @@ pub fn tab_key(tab: Tab) -> &'static str {
 }
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
-    let now = now_ms();
+    kit::appearance(cx.system_dark(), cx.system_reduced_transparency(), cx.system_increased_contrast());
+    cx.reduced_motion(cx.system_reduced_motion());
+    let now = cx.unix_ms();
+    let mut lists = Lists { now, eager: cx.a11y_active() || cx.system_screen_reader(), windowed: false };
     let ready = state.overview().is_some() && !state.adding;
-    // Times on screen count up: every second beside a running turn or on a VM's page, else twice a minute.
-    let ticking = ready
-        && match state.tab {
-            Tab::Vms => state.vm.is_some() || working(state) > 0,
-            Tab::Sessions => working(state) > 0,
-            Tab::Secrets => state.overview().is_some_and(|overview| overview.providers.iter().any(|one| one.setup.state == "building")),
-            Tab::Devices | Tab::Settings => false,
-        };
-    let mut wake = now + if ticking { 1_000 } else { 30_000 };
-    if let Some(toast) = &state.toast {
-        wake = wake.min(toast.until);
-    }
-    // Rune also draws the closed panel when it changes, to open it at once. Times there can wait until it opens.
     if state.open {
-        cx.wake_at_unix(wake);
+        if let Some(delay) = refresh_after(state, now) {
+            cx.wake_at_unix(now + delay);
+        }
+        if let Some(toast) = &state.toast {
+            cx.wake_at_unix(toast.until);
+        }
     }
     // When a page goes, its focus would move to whatever comes next, such as Quit, where a second Enter would press it.
     cx.no_focus_rescue();
     // Enter presses what has the focus, as Space does.
     cx.press_on_return();
 
-    let mut panel = col()
+    let roomy = !ready || state.menu.is_some() || state.confirm.is_some();
+    let mut panel = kit::edged(kit::glass(col(), RADIUS, kit::background()))
         .key("panel")
+        .frame_motion(moves::ease())
         .w_full()
-        .min_h(MIN_HEIGHT.min(state.room))
+        .min_h(if roomy { ROOMY_HEIGHT } else { MIN_HEIGHT }.min(state.room))
         .max_h(state.room)
-        .radius(RADIUS)
         .clip_rounded(RADIUS)
-        .fill(kit::background())
-        .border(1.0, kit::input_line())
         .directional_focus()
-        .on_escape(back)
-        .child(header(state));
-    if ready {
-        panel = panel.child(tabs(state)).child(page(state, now));
+        .on_escape(back);
+    if !ready {
+        panel = panel.child(navigation::header(state, now)).child(moves::reveal(signin::view(state)));
+    } else if state.vm.is_some() {
+        panel = panel.child(page(state, &mut lists));
     } else {
-        panel = panel.child(signin::view(state));
+        let mut content = col()
+            .key("viewport")
+            .shrink()
+            .min_h(0.0)
+            .grow(1.0)
+            .clip_soft(0.0)
+            .transition(rune::Transition::none())
+            .frame_motion(moves::ease());
+        if matches!(state.tab, Tab::Vms | Tab::Sessions) {
+            content = content.child(navigation::header(state, now)).child(navigation::tabs(state.tab, false));
+        } else {
+            content = content.child(navigation::admin_header(state));
+        }
+        let paged = pager(state, page_key(state.tab));
+        panel = panel.child(content.child(page(state, &mut lists)).children(paged).child(spacer()));
     }
-    if let Some(menu) = state.menu {
-        panel = panel.child(menu_card(state, menu));
-    }
-    if let Some(confirm) = &state.confirm {
-        panel = panel.child(confirm_card(&confirm.title, &confirm.text, confirm.action));
+    if lists.windowed && state.vm.is_none() {
+        let selection_boundary = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).keeps_text_selection().a11y_hidden();
+        panel = panel.child(selection_boundary);
     }
     if let Some(toast) = &state.toast {
         panel = panel.child(toast_card(&toast.text, toast.bad));
+    }
+    if ready && state.vm.is_none() {
+        panel = panel.child(navigation::tabs(state.tab, true));
+    }
+    if lists.windowed && state.vm.is_some() && !state.detail_tab_order && state.menu.is_none() && state.confirm.is_none() {
+        panel = panel.on_key_preview(vms::detail_tab);
+    }
+    if let Some(menu) = state.menu {
+        panel = panel.child(menu_card(state, menu, now));
+    }
+    if let Some(confirm) = &state.confirm {
+        panel = panel.child(confirm_card(&confirm.title, &confirm.text, confirm.action));
     }
     panel
 }
@@ -94,65 +122,58 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 /// Escape goes back a step, and closes the panel from its first page. Not in the window's `on_key`, which a focused field
 /// keeps the first Escape from. An open menu or question takes it before this.
 fn back(state: &mut State, tx: &mut Tx) {
-    if state.env_form.is_some() {
-        state.close_env_form();
-    } else if state.adding {
+    if state.adding {
         state.adding = false;
+    } else if state.env_form.is_some() {
+        state.close_env_form();
     } else if state.vm.is_some() {
         state.close_vm(tx);
+    } else if state.overview().is_some() && !matches!(state.tab, Tab::Vms | Tab::Sessions) {
+        state.return_home(tx);
+    } else if state.tab == Tab::Vms && state.expanded.take().is_some() {
+        tx.motion_curve(moves::ease());
     } else {
         tx.close_window();
     }
 }
 
-fn working(state: &State) -> usize {
-    let sessions = state.overview().into_iter().flat_map(|overview| &overview.vms).flat_map(|vm| vm.all_sessions());
-    sessions.filter(|session| session.activity.state.ongoing()).count()
+fn refresh_after(state: &State, now: i64) -> Option<i64> {
+    let refresh = page_refresh(state, now);
+    refresh.or_else(|| (state.menu == Some(Menu::Servers)).then_some(30_000))
 }
 
-fn header(state: &State) -> El {
-    let server = state.server();
-    let (color, words) = match &server.status {
-        Status::Online => (kit::success(), "Live"),
-        Status::Connecting => (kit::faint(), "Connecting"),
-        Status::SignedOut(_) => (kit::faint(), "Signed out"),
-        Status::NotSetUp => (kit::warning(), "Not set up"),
-        Status::Offline(_) if server.overview.is_some() => (kit::warning(), "Reconnecting"),
-        Status::Offline(_) => (kit::faint(), "Offline"),
-    };
-    let mark = el().size(24.0, 24.0).center().radius(6.75).fill(Color::WHITE).child(glyph(&icons::BRIDGE, 24.0, Color::BLACK));
-    let name = if state.adding { "Add a deployment" } else { server.name() };
-    let switcher = row()
-        .key("servers")
-        .role("button")
-        .label("Switch server")
-        .h(28.0)
-        .px(8.0)
-        .gap(4.0)
-        .items_center()
-        .shrink()
-        .radius(8.0)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
-        .cursor(Cursor::Pointer)
-        .hover_fill(kit::accent())
-        .on_press(|state: &mut State| state.menu = Some(Menu::Servers))
-        .child(say(name, STRONG, kit::foreground()).truncate())
-        .child(glyph(&icons::DOWN, 14.0, kit::muted_text()));
-    row()
-        .h(48.0)
-        .pl(14.0)
-        .pr(10.0)
-        .gap(6.0)
-        .items_center()
-        .children((state.overview().is_some() && !state.adding).then(|| mark.matched("bridge")))
-        .child(switcher)
-        .child(spacer())
-        .children(
-            (!state.adding)
-                .then(|| row().gap(6.0).items_center().child(kit::dot(color)).child(moves::swap("live", words, SMALL, kit::muted_text()))),
-        )
-        .child(icon_button("dashboard", &icons::OPEN, "Open dashboard", open_dashboard))
+fn page_refresh(state: &State, now: i64) -> Option<i64> {
+    let data = state.overview().filter(|_| !state.adding)?;
+    if let Some(vm) = state.vm.as_deref().and_then(|id| data.vm(id)) {
+        let recent = |at: i64| now - at < 60_000;
+        if recent(vm.created_at)
+            || vm.last_activity_at.is_some_and(recent)
+            || (vm.state.awake() && vm.stats.as_ref().is_some_and(|s| recent(s.at)))
+            || state.server().log.for_vm(&vm.id).any(|event| recent(event.at))
+        {
+            return Some(1_000);
+        }
+        let sleep = vm.sleeps_at.and_then(|at| vms::sleep_refresh(at, now)).unwrap_or(30_000);
+        return Some(sleep.min(sessions::refresh_after(vm.all_sessions(), now)));
+    }
+    match state.tab {
+        Tab::Vms => {
+            let mut delay = 30_000;
+            for vm in &data.vms {
+                if let Some(next) = vms::refresh_after(state, vm, now) {
+                    delay = delay.min(next);
+                    if delay == 1_000 {
+                        break;
+                    }
+                }
+            }
+            Some(delay)
+        }
+        Tab::Sessions => Some(sessions::refresh_after(data.vms.iter().flat_map(|vm| vm.all_sessions()), now)),
+        Tab::Secrets => data.providers.iter().any(|one| one.setup.state == "building" && one.setup.started_at.is_some()).then_some(1_000),
+        Tab::Devices => data.clients.iter().map(|device| if now - device.created_at < 60_000 { 1_000 } else { 30_000 }).min(),
+        Tab::Settings => None,
+    }
 }
 
 pub fn open_dashboard(state: &mut State, tx: &mut Tx) {
@@ -167,68 +188,116 @@ fn open_page(state: &mut State, tx: &mut Tx, page: &str) {
     }
 }
 
-fn tabs(state: &State) -> El {
-    const PAD: f32 = 12.0;
-    let width = (SIZE.0 - 2.0 * PAD) / TABS.len() as f32;
-    let current = TABS.iter().position(|(tab, ..)| *tab == state.tab).unwrap_or(0);
-    // One Tab stop: Left and Right switch tabs, and Down goes into the page.
-    let mut bar = row().h(32.0).role("tablist").focus_group().focus_group_axis(FocusGroupAxis::Horizontal).child(
-        el().key("tab-current")
-            .size(width, 32.0)
-            .radius(8.0)
-            .fill(kit::accent())
-            .absolute(current as f32 * width, 0.0)
-            .motion(motion::MORPH),
-    );
-    for (tab, key, label) in TABS {
-        let on = tab == state.tab;
-        bar = bar.child(
-            row()
-                .key(key)
-                .role("tab")
-                .label(label)
-                .a11y_selected(on)
-                .size(width, 32.0)
-                .center()
-                .radius(8.0)
-                .focusable(true)
-                .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
-                .cursor(Cursor::Pointer)
-                .press_scale(0.95)
-                .on_press(move |state: &mut State, tx: &mut Tx| {
-                    if state.vm.is_some() && tab == state.tab {
-                        state.close_vm(tx);
-                    } else {
-                        state.show_tab(tab);
-                    }
-                })
-                .child(say(label, STRONG, if on { kit::foreground() } else { kit::muted_text() })),
-        );
-    }
-    col().px(PAD).pb(10.0).child(bar)
+struct Lists {
+    now: i64,
+    eager: bool,
+    windowed: bool,
 }
 
-fn page(state: &State, now: i64) -> El {
+impl Lists {
+    fn rows<T: 'static>(
+        &mut self,
+        state: &State,
+        entries: Vec<T>,
+        gap: f32,
+        key: impl Fn(&State, &T) -> rune::TextStr + 'static,
+        build: impl Fn(&State, &T) -> El + 'static,
+    ) -> El {
+        const EAGER_ROWS: usize = 16;
+        let stack = col().gap(gap);
+        if self.eager || entries.len() <= EAGER_ROWS {
+            return stack.children(entries.iter().map(|entry| build(state, entry)));
+        }
+        self.windowed = true;
+        let entries = std::rc::Rc::new(entries);
+        let keys = entries.clone();
+        let stack = if state.vm.is_some() {
+            stack
+        } else {
+            let stack = if state.tab == Tab::Sessions && state.room >= SIZE.1 { stack.virtual_overscan(0.6, 0.15) } else { stack };
+            stack.selection_group(true).caret_browsing(true).caret_row_stops(true).tab_index(-1)
+        };
+        stack.growth(rune::GrowthSpec::default()).virtual_rows_key_with(
+            entries.len(),
+            58.0,
+            move |state: &State, i, emit| emit(key(state, &keys[i]).as_str()),
+            move |state: &State, i| build(state, &entries[i]),
+        )
+    }
+}
+
+fn page(state: &State, lists: &mut Lists) -> El {
+    let now = lists.now;
     let Some(overview) = state.overview() else { return el() };
-    let open = state.vm.as_deref().filter(|_| state.tab == Tab::Vms).and_then(|id| overview.vm(id));
+    let open = state.vm.as_deref().and_then(|id| overview.vms.iter().position(|vm| vm.id == id));
     let (key, content) = match (state.tab, open) {
-        (Tab::Vms, Some(vm)) => return moves::page(vms::details(state, overview, vm, now).key(format!("page-{}", vm.id)), state.came),
-        (Tab::Vms, None) => ("vms", vms::list(state, overview, now)),
-        (Tab::Sessions, _) => ("sessions", sessions::list(state, overview, now)),
+        (_, Some(i)) => return moves::reveal(vms::details(state, overview, i, lists).key(format!("page-{}", overview.vms[i].id))),
+        (Tab::Vms, None) => ("vms", vms::list(state, overview, lists)),
+        (Tab::Sessions, _) => ("sessions", sessions::list(state, overview, lists)),
         (Tab::Secrets, _) => ("secrets", secrets::view(state, overview, now)),
         (Tab::Devices, _) => ("devices", devices::view(state, overview, now)),
         (Tab::Settings, _) => ("settings", settings::view(state, overview)),
     };
     // Highlights stay on the first page: elsewhere they would push down what someone came for.
-    let highlights = (state.tab == Tab::Vms).then(|| highlights(state, now)).flatten();
-    let mut page = scroller(key, col().gap(20.0).children(highlights).child(content));
-    if state.tab == Tab::Vms {
-        page = page.on_scroll_offset_state(|state: &mut State, at, tx| {
-            tx.live_only();
-            state.list_at = Some(at.offset[1]);
-        });
+    let highlights = (state.tab == Tab::Vms).then(|| notices(state, now)).flatten();
+    let page = scroller(key, col().gap(8.0).children(highlights).child(content.key("page-content")));
+    moves::reveal(paged(page, Some(state.tab)).scroll_bar_styled(kit::scroll_bar()))
+}
+
+fn page_key(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Vms => "vms-page",
+        Tab::Sessions => "sessions-page",
+        Tab::Secrets => "secrets-page",
+        Tab::Devices => "devices-page",
+        Tab::Settings => "settings-page",
     }
-    moves::page(page.scroll_bar_styled(kit::scroll_bar()), state.came)
+}
+
+/// Keeps up with how far a page is scrolled, for its `pager` and to come back to a list where it was.
+fn paged(page: El, tab: Option<Tab>) -> El {
+    page.on_scroll_offset_state(move |state: &mut State, at, tx| {
+        let (offset, max) = (at.offset[1], at.max[1]);
+        match tab {
+            Some(Tab::Vms) => state.list_at = Some(offset),
+            Some(Tab::Sessions) => state.sessions_at = offset,
+            _ => {}
+        }
+        // The pager takes room of its own, which must not be why it is needed.
+        let taken = if state.pager.is_some() { PAGER_HEIGHT } else { 0.0 };
+        let pager = (max > taken + 0.5).then_some(Pager { up: offset > 0.5, down: offset < max - 0.5 });
+        if state.pager == pager {
+            tx.live_only();
+        }
+        state.pager = pager;
+    })
+}
+
+/// Scrolls a page that does not fit with clicks alone, for anyone without a wheel or trackpad to scroll with.
+fn pager(state: &State, page: &'static str) -> Option<El> {
+    let Pager { up, down } = state.pager?;
+    let step = |key, image, label: &str, pages: i32, on: bool| {
+        let button = row().key(key).role("button").label(label).h(32.0).flex_basis(0.0).grow(1.0).center().radius(16.0).child(glyph(
+            image,
+            18.0,
+            if on { kit::foreground() } else { kit::muted_text() },
+        ));
+        if !on {
+            return button.disabled(true).opacity(0.4);
+        }
+        button
+            .fill(kit::muted())
+            .focusable(true)
+            // Tab already scrolls to whatever it reaches, so these are no extra stops on its way.
+            .tab_index(-1)
+            .focus_ring(2.0, 0.0, kit::primary())
+            .cursor(Cursor::Pointer)
+            .hover_fill(kit::accent())
+            .press_scale(0.98)
+            .on_press(move |_: &mut State, tx: &mut Tx| tx.scroll_page(page, pages))
+    };
+    let bar = row().key("pager").h(PAGER_HEIGHT).px(14.0).gap(8.0).items_center();
+    Some(bar.child(step("page-up", &icons::UP, "Scroll up", -1, up)).child(step("page-down", &icons::DOWN, "Scroll down", 1, down)))
 }
 
 /// The scrolling body of a page, under the tabs: as tall as its content, or what is left of the panel.
@@ -237,105 +306,175 @@ fn scroller(key: &str, content: El) -> El {
         .key(format!("{key}-page"))
         .shrink()
         .min_h(0.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
         .scroll(ScrollSpec::default())
-        .child(content.px(16.0).pt(16.0).pb(20.0))
+        .scroll_edge_fade(16.0)
+        .child(if matches!(key, "vms" | "sessions") { content.px(10.0).py(5.0) } else { content.px(16.0).pt(10.0).pb(16.0) })
 }
 
 /// What needs attention, most of it one press from where to deal with it.
-fn highlights(state: &State, now: i64) -> Option<El> {
+fn notices(state: &State, now: i64) -> Option<El> {
     const SHOWN: usize = 3;
     let server = state.server();
     let notices = server.shown_notices(now).map(|notice| {
         let tag = notice.tag.clone();
+        let surface =
+            if tag.starts_with("disk-") { kit::message(&icons::ALERT, kit::warning()) } else { kit::message(&icons::BELL, kit::primary()) };
         let words = col()
             .grow(1.0)
             .min_w(0.0)
             .gap(1.0)
             .child(say(&*notice.title, STRONG, kit::foreground()).wrap())
-            .child(say(&*notice.body, SMALL, kit::muted_text()).wrap());
-        moves::joins(banner(kit::primary(), format!("notice-{tag}"))).child(words).child(icon_button(
+            .children((!notice.body.is_empty()).then(|| say(&*notice.body, SMALL, kit::muted_text()).wrap()));
+        moves::reveal(surface.key(format!("notice-{tag}"))).child(words).child(icon_button(
             format!("dismiss-{tag}"),
             &icons::CLOSE,
-            "Dismiss",
-            move |state: &mut State| state.dismiss(&tag),
+            &format!("Dismiss {}", notice.title),
+            move |state: &mut State, tx: &mut Tx| {
+                tx.motion_curve(moves::ease());
+                state.dismiss(&tag);
+            },
         ))
     });
-    // What is wrong with a VM is on its card, right below.
-    let lines: Vec<Highlight> = server.highlights(now).into_iter().filter(|line| !(line.bad && line.goes == Goes::Vm)).collect();
-    let all = lines.len();
-    let lines = lines.into_iter().take(SHOWN).enumerate().map(|(index, line)| highlight(index, line));
-    let mut shown: Vec<El> = notices.take(SHOWN).chain(lines).collect();
-    if all > SHOWN {
-        shown.push(row().px(4.0).child(say(format!("{} more", all - SHOWN), SMALL, kit::muted_text())));
-    }
-    (!shown.is_empty()).then(|| col().gap(6.0).children(shown))
+    let shown: Vec<_> = notices.take(SHOWN).collect();
+    (!shown.is_empty()).then(|| moves::reveal(col().key("notices").gap(6.0).children(shown)))
 }
 
-fn banner(color: Color, key: String) -> El {
-    row().key(key).px(12.0).py(9.0).gap(10.0).items_center().radius(10.0).fill(color.alpha(0.1)).border(1.0, color.alpha(0.35))
-}
-
-fn highlight(index: usize, line: Highlight) -> El {
+fn highlight(state: &State, line: Highlight) -> El {
+    let visit = state.visit();
     let color = if line.bad { kit::destructive() } else { kit::warning() };
-    moves::joins(banner(color, format!("highlight-{index}")))
-        .press_scale(0.985)
+    moves::joins(kit::message(&icons::ALERT, color).fill(Color::TRANSPARENT).key(line.key.clone()))
         .role("button")
         .focusable(true)
-        .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
+        .focus_ring(2.0, -2.0, kit::primary())
         .cursor(Cursor::Pointer)
-        .hover_fill(color.alpha(0.16))
-        .child(glyph(&icons::ALERT, 15.0, color))
-        .child(say(&*line.text, BODY, kit::foreground()).grow(1.0).min_w(0.0).max_lines(2))
+        .hover_fill(kit::accent())
+        .help(&line.text)
+        .child(say(&*line.text, BODY, kit::foreground()).grow(1.0).min_w(0.0).max_lines(3))
         .child(glyph(&icons::RIGHT, 14.0, kit::muted_text()))
-        .on_press(move |state: &mut State, tx: &mut Tx| match line.goes {
-            Goes::Addresses => open_page(state, tx, "?view=settings&tab=addresses"),
-            _ => state.follow(&line),
+        .on_press(move |state: &mut State, tx: &mut Tx| {
+            if state.visit() != visit
+                || state.menu != Some(Menu::Alerts)
+                || !state
+                    .server()
+                    .highlights(crate::format::now_ms())
+                    .iter()
+                    .any(|current| current.key == line.key && current.goes == line.goes)
+            {
+                return;
+            }
+            match line.goes {
+                Goes::Addresses => open_page(state, tx, "?view=settings&tab=addresses"),
+                _ => {
+                    state.follow(&line.goes, tx);
+                    state.return_to = ReturnTo::Alerts;
+                    tx.focus_when_shown(if state.vm.is_some() { "vm-page" } else { "admin-back" }, false);
+                }
+            }
         })
 }
 
-fn menu_card(state: &State, menu: Menu) -> El {
+fn menu_card(state: &State, menu: Menu, now: i64) -> El {
     let item = |key: String, before: Option<El>, label: &str, detail: Option<&str>, on: bool| {
-        let mut item = row().key(key).role("menuitem").label(label).h(32.0).px(8.0).gap(8.0).items_center().radius(6.0).children(before);
-        item = item.child(say(label, BODY, kit::foreground()).grow(1.0).min_w(0.0).truncate());
+        let spoken = detail.map_or(label.to_owned(), |detail| format!("{label} {detail}"));
+        let mut item = row().key(key).role("menuitem").label(spoken).h(32.0).px(8.0).gap(8.0).items_center().radius(10.0).children(before);
+        item = item.help(label).child(say(label, BODY, kit::foreground()).grow(1.0).min_w(0.0).truncate());
         if let Some(detail) = detail {
             item = item.child(say(detail, SMALL, kit::muted_text()));
         }
-        if on { item.focusable(true).cursor(Cursor::Pointer).focus_highlight(kit::accent()) } else { item.opacity(0.5) }
+        if on {
+            item.focusable(true).cursor(Cursor::Pointer).hover_fill(kit::accent()).focus_highlight(kit::accent())
+        } else {
+            item.disabled(true).opacity(0.5)
+        }
     };
-    let card = col()
+    let card = kit::floating(col(), 16.0)
         .key("menu")
         .role("menu")
         .w(236.0)
-        .padding(4.0)
-        .radius(10.0)
-        .fill(kit::popover())
-        .border(1.0, kit::input_line())
-        .shadow(8.0, 24.0, Color::BLACK.alpha(0.6))
+        .padding(5.0)
         // Up and Down move through it, and the focus goes back to its button.
         .focus_group()
         .modal(true, |state: &mut State| state.menu = None);
     let mut items = col().key("menu-items").shrink().min_h(0.0).scroll(ScrollSpec::default());
     // A menu longer than the room beside its button scrolls.
+    let mut alert_title = None;
     let card = match menu {
+        Menu::Usage => {
+            if let Some(overview) = state.overview() {
+                items = items.child(navigation::usage(overview));
+            }
+            moves::fade(card).anchored_fit("usage", Side::Bottom, Align::Start, 4.0).anchored_in("panel")
+        }
+        Menu::Alerts => {
+            let lines = state.server().highlights(now);
+            if lines.is_empty() {
+                items = items.child(kit::empty("No alerts", None))
+            } else {
+                alert_title = Some(count(lines.len(), "alert"));
+            }
+            for (index, line) in lines.into_iter().enumerate() {
+                if index > 0 {
+                    items = items.child(el().h(1.0).ml(37.0).mr(12.0).fill(kit::line()));
+                }
+                let entry = highlight(state, line);
+                items = items.child(if index == 0 { entry.autofocus() } else { entry });
+            }
+            // Too wide to end under the bell without covering the other side of the header: it ends under the last button.
+            moves::fade(card.w(314.0)).anchored_fit("dashboard", Side::Bottom, Align::End, 4.0).anchored_in("panel")
+        }
         Menu::Servers => {
+            let secondary =
+                !state.adding && state.overview().is_some() && (state.vm.is_some() || !matches!(state.tab, Tab::Vms | Tab::Sessions));
             for (index, server) in state.servers.iter().enumerate() {
                 let color = if server.status == Status::Online { kit::success() } else { kit::faint() };
-                let waiting = server.highlights(now_ms()).len();
-                let detail = if index == state.current { None } else { (waiting > 0).then(|| count(waiting, "alert")) };
+                let current = index == state.current;
+                let detail = if current {
+                    None
+                } else {
+                    let waiting = server.alert_count(now);
+                    (waiting > 0).then(|| count(waiting, "alert"))
+                };
                 let mut entry = item(format!("server-{index}"), Some(kit::dot(color)), server.name(), detail.as_deref(), true);
-                if index == state.current && !state.adding {
+                if index == 0 {
+                    entry = entry.autofocus();
+                }
+                if current && !state.adding {
                     entry = entry.child(glyph(&icons::TICK, 14.0, kit::foreground()));
                 }
-                items = items.child(entry.on_press(move |state: &mut State| state.show_server(index)));
+                items = items.child(entry.on_press(move |state: &mut State, tx: &mut Tx| {
+                    if state.menu != Some(Menu::Servers) {
+                        return;
+                    }
+                    if current && !state.adding && secondary {
+                        state.menu = None;
+                    } else {
+                        state.show_server(index);
+                        state.restore_scroll(tx);
+                    }
+                }));
             }
-            items = items.child(el().h(1.0).my(4.0).fill(kit::line())).child(
-                item("server-add".into(), Some(glyph(&icons::ADD, 14.0, kit::muted_text())), "Add a deployment", None, true)
-                    .on_press(|state: &mut State| state.start_adding()),
-            );
-            moves::menu(card, 0.12).anchored_fit("servers", Side::Bottom, Align::Start, 4.0).anchored_in("panel")
+            if secondary {
+                items = items.child(
+                    item("dashboard".into(), Some(glyph(&icons::OPEN, 14.0, kit::muted_text())), "Open dashboard", None, true).on_press(
+                        |state: &mut State, tx: &mut Tx| {
+                            state.menu = None;
+                            open_dashboard(state, tx);
+                        },
+                    ),
+                );
+            }
+            if !state.adding {
+                items = items.child(el().h(1.0).my(2.0).fill(kit::line())).child(
+                    item("server-add".into(), Some(glyph(&icons::ADD, 14.0, kit::muted_text())), "Add a deployment", None, true)
+                        .on_press(|state: &mut State| state.start_adding()),
+                );
+            }
+            moves::fade(card)
+                .anchored_fit("servers", Side::Bottom, if secondary { Align::End } else { Align::Start }, 4.0)
+                .anchored_in("panel")
         }
         Menu::NewVm | Menu::DefaultProvider => {
+            let mut first = true;
             for provider in state.overview().into_iter().flat_map(|overview| &overview.providers) {
                 let ready = menu == Menu::DefaultProvider || provider.setup.state != "building";
                 let mut entry = item(
@@ -349,68 +488,101 @@ fn menu_card(state: &State, menu: Menu) -> El {
                     entry = entry.child(glyph(&icons::TICK, 14.0, kit::foreground()));
                 }
                 if ready {
+                    if first {
+                        entry = entry.autofocus();
+                        first = false;
+                    }
                     let id = provider.id.clone();
-                    entry = entry.on_press(move |state: &mut State| {
+                    entry = entry.on_press(state.on_server(move |state| {
+                        if state.menu != Some(menu) || state.busy() {
+                            return;
+                        }
                         state.menu = None;
-                        state.call(if menu == Menu::NewVm { vms::create(Some(&id)) } else { settings::make_default(&id) });
-                    });
+                        if !state.overview().is_some_and(|data| {
+                            data.providers.iter().any(|p| p.id == id && (menu == Menu::DefaultProvider || p.setup.state != "building"))
+                        }) {
+                            return;
+                        }
+                        state.call(if menu == Menu::NewVm { vms::create(&id) } else { settings::make_default(&id) });
+                    }));
                 }
                 items = items.child(entry);
             }
             let anchor = if menu == Menu::NewVm { "new-vm" } else { "default-provider" };
-            moves::menu(card, 0.88).anchored_fit(anchor, Side::Bottom, Align::End, 4.0).anchored_in("panel")
+            moves::fade(card).anchored_fit(anchor, Side::Bottom, Align::End, 4.0).anchored_in("panel")
         }
     };
-    card.child(items.scroll_bar_styled(kit::scroll_bar()))
+    let title = match menu {
+        Menu::Servers => "Deployments",
+        Menu::Alerts => alert_title.as_deref().unwrap_or("Alerts"),
+        Menu::Usage => "Usage",
+        Menu::NewVm => "New VM",
+        Menu::DefaultProvider => "Default provider",
+    };
+    // Shorter than its button, which is made to be easy to hit.
+    let heading = row()
+        .h(24.0)
+        .pl(8.0)
+        .items_center()
+        .child(say(title, SMALL_STRONG, kit::muted_text()))
+        .child(spacer())
+        .child(icon_button("close-menu", &icons::CLOSE, "Close", |s: &mut State| s.menu = None));
+    card.child(heading).child(items.scroll_bar_styled(kit::scroll_bar()))
 }
 
 fn confirm_card(title: &str, words: &str, action: &str) -> El {
-    let card = col()
+    let message = col()
+        .key("confirm-message")
+        .focusable(true)
+        .label(title)
+        .shrink()
+        .min_h(0.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::default())
+        .child(say(title, kit::TITLE, kit::foreground()).role("heading").wrap().align(Align::Center))
+        .child(say(words, BODY, kit::muted_text()).wrap().align(Align::Center));
+    let card = kit::floating(col(), 18.0)
         .key("confirm")
+        .max_h_frac(0.9)
         .role("alertdialog")
         .label(title)
         .w(320.0)
         .padding(18.0)
         .gap(8.0)
-        .radius(12.0)
-        .fill(kit::popover())
-        .border(1.0, kit::input_line())
-        .child(say(title, kit::TITLE, kit::foreground()).wrap())
-        .child(say(words, BODY, kit::muted_text()).wrap())
+        .child(message.scroll_bar_styled(kit::scroll_bar()))
         .child(
             row()
                 .pt(10.0)
                 .gap(8.0)
-                .justify_end()
-                .child(button("confirm-cancel", "Cancel", None, Look::Outline, true, |state: &mut State| state.confirm = None).autofocus())
-                .child(button("confirm-go", action, None, Look::Destructive, true, |state: &mut State| state.confirmed())),
+                .child(
+                    button("confirm-cancel", "Cancel", None, Look::Secondary, true, |state: &mut State| state.confirm = None)
+                        .grow(1.0)
+                        .autofocus(),
+                )
+                .child(button("confirm-go", action, None, Look::ConfirmDestructive, true, |state: &mut State| state.confirmed()).grow(1.0)),
         )
         .modal(true, |state: &mut State| state.confirm = None);
     el().key("confirm-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color::BLACK.alpha(0.6))
-        .child(moves::lands(card, 8.0))
+        .fill(Color::BLACK.alpha(0.28))
+        .child(moves::fade(card))
 }
 
 fn toast_card(words: &str, bad: bool) -> El {
     let (image, color) = if bad { (&icons::ALERT, kit::destructive()) } else { (&icons::TICK, kit::success()) };
-    let card = row()
+    let card = kit::floating(row(), 16.0)
         // Another message comes in as one, instead of changing the words of the last.
         .key(format!("toast-{words}"))
-        .role("status")
+        .role(if bad { "alert" } else { "status" })
         .max_w(360.0)
         .px(12.0)
         .py(9.0)
         .gap(8.0)
         .items_center()
-        .radius(10.0)
-        .fill(kit::popover())
-        .border(1.0, kit::input_line())
-        .shadow(6.0, 20.0, Color::BLACK.alpha(0.5))
         .child(glyph(image, 15.0, color))
         .child(say(words, SMALL_STRONG, kit::foreground()).shrink().max_lines(3));
-    row().key("toast-place").pin(Some(0.0), None, Some(0.0), Some(14.0)).justify_center().child(moves::lands(card, 18.0))
+    row().key("toast-place").py(6.0).justify_center().child(moves::fade(card))
 }
 
 #[cfg(test)]
@@ -437,6 +609,9 @@ mod tests {
         panel.frame(0.0);
         assert!(panel.next_wake().is_none());
         panel.update(|state, tx| state.opened(tx));
+        panel.frame(0.0);
+        assert!(panel.next_wake().is_none());
+        panel.update(|state, _| state.say("Hello", false));
         panel.frame(0.0);
         assert!(panel.next_wake().is_some());
     }
@@ -488,7 +663,8 @@ mod tests {
             panel.elements().iter().any(|part| [&part.text, &part.label].into_iter().flatten().any(|text| text.contains("dev@example.com")))
         };
         assert!(!shown(&mut panel));
-        let hidden = panel.elements().into_iter().find(|part| part.label.as_deref() == Some("Show")).unwrap();
+        let hidden =
+            panel.elements().into_iter().find(|part| part.label.as_deref().is_some_and(|label| label.starts_with("Show "))).unwrap();
         let [x, y, w, h] = hidden.rect;
         panel.pointer_down(x + w / 2.0, y + h / 2.0);
         panel.pointer_up(x + w / 2.0, y + h / 2.0);
@@ -517,7 +693,9 @@ mod tests {
         let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
         let mut state = State::new(None);
         state.servers[0].overview = serde_json::from_value(sample["overview"].clone()).unwrap();
-        let mut panel = Runtime::new(state, view, SIZE, Env::new(true, 2.0));
+        let size = (SIZE.0, 320.0);
+        state.room = size.1;
+        let mut panel = Runtime::new(state, view, size, Env::new(true, 2.0));
         let vm = panel.state.overview().unwrap().vms.last().unwrap().id.clone();
         let top = |panel: &mut Runtime<State>| {
             for _ in 0..90 {
@@ -553,7 +731,7 @@ mod tests {
             let mut panel = Runtime::new(State::new(None), view, SIZE, Env::new(true, 2.0));
             let answer = |panel: &mut Runtime<State>| {
                 let overview = serde_json::from_value(sample["overview"].clone()).unwrap();
-                panel.update(move |state, tx| state.receive(state.servers[0].id, crate::link::Event::Overview(Box::new(overview)), tx));
+                panel.update_if(move |state, tx| state.receive(state.servers[0].id, crate::link::Event::Overview(Box::new(overview)), tx));
             };
             let settle = |panel: &mut Runtime<State>| {
                 for _ in 0..90 {
@@ -603,7 +781,7 @@ mod tests {
     }
 
     /// The open panel on `tab` of the sample server, in a window it does not have to fill.
-    fn sample(tab: Tab) -> Runtime<State> {
+    pub(super) fn sample(tab: Tab) -> Runtime<State> {
         let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
         let mut state = State::new(None);
         state.servers[0].overview = serde_json::from_value(sample["overview"].clone()).unwrap();
@@ -614,18 +792,18 @@ mod tests {
         panel
     }
 
-    fn settle(panel: &mut Runtime<State>) {
+    pub(super) fn settle(panel: &mut Runtime<State>) {
         for _ in 0..60 {
             panel.frame(1.0 / 60.0);
         }
     }
 
-    fn press(panel: &mut Runtime<State>, key: Key) {
+    pub(super) fn press(panel: &mut Runtime<State>, key: Key) {
         panel.key(KeyEvent { key, mods: Default::default() });
         settle(panel);
     }
 
-    fn focus(panel: &Runtime<State>) -> Option<String> {
+    pub(super) fn focus(panel: &Runtime<State>) -> Option<String> {
         panel.elements().into_iter().find(|part| part.focused).and_then(|part| part.key)
     }
 

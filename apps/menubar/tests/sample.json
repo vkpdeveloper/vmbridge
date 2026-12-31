@@ -3,9 +3,9 @@
     "bridge": { "id": "b1", "version": "1.1.54", "startedAt": -86400000, "update": { "version": "1.1.55", "how": "dashboard", "installing": false, "error": null } },
     "setup": { "provider": true, "github": true, "agents": true },
     "providers": [
-      { "id": "instabox", "label": "Instabox", "secretsSet": ["apiKey"], "isDefault": true, "setup": { "state": "ready", "updatingSince": null }, "problem": null, "signIn": null },
-      { "id": "boat", "label": "Boat", "secretsSet": [], "isDefault": false, "setup": { "state": "ready", "updatingSince": null }, "problem": null, "signIn": { "connected": true, "account": "dev@example.com" } },
-      { "id": "aws", "label": "AWS", "secretsSet": ["accessKeyId", "secretAccessKey"], "isDefault": false, "setup": { "state": "building", "startedAt": -60000 }, "problem": null, "signIn": null }
+      { "id": "instabox", "defaultIdleMinutes": 5, "label": "Instabox", "secretsSet": ["apiKey"], "isDefault": true, "setup": { "state": "ready", "updatingSince": null }, "problem": null, "signIn": null },
+      { "id": "boat", "defaultIdleMinutes": 30, "label": "Boat", "secretsSet": [], "isDefault": false, "setup": { "state": "ready", "updatingSince": null }, "problem": null, "signIn": { "connected": true, "account": "dev@example.com" } },
+      { "id": "aws", "defaultIdleMinutes": 5, "label": "AWS", "secretsSet": ["accessKeyId", "secretAccessKey"], "isDefault": false, "setup": { "state": "building", "startedAt": -60000 }, "problem": null, "signIn": null }
     ],
     "defaultProvider": "instabox",
     "github": { "login": "vkpdeveloper", "name": "Vaibhav Pathak" },
@@ -15,7 +15,7 @@
       { "id": "a3", "agent": "claude", "method": "auth-token", "name": "Claude, work", "detail": "https://gateway.example.com", "inUse": false, "error": null }
     ],
     "env": ["DATABASE_URL", "NPM_TOKEN", "OPENAI_API_KEY", "SENTRY_AUTH_TOKEN"],
-    "settings": { "machineName": "VM Bridge", "vmSizes": {}, "idleMinutes": 15, "t3Version": null, "agentFeedback": "off", "autoUpdate": true },
+    "settings": { "machineName": "VM Bridge", "vmSizes": {}, "providerIdleMinutes": { "instabox": 15 }, "t3Version": null, "agentFeedback": "off", "autoUpdate": true },
     "clients": [
       { "id": "c1", "name": "MacBook Air", "createdAt": -2592000000, "lastConnectedAt": -60000, "connected": true },
       { "id": "c2", "name": "Mac mini", "createdAt": -5184000000, "lastConnectedAt": -60000, "connected": true },

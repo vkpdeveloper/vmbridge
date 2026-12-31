@@ -1,95 +1,206 @@
-use rune::{Cursor, El, Tx, col, row, spacer};
+use std::borrow::Cow;
+
+use rune::{Cursor, El, Tx, col, row};
 use rune_kit::ScrollBar;
 use serde_json::json;
-use ureq::http::Method;
 
 use super::icons;
-use super::kit::{self, BODY, Look, MONO, SMALL, STRONG, TITLE, button, glyph, icon_button, say};
+use super::kit::{self, BODY, Look, MONO, SMALL, STRONG, TITLE, button, glyph, say};
 use super::moves;
-use super::sessions::session_row;
-use crate::format::{ago, count, gigabytes, list as listed, money};
-use crate::model::{CapySandbox, CapyState, Gpu, Overview, Project, Stats, Traffic, Vm, VmState};
-use crate::state::{Call, Confirm, Menu, State};
+use super::{Lists, sessions};
+use crate::format::{ago, count, gigabytes, lasted, list as listed};
+use crate::model::{CapySandbox, CapyState, Gpu, Overview, Project, Stats, Vm, VmState};
+use crate::state::{Act, Call, Confirm, Machine, Menu, State};
 
-pub fn create(provider: Option<&str>) -> Call {
-    Call::post("/vms", provider.map_or(json!({}), |id| json!({ "provider": id })))
+pub fn create(provider: &str) -> Call {
+    Call::post("/vms", json!({ "provider": provider })).done("VM created")
 }
 
-pub fn list(state: &State, overview: &Overview, now: i64) -> El {
-    let sandboxes = overview.sandboxes();
-    let awake = overview.vms.iter().filter(|vm| vm.state.awake()).count()
-        + sandboxes.iter().filter(|sandbox| sandbox.state == CapyState::Running).count();
-    let total = overview.vms.len() + sandboxes.len();
-    let summary = if total == 0 { "No VMs".into() } else { format!("{awake} of {} awake", count(total, "VM")) };
-    let spent = row()
-        .child(moves::rolling(
-            "spent",
-            &money(overview.budget.spent.amount, overview.budget.spent.partial),
-            kit::NUMBERS,
-            kit::muted_text(),
-        ))
-        .child(say(" this month", SMALL, kit::muted_text()));
-    let several = overview.providers.len() > 1;
-    let ready = overview.providers.iter().any(|provider| provider.setup.state != "building");
-    let new = button("new-vm", "New VM", Some(&icons::ADD), Look::Outline, ready && !state.busy(), move |state: &mut State| {
-        if several { state.menu = Some(Menu::NewVm) } else { state.call(create(None)) }
-    });
-    let head =
-        row().items_center().child(col().gap(1.0).child(say(summary, STRONG, kit::foreground())).child(spent)).child(spacer()).child(new);
-    if total == 0 {
-        return col().gap(12.0).child(head).child(kit::empty("VMs appear when work starts"));
+#[derive(Clone, Copy, Hash)]
+pub(super) enum NewVm<'a> {
+    Disabled,
+    Default(&'a str),
+    ChooseProvider,
+}
+
+impl<'a> NewVm<'a> {
+    pub fn available(state: &State, overview: &'a Overview) -> Self {
+        if state.busy() || overview.providers.iter().all(|p| p.setup.state == "building") {
+            Self::Disabled
+        } else if overview.providers.len() > 1 {
+            Self::ChooseProvider
+        } else {
+            Self::Default(&overview.providers[0].id)
+        }
     }
-    let mut vms: Vec<&Vm> = overview.vms.iter().collect();
-    vms.sort_by_key(|vm| (rank(vm), std::cmp::Reverse(vm.last_activity_at)));
-    let mut cards: Vec<(u8, El)> = vms.into_iter().map(|vm| (rank(vm), card(state, overview, vm, now))).collect();
-    cards.extend(sandboxes.iter().map(|sandbox| (if sandbox.state == CapyState::Running { 1 } else { 4 }, capy_card(state, sandbox))));
-    cards.sort_by_key(|(rank, _)| *rank);
-    col()
-        .gap(12.0)
-        .child(head)
-        .child(col().gap(8.0).children(cards.into_iter().enumerate().map(|(index, (_, card))| moves::arrive(card, index, state.came))))
+
+    pub fn button(self, state: &State) -> El {
+        let provider = match self {
+            Self::Default(id) => Some(id.to_owned()),
+            _ => None,
+        };
+        let button = kit::toolbar_button(
+            "new-vm",
+            &icons::ADD,
+            "New VM",
+            state.on_server(move |s| {
+                let Some(data) = s.overview() else { return };
+                match (provider.as_deref(), NewVm::available(s, data)) {
+                    (None, NewVm::ChooseProvider) => s.menu = Some(Menu::NewVm),
+                    (Some(id), NewVm::Default(current)) if id == current => s.call(create(id)),
+                    _ => {}
+                }
+            }),
+        );
+        match self {
+            Self::Disabled => button.disabled(true).opacity(0.45),
+            _ => button,
+        }
+    }
 }
 
-/// A VM Capy runs a thread in. Capy alone puts it to sleep and deletes it, so it opens nothing.
-fn capy_card(state: &State, sandbox: &CapySandbox) -> El {
-    let (label, dot, color) = match sandbox.state {
-        CapyState::Running => ("Running", kit::success(), kit::success()),
-        CapyState::Asleep => ("Asleep", kit::faint(), kit::muted_text()),
-        CapyState::Deleting => ("Deleting", kit::faint(), kit::muted_text()),
+pub(super) fn list(state: &State, overview: &Overview, lists: &mut Lists) -> El {
+    enum Entry {
+        Vm(usize),
+        Capy(usize),
+    }
+    let mut rows: Vec<_> =
+        overview.vms.iter().enumerate().map(|(i, vm)| (rank(vm), std::cmp::Reverse(vm.last_activity_at), Entry::Vm(i))).collect();
+    rows.extend(
+        overview
+            .sandboxes()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (if s.state == CapyState::Running { 1 } else { 4 }, std::cmp::Reverse(None), Entry::Capy(i))),
+    );
+    if rows.is_empty() {
+        return kit::empty("No VMs yet", Some("They appear when work starts."));
+    }
+    rows.sort_by_key(|(priority, last, _)| (*priority, *last));
+    let now = lists.now;
+    lists.rows(
+        state,
+        rows,
+        2.0,
+        |state, (_, _, entry)| {
+            let data = state.overview().unwrap();
+            match *entry {
+                Entry::Vm(i) => rune::TextStr::from_args(format_args!("unit-{}", data.vms[i].id)),
+                Entry::Capy(i) => rune::TextStr::from_args(format_args!("unit-capy:{}", data.sandboxes()[i].id)),
+            }
+        },
+        move |state, (_, _, entry)| {
+            let data = state.overview().unwrap();
+            match *entry {
+                Entry::Vm(i) => card(state, data, &data.vms[i], now),
+                Entry::Capy(i) => capy_card(state, &data.sandboxes()[i]),
+            }
+        },
+    )
+}
+
+const INSET: f32 = 12.0;
+const LOGO: f32 = super::logos::PROVIDER_SIZE;
+const ROW_GAP: f32 = 11.0;
+
+fn disclosure(state: &State, key: String, id: String, label: String, expanded: bool) -> El {
+    let visit = state.visit();
+    let head = row()
+        .key(key)
+        .role("button")
+        .label(&label)
+        .expanded(expanded)
+        .instant_changes()
+        .instant_entrances()
+        .help(label)
+        .px(INSET)
+        .py(11.0)
+        .items_center()
+        .gap(ROW_GAP)
+        .radius(13.0)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, kit::primary())
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.visit() != visit {
+                return;
+            }
+            tx.motion_curve(moves::ease());
+            s.expanded = (!expanded).then(|| id.clone());
+            let row = format!("unit-{id}");
+            if expanded {
+                tx.keep_on_screen(row);
+            } else {
+                tx.scroll_into_view(row);
+            }
+        });
+    if expanded { head } else { head.hover_fill(kit::muted()) }
+}
+
+fn unit(id: &str, header: El, error: Option<&str>, body: Option<El>) -> El {
+    let mut item = col()
+        .key(format!("unit-{id}"))
+        .fold_glide(rune::Spring::new(0.19, 0.0))
+        .radius(14.0)
+        .continuous_corners()
+        .clip_rounded(14.0)
+        .frame_motion(moves::ease())
+        .child(header);
+    if let Some(error) = error {
+        item = item.child(say(error, SMALL, kit::destructive()).px(INSET).pb(10.0).max_lines(2).help(error));
+    }
+    if let Some(body) = body {
+        let content = col().key(format!("expanded-{id}")).px(INSET).pb(INSET).gap(10.0).child(divider()).child(body);
+        item = item.fill(kit::muted()).child(moves::disclosure(content));
+    }
+    item
+}
+
+fn divider() -> El {
+    rune::el().h(1.0).fill(kit::line())
+}
+
+fn meta(title: El, subtitle: &str) -> El {
+    col().min_w(0.0).grow(1.0).gap(3.0).child(title).child(say(subtitle, SMALL, kit::muted_text()).truncate())
+}
+
+fn capy_card(state: &State, vm: &CapySandbox) -> El {
+    let status = match vm.state {
+        CapyState::Running => "Running",
+        CapyState::Asleep => "Asleep",
+        CapyState::Deleting => "Deleting",
     };
-    let names = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(1.0)
-        .child(say(&*sandbox.name, STRONG, kit::foreground()).truncate())
-        .child(say(&*sandbox.size_label, SMALL, kit::muted_text()).truncate());
-    let managed = row()
-        .px(14.0)
-        .pb(12.0)
-        .gap(8.0)
-        .items_center()
-        .children(kit::mark(state, "capy", 16.0))
-        .child(say("Managed by Capy", BODY, kit::muted_text()))
-        .child(spacer())
-        .children(sandbox.dock.as_ref().map(|dock| say(&**dock, MONO, kit::faint()).min_w(0.0).truncate()));
-    let status = row()
-        .px(14.0)
-        .py(10.0)
-        .gap(8.0)
-        .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
-        .child(kit::dot(dot))
-        .child(moves::swap(&format!("state-{}", sandbox.id), label, BODY, color));
-    col()
-        .key(format!("capy-{}", sandbox.id))
-        .radius(12.0)
-        .fill(kit::card())
-        .border(1.0, kit::line())
-        .opacity(if sandbox.state == CapyState::Running { 1.0 } else { 0.6 })
-        .opacity_motion(rune::tok::motion::DRIFT)
-        .child(row().px(14.0).pt(14.0).pb(12.0).gap(12.0).items_center().child(kit::logo(state, &sandbox.provider, 36.0)).child(names))
-        .child(managed)
-        .child(status)
+    let key = format!("capy-{}", vm.id);
+    let id = format!("capy:{}", vm.id);
+    let expanded = state.expanded.as_deref() == Some(&id);
+    let provider = if vm.provider_label.is_empty() { &vm.provider } else { &vm.provider_label };
+    let mut label = format!("{} · {provider} · {} · {status} · Managed by Capy", vm.name, vm.size_label);
+    if let Some(dock) = &vm.dock {
+        label.push_str(&format!(" · {dock}"));
+    }
+    let title = say(&vm.name, STRONG, kit::foreground()).truncate();
+    let mark = if expanded { Some(glyph(&icons::UP, 16.0, kit::muted_text())) } else { kit::mark(state, "capy", 15.0) };
+    let summary = row().gap(7.0).items_center().child(say(status, SMALL, kit::muted_text())).children(mark);
+    let header = disclosure(state, key, id.clone(), label, expanded)
+        .child(kit::logo(state, &vm.provider, LOGO))
+        .child(meta(title, &vm.size_label))
+        .child(if expanded { summary } else { kit::trailing(summary, None) });
+    let body = expanded.then(|| {
+        let manager = row()
+            .items_center()
+            .gap(8.0)
+            .child(say(provider, SMALL, kit::muted_text()).grow(1.0).min_w(0.0).truncate())
+            .child(say("Managed by Capy", SMALL, kit::foreground()));
+        let dock = vm.dock.as_ref().map(|dock| {
+            row()
+                .gap(12.0)
+                .items_start()
+                .child(say("Dock", SMALL, kit::muted_text()))
+                .child(say(dock, MONO, kit::foreground()).grow(1.0).min_w(0.0).wrap().align(rune::Align::End).help(dock))
+        });
+        col().gap(8.0).child(manager).children(dock)
+    });
+    unit(&id, header, None, body)
 }
 
 /// What runs or needs a look comes first.
@@ -110,146 +221,259 @@ fn projects<'a>(overview: &'a Overview, vm: &'a Vm) -> impl Iterator<Item = &'a 
 
 fn status(vm: &Vm) -> El {
     let (label, dot, color) = kit::vm_state(vm.state, vm.existing_machine);
-    let words = moves::swap(&format!("state-{}", vm.id), label, BODY, color);
+    let words = say(label, BODY, color);
     row().gap(8.0).items_center().child(kit::dot(dot)).child(words)
 }
 
-fn name(vm: &Vm, style: rune::tok::TextStyle) -> El {
-    // As wide as its words, or it would stretch while it flies between its card and its page.
-    row()
-        .matched(format!("vm-name-{}", vm.id))
-        .matched_crop()
-        // Room for the page's larger type while it still has the card's width.
-        .pr(14.0)
-        .self_start()
-        .max_w_full()
-        .min_w(0.0)
-        .child(say(&*vm.name, style, kit::foreground()).truncate())
+pub(super) fn refresh_after(state: &State, vm: &Vm, now: i64) -> Option<i64> {
+    if warning_label(state.overview()?, vm).is_some() {
+        return None;
+    }
+    if let Some(at) = vm.sleeps_at {
+        return sleep_refresh(at, now);
+    }
+    let mut open = vm.open_sessions();
+    let first = open.next();
+    let delay = if state.expanded.as_deref() == Some(&vm.id) || !vm.state.awake() || first.is_none() {
+        (now - vm.last_activity_at? < 60_000).then_some(1_000)?
+    } else {
+        let session = first?;
+        if open.next().is_some() {
+            return None;
+        }
+        let age = now - session.activity.since?;
+        if age < 60_000 {
+            1_000
+        } else if session.activity.state.ongoing() {
+            60_000 - age % 60_000
+        } else {
+            return None;
+        }
+    };
+    Some(delay.clamp(1_000, 30_000))
 }
 
-fn logo(state: &State, vm: &Vm, size: f32) -> El {
-    kit::logo(state, &vm.provider, size).matched(format!("vm-logo-{}", vm.id))
-}
-
-/// A VM as the dashboard's canvas draws it.
 fn card(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
-    let sessions = vm.open_sessions().count();
-    let held = (sessions > 0).then(|| {
-        let total = row()
-            .gap(5.0)
-            .items_center()
-            .label(count(sessions, "open session"))
-            .child(glyph(&icons::MESSAGE, 14.0, kit::faint()))
-            .child(moves::rolling(&format!("sessions-{}", vm.id), &sessions.to_string(), kit::NUMBERS, kit::muted_text()));
-        row().gap(10.0).items_center().child(kit::agents(state, vm.open_sessions().map(|session| session.app))).child(total)
+    let expanded = state.expanded.as_deref() == Some(&vm.id);
+    let open = vm.open_sessions().count();
+    let preview = || (0..=2).flat_map(|rank| vm.open_sessions().filter(move |s| sessions::rank(s.activity.state) == rank));
+    let mut held = Vec::new();
+    let mut matching = projects(overview, vm).inspect(|project| {
+        if expanded {
+            held.push(*project);
+        }
     });
-    let top = row()
-        .px(14.0)
-        .pt(14.0)
-        .pb(12.0)
-        .gap(12.0)
-        .items_center()
-        .child(logo(state, vm, 36.0))
-        .child(col().grow(1.0).min_w(0.0).gap(1.0).child(name(vm, STRONG)).child(say(&*vm.size_label, SMALL, kit::muted_text()).truncate()))
-        .children(held);
-
-    let held: Vec<&Project> = projects(overview, vm).collect();
-    // Three lines at most, so every VM stays easy to reach.
-    let shown = if held.len() > 3 { 2 } else { held.len() };
-    let mut middle = col().px(14.0).pb(12.0).gap(6.0).children(held[..shown].iter().map(|project| {
-        let place = project.vm_ids.iter().position(|id| *id == vm.id).filter(|_| project.vm_ids.len() > 1);
-        row()
+    let first = matching.next();
+    let more = matching.count();
+    let (title, subtitle) = match first {
+        Some(project) if vm.named => (vm.name.as_str(), Cow::Owned(format!("{} · {}", project.title, vm.size_label))),
+        Some(project) => (project.title.as_str(), Cow::Owned(format!("{} · {}", vm.name, vm.size_label))),
+        None => (vm.name.as_str(), Cow::Borrowed(vm.size_label.as_str())),
+    };
+    let (status, _, color) = kit::vm_state(vm.state, vm.existing_machine);
+    let mut label = format!("{} · {} · {} · {} · {}", title, subtitle, vm.provider_label, status, count(open, "open session"));
+    let note = warning_label(overview, vm)
+        .map(|(text, color)| (Cow::Borrowed(text), color))
+        .or_else(|| Some((Cow::Owned(sleeps(vm.sleeps_at?, now)), kit::muted_text())));
+    if let Some((text, _)) = &note {
+        label.push_str(" · ");
+        label.push_str(text);
+    }
+    let warning = || note.as_ref().map(|(text, color)| moves::ends(say(text.as_ref(), SMALL, *color)));
+    let shown = if vm.state.awake() { 2 - usize::from(note.is_some()) } else { 0 };
+    let name = say(title, STRONG, kit::foreground()).truncate();
+    let show_open = !expanded && open > shown;
+    let more = (more > 0).then(|| format!("+{}", count(more, "repo")));
+    let extra: Vec<_> = more.into_iter().chain(show_open.then(|| format!("{open} open"))).collect();
+    let names = if extra.is_empty() {
+        name
+    } else {
+        row().gap(6.0).items_center().child(name.shrink().min_w(0.0)).child(say(extra.join(" · "), SMALL, kit::muted_text()))
+    };
+    let detail = || warning().or_else(|| vm.last_activity_at.map(|at| say(ago(at, now), SMALL, kit::muted_text())));
+    let trailing = if expanded {
+        row().items_center().gap(6.0).children((open > 0).then(|| say(format!("{} open", open), SMALL, kit::muted_text()))).child(glyph(
+            &icons::UP,
+            16.0,
+            kit::muted_text(),
+        ))
+    } else if let Some(session) = preview().next().filter(|_| vm.state.awake()) {
+        let second = warning().or_else(|| preview().nth(1).map(|next| sessions::summary(state, &next))).or_else(|| {
+            let at = session.activity.since?;
+            let time = if session.activity.state.ongoing() { lasted(now - at) } else { ago(at, now) };
+            Some(say(time, SMALL, kit::muted_text()))
+        });
+        kit::trailing(sessions::summary(state, &session), second)
+    } else {
+        kit::trailing(say(status, SMALL, color), detail())
+    }
+    .key(if expanded { "disclosed" } else { "summary" });
+    let header = disclosure(state, format!("vm-{}", vm.id), vm.id.clone(), label, expanded)
+        .child(kit::logo(state, &vm.provider, LOGO))
+        .child(meta(names, &subtitle))
+        .child(trailing);
+    let error = if vm.state == VmState::Error { &vm.error } else { &vm.problem };
+    let body = expanded.then(|| {
+        let facts = row()
             .gap(8.0)
             .items_center()
-            .child(kit::project_icon(state, &project.icon, &project.title))
-            .child(say(&*project.title, BODY, kit::muted_text()).grow(1.0).min_w(0.0).truncate())
-            .children(place.map(|index| say(format!("VM {} of {}", index + 1, project.vm_ids.len()), SMALL, kit::faint())))
-    }));
-    if held.len() > shown {
-        middle = middle.child(say(format!("+{} more", held.len() - shown), BODY, kit::faint()).pl(24.0));
-    } else if held.is_empty() {
-        middle = middle.child(say("No repository yet", BODY, kit::faint()));
-    }
-    let trouble = if vm.state == VmState::Error { vm.error.as_ref() } else { vm.problem.as_ref() };
-    middle = middle.children(trouble.map(|words| say(&**words, SMALL, kit::destructive()).max_lines(2)));
-
-    let bottom = row()
-        .px(14.0)
-        .py(10.0)
-        .gap(12.0)
-        .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
-        .child(status(vm))
-        .child(spacer())
-        .child(note(vm, now));
-    let id = vm.id.clone();
-    let card = col()
-        .key(format!("vm-{}", vm.id))
-        .role("button")
-        .label(&*vm.name)
-        .radius(12.0)
-        .fill(kit::card())
-        .focusable(true)
-        .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
-        .cursor(Cursor::Pointer)
-        .hover_fill(kit::muted())
-        .press_scale(0.985)
-        .opacity(if vm.state == VmState::Sleeping { 0.6 } else { 1.0 })
-        // Slowly, as it falls asleep.
-        .opacity_motion(rune::tok::motion::DRIFT)
-        .on_press(move |state: &mut State| state.show_vm(id.clone()))
-        .child(top)
-        .child(middle)
-        .child(bottom)
-        .children(state.server().woke(&vm.id).map(moves::sheen));
-    if vm.state.settling() { card.border(1.0, kit::primary().alpha(0.6)).border_dash(4.0, 4.0) } else { card.border(1.0, kit::line()) }
+            .child(say(format!("{} · {status}", vm.provider_label), SMALL, kit::muted_text()).grow(1.0).min_w(0.0).truncate())
+            .children(detail());
+        let mut repos = col().gap(6.0);
+        if held.is_empty() {
+            repos = repos.child(say("No repository yet", SMALL, kit::muted_text()));
+        }
+        for project in &held {
+            let place = project.vm_ids.iter().position(|id| id == &vm.id).filter(|_| project.vm_ids.len() > 1);
+            repos = repos.child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(kit::project_icon(state, &project.icon, &project.title))
+                    .child(say(told_apart(project, &held), BODY, kit::foreground()).grow(1.0).min_w(0.0).truncate())
+                    .children(place.map(|n| say(format!("VM {} of {}", n + 1, project.vm_ids.len()), SMALL, kit::muted_text()))),
+            );
+        }
+        let mut body = col().gap(12.0).child(facts).child(repos);
+        if open > 0 {
+            let mut sessions = col().gap(7.0);
+            for session in preview().take(3) {
+                sessions = sessions.child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(kit::agent_mark(state, session.app, 16.0))
+                        .child(say(session.title, BODY, kit::foreground()).grow(1.0).min_w(0.0).truncate().help(session.title))
+                        .child(super::sessions::status_label(&session)),
+                );
+            }
+            if open > 3 {
+                let mut more = row().gap(6.0).items_center();
+                let mut seen = Vec::new();
+                for (index, session) in preview().enumerate() {
+                    let name = match session.app {
+                        crate::model::App::T3(Some(agent)) => agent.kind.as_deref().unwrap_or(&agent.name),
+                        crate::model::App::T3(None) => "t3code",
+                        crate::model::App::OpenCode(_) => "opencode",
+                    };
+                    if !seen.contains(&name) {
+                        seen.push(name);
+                        if index >= 3 {
+                            more = more.child(kit::agent_mark(state, session.app, 16.0));
+                        }
+                    }
+                }
+                sessions = sessions.child(more.child(say(format!("+{} more in Details", open - 3), SMALL, kit::muted_text())));
+            }
+            body = body.child(divider()).child(sessions);
+        }
+        let id = vm.id.clone();
+        let visit = state.visit();
+        let details = button("vm-details", "Details", None, Look::Secondary, true, move |state: &mut State, tx: &mut Tx| {
+            if state.visit() != visit || state.overview().and_then(|data| data.vm(&id)).is_none() {
+                return;
+            }
+            state.remember_row("page-content", format!("unit-{id}"), tx);
+            state.show_vm(id.clone());
+            tx.focus_when_shown("vm-page", false);
+        });
+        body.child(power_actions(state, overview, vm).child(details.flex_basis(0.0).grow(1.0)))
+    });
+    unit(&vm.id, header, error.as_deref(), body)
 }
 
-/// What the user may want to know next about a VM. The dashboard's words, then when it sleeps or last did something.
-fn note(vm: &Vm, now: i64) -> El {
-    let alert = |words: &str, color| row().gap(6.0).items_center().child(glyph(&icons::ALERT, 14.0, color)).child(say(words, BODY, color));
-    let quiet = |words: String| moves::ends(say(words, BODY, kit::muted_text()));
-    if vm.stats.as_ref().is_some_and(|stats| stats.high_memory) {
-        alert("High memory", kit::destructive())
+fn warning_label(overview: &Overview, vm: &Vm) -> Option<(&'static str, rune::Color)> {
+    if vm.full_disk.is_some() {
+        Some(("Disk full", kit::destructive()))
+    } else if overview.moving(vm) {
+        Some((if vm.moving_from.is_some() { "Being filled" } else { "Moving" }, kit::primary()))
+    } else if vm.moving_from.is_some() {
+        Some(("Incomplete copy", kit::warning()))
+    } else if vm.moved_to.is_some() {
+        Some(("Moved", kit::muted_text()))
+    } else if vm.distrusted.is_some() {
+        Some(("Not trusted", kit::warning()))
+    } else if vm.sleep_when_done {
+        Some(("Sleep scheduled", kit::muted_text()))
+    } else if vm.stats.as_ref().is_some_and(|stats| stats.high_memory) {
+        Some(("High memory", kit::destructive()))
     } else if vm.spot_risk.as_ref().is_some_and(|risk| risk.level == "high") {
-        alert("Likely to stop", kit::warning())
+        Some(("Likely to stop", kit::warning()))
     } else if let Some(update) = &vm.t3_update {
-        quiet(if update.installing { "Updating T3" } else { "T3 update pending" }.into())
+        Some((if update.installing { "Updating T3" } else { "T3 update pending" }, kit::muted_text()))
     } else if vm.update_pending {
-        quiet("Update pending".into())
+        Some(("Update pending", kit::muted_text()))
     } else if vm.skills_pending {
-        quiet("Sync pending".into())
-    } else if let Some(at) = vm.sleeps_at {
-        quiet(sleeps(at, now))
+        Some(("Sync pending", kit::muted_text()))
     } else {
-        quiet(vm.last_activity_at.map_or(String::new(), |at| ago(at, now)))
+        None
     }
+}
+
+pub(super) fn sleep_refresh(at: i64, now: i64) -> Option<i64> {
+    (at > now).then(|| ((at - now - 1) % 60_000 + 1).clamp(1_000, 30_000))
 }
 
 fn sleeps(at: i64, now: i64) -> String {
     if at <= now { "Sleeps soon".into() } else { format!("Sleeps in {} min", (at - now + 59_999) / 60_000) }
 }
 
-pub fn details(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
+pub(super) fn detail_tab(state: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if key.key != rune::Key::Tab || key.mods.cmd || key.mods.ctrl || key.mods.alt {
+        return false;
+    }
+    let Some(overview) = state.overview() else { return false };
+    let Some(vm) = state.vm.as_deref().and_then(|id| overview.vm(id)) else { return false };
+    let no_actions = state.busy() || overview.moving(vm);
+    if key.mods.shift && tx.focused() == Some("vm-back") {
+        if !no_actions {
+            return false;
+        }
+        tx.focus_previous_in("vm-page", true);
+    } else if key.mods.shift {
+        tx.focus_previous_in("panel", true);
+    } else {
+        if tx.focused() == Some("vm-delete") {
+            return false;
+        }
+        if no_actions
+            && let Some(id) = tx.focused().and_then(|key| key.strip_prefix("pull-"))
+            && vm.all_sessions().filter(|session| session.pull_request.is_some()).last().is_some_and(|session| session.id == id)
+        {
+            return false;
+        }
+        tx.focus_next_in("panel", true);
+    }
+    state.detail_tab_order = true;
+    true
+}
+
+pub(super) fn details(state: &State, overview: &Overview, index: usize, lists: &mut Lists) -> El {
+    let vm = &overview.vms[index];
+    let now = lists.now;
     let head = row()
         .h(56.0)
         .px(12.0)
         .gap(10.0)
         .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
-        .child(icon_button("vm-back", &icons::BACK, "Back", |state: &mut State, tx: &mut Tx| state.close_vm(tx)))
-        .child(logo(state, vm, 32.0))
-        .child(col().grow(1.0).min_w(0.0).gap(1.0).child(name(vm, TITLE)).child(moves::after(status(vm))));
+        .border_sides([0.0, 0.0, 1.0, 0.0], kit::line())
+        .child(super::navigation::back_button("vm-back", super::navigation::back_label(state)))
+        .child(kit::logo(state, &vm.provider, LOGO))
+        .child(
+            col().grow(1.0).min_w(0.0).gap(1.0).child(say(&vm.name, TITLE, kit::foreground()).truncate().help(&vm.name)).child(status(vm)),
+        )
+        .child(super::navigation::deployment(state).max_w(112.0));
 
     // In the dashboard's order. What VM Bridge last did goes before the sessions, which can be hundreds.
-    let mut body = col().gap(20.0).child(facts(vm, now));
+    let mut body = col().gap(20.0).child(facts(overview, vm, now));
+    if vm.full_disk.is_some() {
+        body = body.child(kit::problem("Disk full. Free up space before continuing."));
+    }
     if let Some(risk) = vm.spot_risk.as_ref().filter(|risk| !risk.reasons.is_empty()) {
-        let (words, fill, border) = match risk.level.as_str() {
-            "high" => (kit::foreground(), kit::warning().alpha(0.1), kit::warning().alpha(0.4)),
-            _ => (kit::muted_text(), kit::card(), kit::line()),
-        };
-        let words = say(risk.reasons.join(" "), BODY, words).wrap();
-        body = body.child(col().px(12.0).py(10.0).radius(8.0).fill(fill).border(1.0, border).child(words));
+        let high = risk.level == "high";
+        let surface =
+            if high { kit::message(&icons::ALERT, kit::warning()) } else { row().px(12.0).py(9.0).radius(12.0).fill(kit::card()) };
+        body = body.child(surface.child(say(risk.reasons.join(" "), BODY, kit::foreground()).grow(1.0).min_w(0.0).wrap()));
     }
     body = body.children(vm.error.as_ref().map(|words| kit::problem(words)));
     body = body.children(vm.problem.as_ref().filter(|_| vm.state != VmState::Error).map(|words| kit::problem(words)));
@@ -259,28 +483,29 @@ pub fn details(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
 
     let repositories: Vec<El> = projects(overview, vm)
         .map(|project| {
-            let branch = project.branch.as_ref().map(|branch| say(&**branch, MONO, kit::muted_text()).truncate());
+            let branch = project.branch.as_deref().unwrap_or_default();
+            let branch = say(branch, MONO, kit::muted_text()).max_w(180.0).truncate();
             row()
                 .pl(12.0)
                 .items_center()
                 .child(kit::project_icon(state, &project.icon, &project.title))
-                .child(kit::entry(&*project.title, branch, rune::el()).grow(1.0).min_w(0.0))
+                .child(kit::entry(&*project.title, None, branch).grow(1.0).min_w(0.0))
         })
         .collect();
-    let repositories = if repositories.is_empty() { kit::empty("None yet. Clone one from T3") } else { kit::rows(repositories) };
+    let repositories = if repositories.is_empty() { kit::nothing("None yet. Clone one from T3.") } else { kit::rows(repositories) };
     body = body.child(kit::section("Repositories", None, repositories));
-    body = body.children(activity(&state.server().log, &vm.id, now));
+    body = body.children(activity(state, &vm.id, now));
 
-    let sessions: Vec<El> = vm.all_sessions().map(|session| session_row(state, overview, &session, now, false)).collect();
-    let sessions = if sessions.is_empty() { kit::empty("No sessions") } else { col().gap(6.0).children(sessions) };
+    let sessions = sessions::on_vm(state, overview, index, lists);
     body = body.child(kit::section("Sessions", None, sessions));
 
     // Mostly things to read, with little to move the focus to: it takes the focus itself, and Up and Down scroll it.
-    let page = super::scroller("vm", body).focusable(true).label(&*vm.name).focus_ring(2.0, -2.0, kit::primary().alpha(0.5));
-    col().shrink().min_h(0.0).child(head).child(page.scroll_bar_styled(kit::scroll_bar())).child(actions(state, overview, vm))
+    let page = super::scroller("vm", body).focusable(true).label(&*vm.name).focus_ring(2.0, -2.0, kit::primary());
+    let page = super::paged(page, None).scroll_bar_styled(kit::scroll_bar());
+    col().shrink().min_h(0.0).child(head).child(page).children(super::pager(state, "vm-page")).child(actions(state, overview, vm))
 }
 
-fn facts(vm: &Vm, now: i64) -> El {
+fn facts(overview: &Overview, vm: &Vm, now: i64) -> El {
     let (size, place, missing) = match vm.provider.as_str() {
         "ssh" => ("Machine", "Address", "Not picked yet"),
         "aws" => ("Machine", "Instance", "Not created"),
@@ -289,10 +514,11 @@ fn facts(vm: &Vm, now: i64) -> El {
     // An SSH machine's ID is its address, then the VM that has it.
     let id = vm.sandbox_id.as_ref().map(|id| if vm.provider == "ssh" { id.split('#').next().unwrap_or(id).into() } else { id.clone() });
     let or = |value: &Option<String>, missing: &str| value.clone().unwrap_or_else(|| missing.into());
+    let place: String = place.into();
     let mut facts: Vec<(String, String)> = vec![
         ("Provider".into(), vm.provider_label.clone()),
         (size.into(), vm.size_label.clone()),
-        (place.into(), or(&id, missing)),
+        (place.clone(), or(&id, missing)),
         ("T3".into(), or(&vm.t3_version, "Not installed")),
         ("Created".into(), ago(vm.created_at, now)),
         ("Last activity".into(), vm.last_activity_at.map_or("never".into(), |at| ago(at, now))),
@@ -300,22 +526,32 @@ fn facts(vm: &Vm, now: i64) -> El {
     if let Some(at) = vm.sleeps_at {
         facts.push(("Sleeps".into(), if at <= now { "Soon".into() } else { format!("In {} min", (at - now + 59_999) / 60_000) }));
     }
+    if let Some(target) = &vm.moved_to {
+        facts.push(("Moved to".into(), target.clone()));
+    } else if let Some(source) = &vm.moving_from {
+        let label = if overview.moving(vm) { "Move from" } else { "Incomplete copy of" };
+        facts.push((label.into(), source.clone()));
+    } else if overview.moving(vm) {
+        facts.push(("Move".into(), "In progress".into()));
+    }
     if let Some(risk) = &vm.spot_risk {
         facts.push((format!("Chance {} stops it", vm.provider_label), sentence(&risk.level)));
     }
-    col().gap(8.0).children(facts.into_iter().map(|(label, value)| {
+    kit::boxed(col().gap(8.0).children(facts.into_iter().map(|(label, value)| {
+        // Only what someone may copy into a terminal reads as code.
+        let style = if label == place && id.is_some() { MONO } else { kit::SMALL };
         row()
             .gap(24.0)
             .justify_between()
             .items_center()
             .child(say(label, BODY, kit::muted_text()))
-            .child(moves::ends(say(value, MONO, kit::foreground()).shrink().truncate()))
-    }))
+            .child(moves::ends(say(value, style, kit::foreground()).shrink().truncate()))
+    })))
 }
 
 fn resources(stats: Option<&Stats>, now: i64) -> El {
     let Some(stats) = stats else {
-        return kit::section("Resources", None, say("Measuring", BODY, kit::muted_text()));
+        return kit::section("Resources", None, kit::nothing("Measuring"));
     };
     let whole = |share: f32| format!("{}%", (share * 100.0).round());
     let memory = stats.memory.map(|memory| kit::meter("Memory", gigabytes(memory.used, memory.total), memory.share(), stats.high_memory));
@@ -331,13 +567,13 @@ fn resources(stats: Option<&Stats>, now: i64) -> El {
     });
     let updated = moves::ends(say(format!("Updated {}", ago(stats.at, now)), SMALL, kit::faint()));
     let content = col().gap(12.0).children(memory).children(pressure).children(cpu).children(disk).children(gpus);
-    kit::section("Resources", Some(updated), content)
+    kit::section("Resources", Some(updated), kit::boxed(content))
 }
 
 /// One number of a VM that has no limit to fill.
 fn reading(label: &str, value: String, high: bool) -> El {
     let color = if high { kit::destructive() } else { kit::foreground() };
-    row().justify_between().items_center().child(say(label, BODY, kit::muted_text())).child(moves::ends(say(value, MONO, color)))
+    row().justify_between().items_center().child(say(label, BODY, kit::muted_text())).child(moves::ends(say(value, kit::SMALL, color)))
 }
 
 fn gpu(gpu: &Gpu, label: &str, whole: impl Fn(f32) -> String) -> Vec<El> {
@@ -362,11 +598,11 @@ fn gpu(gpu: &Gpu, label: &str, whole: impl Fn(f32) -> String) -> Vec<El> {
 }
 
 /// The last things VM Bridge did with this VM, newest first.
-fn activity(log: &[Traffic], vm: &str, now: i64) -> Option<El> {
-    let events =
-        log.iter().rev().filter(|event| event.vm_id.as_deref() == Some(vm) && matches!(event.kind.as_str(), "provider" | "system"));
-    let lines: Vec<El> = events
-        .take(5)
+fn activity(state: &State, vm: &str, now: i64) -> Option<El> {
+    let lines: Vec<El> = state
+        .server()
+        .log
+        .for_vm(vm)
         .map(|event| {
             let failed = event.status.as_deref() == Some("error");
             let words = match (&event.reason, failed) {
@@ -377,10 +613,10 @@ fn activity(log: &[Traffic], vm: &str, now: i64) -> Option<El> {
                 .gap(12.0)
                 .items_start()
                 .child(say(words, BODY, if failed { kit::destructive() } else { kit::foreground() }).grow(1.0).min_w(0.0).max_lines(2))
-                .child(say(ago(event.at, now), kit::NUMBERS, kit::muted_text()).pt(1.0))
+                .child(say(ago(event.at, now), kit::SMALL, kit::muted_text()).pt(1.0))
         })
         .collect();
-    (!lines.is_empty()).then(|| kit::section("Recent activity", None, col().gap(8.0).children(lines)))
+    (!lines.is_empty()).then(|| kit::section("Recent activity", None, kit::boxed(col().gap(8.0).children(lines))))
 }
 
 /// "wake VM" reads as "Wake VM".
@@ -389,53 +625,111 @@ fn sentence(words: &str) -> String {
     letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Power {
+    Sleep,
+    CancelSleep,
+    Wake,
+    Create,
+}
+
+fn power_options(overview: &Overview, vm: &Vm) -> [Option<Power>; 2] {
+    if overview.moving(vm) {
+        return [None, None];
+    }
+    let failed = vm.state == VmState::Error;
+    let can_sleep = vm.state.awake() || (failed && vm.sandbox_id.is_some());
+    let can_wake = (failed || vm.state == VmState::Sleeping || vm.state.settling())
+        && vm.distrusted.is_none()
+        && vm.moved_to.is_none()
+        && vm.moving_from.is_none();
+    [
+        can_sleep.then_some(if vm.sleep_when_done { Power::CancelSleep } else { Power::Sleep }),
+        can_wake.then_some(if failed && vm.sandbox_id.is_none() { Power::Create } else { Power::Wake }),
+    ]
+}
+
+fn power_actions(state: &State, overview: &Overview, vm: &Vm) -> El {
+    row().gap(8.0).children(power_options(overview, vm).into_iter().flatten().map(|action| {
+        let (key, label, icon, route) = match action {
+            Power::Sleep => ("vm-sleep", "Sleep", &icons::MOON, "sleep"),
+            Power::CancelSleep => ("vm-cancel-sleep", "Cancel sleep", &icons::MOON, "sleep"),
+            Power::Wake => ("vm-wake", "Wake", &icons::POWER, "wake"),
+            Power::Create => ("vm-create", "Try again", &icons::POWER, "create"),
+        };
+        let id = vm.id.clone();
+        let created = vm.created_at;
+        let press = state.on_server(move |s| {
+            let Some(data) = s.overview() else { return };
+            let Some(vm) = data.vm(&id) else { return };
+            if s.busy() || vm.created_at != created || vm.state.settling() || !power_options(data, vm).contains(&Some(action)) {
+                return;
+            }
+            let path = format!("/vms/{id}/{route}");
+            s.call(if action == Power::CancelSleep { Call::delete(path) } else { Call::post(path, json!({})) });
+        });
+        button(key, label, Some(icon), Look::Secondary, !state.busy() && !vm.state.settling(), press).flex_basis(0.0).grow(1.0)
+    }))
+}
+
 fn actions(state: &State, overview: &Overview, vm: &Vm) -> El {
-    let free = !state.busy();
-    let mut bar = row().padding(12.0).gap(8.0).border_sides([1.0, 0.0, 0.0, 0.0], kit::line());
-    if vm.state.awake() || vm.state == VmState::Error {
-        let path = format!("/vms/{}/sleep", vm.id);
-        bar = bar.child(
-            button("vm-sleep", "Sleep", Some(&icons::MOON), Look::Outline, free, move |state: &mut State| {
-                state.call(Call::post(path.clone(), json!({})))
-            })
-            .grow(1.0),
-        );
-    }
-    if !vm.state.awake() {
-        let path = format!("/vms/{}/wake", vm.id);
-        bar = bar.child(
-            button("vm-wake", "Wake", Some(&icons::POWER), Look::Outline, free && !vm.state.settling(), move |state: &mut State| {
-                state.call(Call::post(path.clone(), json!({})));
-            })
-            .grow(1.0),
-        );
-    }
-    let confirm = removal(overview, vm);
+    let free = !state.busy() && !overview.moving(vm);
+    let bar = power_actions(state, overview, vm).padding(12.0).border_sides([1.0, 0.0, 0.0, 0.0], kit::line());
+    let id = vm.id.clone();
+    let action = if vm.existing_machine { "Release" } else { "Delete" };
     bar.child(
-        button("vm-delete", confirm.action, Some(&icons::TRASH), Look::Destructive, free, move |state: &mut State| {
-            state.confirm = Some(confirm.clone())
-        })
+        button(
+            "vm-delete",
+            action,
+            Some(&icons::TRASH),
+            Look::Destructive,
+            free,
+            state.on_server(move |state| {
+                if state.vm.as_ref() == Some(&id) {
+                    state.confirm = state.overview().and_then(|data| removal(data, &id));
+                }
+            }),
+        )
+        .flex_basis(0.0)
         .grow(1.0),
     )
 }
 
 /// What deleting a VM loses, in the dashboard's words. A machine the user already has is released instead.
-fn removal(overview: &Overview, vm: &Vm) -> Confirm {
+pub(crate) fn removal(overview: &Overview, id: &str) -> Option<Confirm> {
+    let vm = overview.vm(id)?;
+    if overview.moving(vm) {
+        return None;
+    }
     let action = if vm.existing_machine { "Release" } else { "Delete" };
-    let held: Vec<&Project> = projects(overview, vm).collect();
     let text = if vm.existing_machine && vm.provider == "aws" {
-        // From an older VM Bridge, whose AWS VMs were instances the user picked.
         "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads are cleared when a VM uses it again.".into()
     } else if vm.existing_machine {
-        "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.".into()
-    } else if held.is_empty() {
-        "Its disk and any work that is not pushed are lost.".into()
+        let mut warning = String::from(
+            "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads and workflows, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.",
+        );
+        if vm.distrusted.is_some() {
+            warning.push_str(" A new VM can then use this machine. If you do not trust it, take it off your list in Accounts first.");
+        }
+        warning
+    } else if let Some(target) = &vm.moved_to {
+        format!("Everything in /workspace moved to {target}. Files elsewhere on this VM are lost.")
     } else {
-        let names: Vec<String> = held.iter().map(|project| told_apart(project, &held)).collect();
-        format!("It holds {}. Its disk and any work that is not pushed are lost.", listed(&names))
+        let held: Vec<_> = projects(overview, vm).collect();
+        let mut warning = if vm.workflows.is_empty() {
+            String::from("Its disk and any work that is not pushed are lost.")
+        } else {
+            format!("Its T3 workflows ({}), its disk and any work that is not pushed are lost.", listed(&vm.workflows))
+        };
+        if !held.is_empty() {
+            let names: Vec<_> = held.iter().map(|project| told_apart(project, &held)).collect();
+            warning.push_str(&format!(" It holds {}.", listed(&names)));
+        }
+        warning
     };
-    let call = Call { method: Method::DELETE, path: format!("/vms/{}", vm.id), body: None, done: None };
-    Confirm { title: format!("{action} {}?", vm.name), text, action, call }
+    let call = Call::delete(format!("/vms/{}", vm.id));
+    let machine = Machine { vm: vm.id.clone(), provider: vm.provider.clone(), sandbox: vm.sandbox_id.clone(), created_at: vm.created_at };
+    Some(Confirm { machine: Some(machine), title: format!("{action} {}?", vm.name), text, action, act: Act::Call(call) })
 }
 
 /// A project's name, with its owner's when another one here has the same.

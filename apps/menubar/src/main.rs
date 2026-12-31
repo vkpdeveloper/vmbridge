@@ -6,10 +6,11 @@ mod format;
 mod link;
 mod model;
 mod saved;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 mod scenes;
 mod state;
 mod t3;
+mod traffic;
 mod ui;
 mod updater;
 
@@ -17,9 +18,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rune::{
-    App, AppHandle, AppSpec, ColorScheme, Display, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowOptions,
-};
+use rune::{App, AppHandle, AppSpec, Display, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowOptions};
 
 use format::now_ms;
 use state::{State, read_permission};
@@ -37,6 +36,10 @@ static CLOSED_AT: AtomicI64 = AtomicI64::new(0);
 
 type SharedTray = Arc<Mutex<Option<Tray>>>;
 
+fn panel_options() -> WindowOptions {
+    WindowOptions::launcher_panel().macos(|mac| mac.corner_radius(ui::RADIUS).shadow(true))
+}
+
 fn main() {
     rune::set_app_id(saved::APP_ID);
     let spec = AppSpec::<State> {
@@ -44,7 +47,7 @@ fn main() {
         families: FAMILIES,
         setup: Some(|state, waker| state.load_logos(waker)),
         poll: Some(|state, _, tx| {
-            let gone = state.expire(now_ms());
+            let gone = state.expire(tx.unix_ms());
             if gone {
                 // Time caused it, not the user, and Rune would drop the message at once.
                 tx.animated();
@@ -77,9 +80,9 @@ fn main() {
         .windowless()
         .keep_running()
         .accessory()
-        .color_scheme(ColorScheme::Dark)
+        .max_native_materials(ui::MATERIAL_LIMIT)
         .fit_content_height()
-        .window_options(WindowOptions::launcher_panel().macos(|mac| mac.shadow(true)))
+        .window_options(panel_options())
         .on_focus(|_, focused, tx| {
             if !focused {
                 tx.close_window();
@@ -96,6 +99,7 @@ fn main() {
         .on_close(|state, _| {
             CLOSED_AT.store(now_ms(), Ordering::Relaxed);
             state.open = false;
+            state.detail_tab_order = false;
             state.menu = None;
             state.confirm = None;
         })
@@ -229,6 +233,16 @@ mod tests {
         let start = names + short(names + 4) + short(record + 10);
         let letters: Vec<u16> = (0..short(record + 8) / 2).map(|index| short(start + 2 * index) as u16).collect();
         String::from_utf16(&letters).unwrap()
+    }
+
+    #[test]
+    fn the_window_clips_native_glass_and_its_shadow_to_the_panel_curve() {
+        let options = panel_options();
+        assert!(options.transparent && options.borderless);
+        let native = options.extra.unwrap().native.unwrap();
+        assert_eq!(native.corner_radius, Some(ui::RADIUS));
+        assert!(!native.corner_curve_circular);
+        assert_eq!(native.shadow, Some(true));
     }
 
     #[test]

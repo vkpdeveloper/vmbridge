@@ -22,14 +22,14 @@ pub fn elapsed(since: i64, now: i64) -> String {
     if seconds < 60 { format!("{seconds}s") } else { format!("{}m {:02}s", seconds / 60, seconds % 60) }
 }
 
-/// "30s ago", "5 min ago", "2 h ago" or "3 d ago".
+/// "30s ago", "5m ago", "2h ago" or "3d ago".
 pub fn ago(at: i64, now: i64) -> String {
     let seconds = (now - at).max(0) as f64 / 1000.0;
     match seconds.round() as i64 {
         seconds @ 0..60 => format!("{seconds}s ago"),
-        seconds @ 60..3600 => format!("{} min ago", (seconds as f64 / 60.0).round()),
-        seconds @ 3600..86_400 => format!("{} h ago", (seconds as f64 / 3600.0).round()),
-        seconds => format!("{} d ago", (seconds as f64 / 86_400.0).round()),
+        seconds @ 60..3600 => format!("{}m ago", (seconds as f64 / 60.0).round()),
+        seconds @ 3600..86_400 => format!("{}h ago", (seconds as f64 / 3600.0).round()),
+        seconds => format!("{}d ago", (seconds as f64 / 86_400.0).round()),
     }
 }
 
@@ -115,7 +115,7 @@ mod tests {
         assert_eq!([lasted(12_400), lasted(200_000), lasted(3_900_000)], ["12s", "3m", "1h 5m"]);
         assert_eq!([elapsed(0, 42_900), elapsed(0, 185_000)], ["42s", "3m 05s"]);
         let times = [30_000, 300_000, 7_200_000, 260_000_000];
-        assert_eq!(times.map(|now| ago(0, now)), ["30s ago", "5 min ago", "2 h ago", "3 d ago"]);
+        assert_eq!(times.map(|now| ago(0, now)), ["30s ago", "5m ago", "2h ago", "3d ago"]);
         assert_eq!(times.map(|now| ended(0, now)), ["just now", "5m ago", "2h ago", "3d ago"]);
         assert_eq!([money(0.0, false), money(0.004, false), money(12.5, true)], ["$0.00", "<$0.01", "$12.50 +"]);
         assert_eq!([money(999.0, false), money(1234.5, false), money(1_234_567.0, false)], ["$999.00", "$1,234.50", "$1,234,567.00"]);

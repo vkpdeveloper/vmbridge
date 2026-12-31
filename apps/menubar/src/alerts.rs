@@ -3,10 +3,8 @@
 use std::collections::HashMap;
 
 use crate::format::{clock, money, percent};
-use crate::model::{Budget, BudgetLevel, Notice, Overview, SessionState, Traffic, Vm, VmState};
-
-/// A device whose last request failed this recently shows as failing, as in the dashboard.
-const FAILING_MS: i64 = 10 * 60_000;
+use crate::model::{Budget, BudgetLevel, Notice, Overview, SessionState, Vm, VmState};
+use crate::traffic::Recent;
 
 /// Finds what is new in each overview of one VM Bridge.
 #[derive(Default)]
@@ -26,7 +24,7 @@ impl News {
                 Some(problem) if self.told.get(&vm.id).is_some_and(|told| told == problem) => {}
                 Some(problem) => {
                     self.told.insert(vm.id.clone(), problem.to_owned());
-                    if !explained(&vm.id) {
+                    if before.is_some() && !explained(&vm.id) {
                         notices.push(Notice { tag: vm.id.clone(), title: format!("{} has a problem", vm.name), body: problem.to_owned() });
                     }
                 }
@@ -36,23 +34,40 @@ impl News {
             }
         }
         let Some(before) = before else { return Vec::new() };
-        let old_sessions: HashMap<&str, SessionState> =
-            before.vms.iter().flat_map(|vm| vm.all_sessions()).map(|session| (session.id, session.activity.state)).collect();
-        for vm in &after.vms {
-            for session in vm.all_sessions() {
+        let mut candidates = after
+            .vms
+            .iter()
+            .flat_map(|vm| vm.all_sessions())
+            .filter(|session| {
                 let state = session.activity.state;
-                if old_sessions.get(session.id) == Some(&state) {
-                    continue;
+                state.needs_you() || state == SessionState::Failed
+            })
+            .peekable();
+        if let Some(first) = candidates.next() {
+            let previous = before.vms.iter().flat_map(|vm| vm.all_sessions()).map(|session| (session.id, session.activity.state));
+            let mut check = |session: crate::model::Session, old: Option<SessionState>| {
+                let state = session.activity.state;
+                if old == Some(state) {
+                    return;
                 }
                 let what = match state {
                     SessionState::Approval => "needs approval",
                     SessionState::Input => "needs your input",
-                    // Found already failed, as on a VM that just woke, it is not news.
-                    SessionState::Failed if old_sessions.contains_key(session.id) => "failed",
-                    _ => continue,
+                    SessionState::Failed if old.is_some() => "failed",
+                    _ => return,
                 };
-                let project = after.project(session.project_id).map_or(vm.name.as_str(), |project| project.title.as_str());
-                notices.push(Notice { tag: vm.id.clone(), title: format!("{project} {what}"), body: session.title.to_owned() });
+                let project = after.project(session.project_id).map_or(session.vm.name.as_str(), |project| project.title.as_str());
+                notices.push(Notice { tag: session.vm.id.clone(), title: format!("{project} {what}"), body: session.title.to_owned() });
+            };
+            if candidates.peek().is_none() {
+                let old = previous.filter(|(id, _)| *id == first.id).map(|(_, state)| state).last();
+                check(first, old);
+            } else {
+                let by_id: HashMap<_, _> = previous.collect();
+                for session in std::iter::once(first).chain(candidates) {
+                    let old = by_id.get(session.id).copied();
+                    check(session, old);
+                }
             }
         }
         for provider in &after.providers {
@@ -83,27 +98,23 @@ fn problem(vm: &Vm) -> Option<&str> {
 
 fn budget_line(budget: &Budget) -> Option<String> {
     let monthly = budget.monthly_usd?;
-    let limit = money(monthly, false);
+    let limit = || money(monthly, false);
     match budget.level {
         BudgetLevel::Ok => None,
-        BudgetLevel::Warning => Some(format!("{} of this month's {limit} budget is used", percent(budget.spent.amount / monthly))),
-        BudgetLevel::Over if budget.stop_at_limit => Some(format!("This month's {limit} budget is used up. New VMs and wakes are paused")),
-        BudgetLevel::Over => Some(format!("This month's {limit} budget is used up")),
+        BudgetLevel::Warning => Some(format!("{} of this month's {} budget is used", percent(budget.spent.amount / monthly), limit())),
+        BudgetLevel::Over if budget.stop_at_limit => {
+            Some(format!("This month's {} budget is used up. New VMs and wakes are paused", limit()))
+        }
+        BudgetLevel::Over => Some(format!("This month's {} budget is used up", limit())),
     }
 }
 
-/// Why a device's requests are failing, from its latest one in the log.
-pub fn failing<'a>(device: &str, log: &'a [Traffic], now: i64) -> Option<&'a str> {
-    let last = log.iter().rev().find(|event| event.kind == "http" && event.client_id.as_deref() == Some(device))?;
-    let failed = last.status.as_deref() == Some("error") && now - last.at <= FAILING_MS;
-    failed.then(|| last.reason.as_deref().unwrap_or(&last.operation))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Goes {
-    Vm,
-    Devices,
-    Secrets,
+    Vm(String),
+    Device(String),
+    Provider(String),
+    Agent(String),
     Settings,
     /// The dashboard's page that tests connections.
     Addresses,
@@ -112,49 +123,88 @@ pub enum Goes {
 /// A line at the top of the panel, for something that is still so.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Highlight {
+    pub key: String,
     pub text: String,
     pub bad: bool,
     pub goes: Goes,
-    /// The VM it opens.
-    pub vm: Option<String>,
 }
 
-pub fn highlights(overview: &Overview, log: &[Traffic], now: i64) -> Vec<Highlight> {
+pub fn count(overview: &Overview, log: &Recent, now: i64) -> usize {
+    let mut count = 0;
+    visit(overview, log, now, |_| count += 1);
+    count
+}
+
+pub fn highlights(overview: &Overview, log: &Recent, now: i64) -> Vec<Highlight> {
     let mut lines = Vec::new();
-    let line = |text: String, bad: bool, goes: Goes| Highlight { text, bad, goes, vm: None };
+    visit(overview, log, now, |build| lines.push(build()));
+    lines
+}
+
+fn visit(overview: &Overview, log: &Recent, now: i64, mut emit: impl FnMut(&dyn Fn() -> Highlight)) {
+    let line = |key: String, text: String, bad: bool, goes: Goes| Highlight { key, text, bad, goes };
     for vm in &overview.vms {
-        let waiting = vm.all_sessions().filter(|session| session.activity.state.needs_you());
-        for session in waiting {
-            // First, so a long title cannot cut it off.
-            let needs = if session.activity.state == SessionState::Approval { "Needs approval" } else { "Needs your input" };
-            lines.push(Highlight { vm: Some(vm.id.clone()), ..line(format!("{needs}: {}", session.title), false, Goes::Vm) });
+        for session in vm.all_sessions().filter(|session| session.activity.state.needs_you()) {
+            emit(&|| {
+                let needs = if session.activity.state == SessionState::Approval { "Needs approval" } else { "Needs your input" };
+                line(format!("highlight-session-{}", session.id), format!("{needs}: {}", session.title), false, Goes::Vm(vm.id.clone()))
+            });
         }
         if let Some(problem) = problem(vm) {
-            lines.push(Highlight { vm: Some(vm.id.clone()), ..line(format!("{}: {problem}", vm.name), true, Goes::Vm) });
+            emit(&|| line(format!("highlight-vm-{}", vm.id), format!("{}: {problem}", vm.name), true, Goes::Vm(vm.id.clone())));
         }
     }
     if let Some(trouble) = overview.connect_trouble {
-        let since = clock(trouble.since, now);
-        let text = format!("T3 Code reached VM Bridge {} times since {since} but could not connect", trouble.reads);
-        lines.push(line(text, false, Goes::Addresses));
+        emit(&|| {
+            let since = clock(trouble.since, now);
+            let text = format!("T3 Code reached VM Bridge {} times since {since} but could not connect", trouble.reads);
+            line("highlight-addresses".into(), text, false, Goes::Addresses)
+        });
     }
-    if let Some(text) = budget_line(&overview.budget) {
-        lines.push(line(text, overview.budget.level == BudgetLevel::Over, Goes::Settings));
+    if overview.budget.level != BudgetLevel::Ok && overview.budget.monthly_usd.is_some() {
+        emit(&|| {
+            line(
+                "highlight-budget".into(),
+                budget_line(&overview.budget).unwrap(),
+                overview.budget.level == BudgetLevel::Over,
+                Goes::Settings,
+            )
+        });
     }
     for provider in &overview.providers {
         if let Some(problem) = &provider.problem {
-            lines.push(line(format!("{}: {problem}", provider.label), true, Goes::Secrets));
+            emit(&|| {
+                line(
+                    format!("highlight-provider-{}", provider.id),
+                    format!("{}: {problem}", provider.label),
+                    true,
+                    Goes::Provider(provider.id.clone()),
+                )
+            });
         }
     }
     for profile in overview.agents.iter().filter(|profile| profile.in_use && profile.error.is_some()) {
-        lines.push(line(format!("{} needs a new sign-in", profile.name), true, Goes::Secrets));
+        emit(&|| {
+            line(
+                format!("highlight-agent-{}", profile.id),
+                format!("{} needs a new sign-in", profile.name),
+                true,
+                Goes::Agent(profile.id.clone()),
+            )
+        });
     }
     for device in &overview.clients {
-        if let Some(reason) = failing(&device.id, log, now) {
-            lines.push(line(format!("{}'s requests are failing: {reason}", device.name), false, Goes::Devices));
+        if let Some(reason) = log.failing(&device.id, now) {
+            emit(&|| {
+                line(
+                    format!("highlight-device-{}", device.id),
+                    format!("{}'s requests are failing: {reason}", device.name),
+                    false,
+                    Goes::Device(device.id.clone()),
+                )
+            });
         }
     }
-    lines
 }
 
 #[cfg(test)]
@@ -236,24 +286,8 @@ mod tests {
     #[test]
     fn t3_failing_to_connect_leads_to_the_page_that_tests_it() {
         let overview = overview(json!({ "connectTrouble": { "since": 0, "reads": 6 } }));
-        let [line] = highlights(&overview, &[], 60_000).try_into().unwrap();
+        let [line] = highlights(&overview, &Recent::default(), 60_000).try_into().unwrap();
         assert!(line.text.starts_with("T3 Code reached VM Bridge 6 times since "), "{}", line.text);
         assert_eq!(line.goes, Goes::Addresses);
-    }
-
-    #[test]
-    fn a_device_is_failing_until_a_later_request_works() {
-        let event = |at: i64, status: &str| Traffic {
-            at,
-            kind: "http".into(),
-            client_id: Some("c1".into()),
-            status: Some(status.into()),
-            reason: Some("expired".into()),
-            ..Default::default()
-        };
-        assert_eq!(failing("c1", &[event(1_000, "error")], 2_000), Some("expired"));
-        assert_eq!(failing("c1", &[event(1_000, "error"), event(1_500, "ok")], 2_000), None);
-        assert_eq!(failing("c1", &[event(1_000, "error")], 1_000 + FAILING_MS + 1), None);
-        assert_eq!(failing("c2", &[event(1_000, "error")], 2_000), None);
     }
 }

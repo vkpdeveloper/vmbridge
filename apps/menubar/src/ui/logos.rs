@@ -37,15 +37,19 @@ pub fn all() -> impl Iterator<Item = (&'static str, &'static [u8])> {
     FILES.iter().copied()
 }
 
+pub const PROVIDER_SIZE: f32 = 32.0;
+pub const APP_SIZE: f32 = 25.0;
+
 /// Rasterized once, for the largest size it is drawn at on a Retina display.
-pub fn load(images: &ImageCache, bytes: &'static [u8]) -> Image {
-    const SIZE: f32 = 36.0;
-    if bytes.starts_with(b"\x89PNG") { images.load_scaled(bytes, SIZE, 2.0) } else { images.svg(bytes, SIZE, 2.0) }
+pub fn load(images: &ImageCache, name: &str, bytes: &'static [u8]) -> Image {
+    let (_, inner) = tile(name, PROVIDER_SIZE);
+    let size = inner.ceil().max(APP_SIZE);
+    if bytes.starts_with(b"\x89PNG") { images.load_scaled(bytes, size, 2.0) } else { images.svg(bytes, size, 2.0) }
 }
 
-/// The tile each logo sits on in the dashboard, and how far in, as a share of the tile.
-pub fn tile(name: &str) -> (u32, f32) {
-    match name {
+/// The dashboard tile color and the size of the logo inside it.
+pub fn tile(name: &str, size: f32) -> (u32, f32) {
+    let (color, inset) = match name {
         "agent37" => (0xffffff, 0.12),
         "aws" => (0x232f3e, 0.14),
         "bead" => (0xffffff, 0.0),
@@ -61,5 +65,18 @@ pub fn tile(name: &str) -> (u32, f32) {
         "vast" => (0x000000, 0.22),
         "claude" => (0x262624, 0.2),
         _ => (0x000000, 0.0),
+    };
+    (color, size * (1.0 - 2.0 * inset))
+}
+
+#[test]
+fn bundled_logos_cover_their_largest_retina_draw() {
+    let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+    for (name, bytes) in all() {
+        let image = load(&cache, name, bytes);
+        let [width, height] = image.wait().unwrap();
+        let pixels = width.max(height) as f32;
+        assert!(pixels >= 2.0 * tile(name, PROVIDER_SIZE).1.max(APP_SIZE), "{name}");
+        assert!(pixels <= 2.0 * PROVIDER_SIZE, "{name}");
     }
 }

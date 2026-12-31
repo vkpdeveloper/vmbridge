@@ -13,19 +13,18 @@ use crate::alerts::{self, Goes, Highlight, News};
 use crate::client;
 use crate::format::now_ms;
 use crate::link::{Event, Link};
-use crate::model::{Notice, Overview, Pairing, PairingUrl, Traffic, UPDATE, Vm};
+use crate::model::{Notice, Overview, Pairing, PairingUrl, Settings, UPDATE};
 use crate::saved::Saved;
+use crate::traffic::Recent;
 use crate::ui::logos;
-use crate::ui::moves::Came;
 use crate::updater;
 
 /// Where VM Bridge listens unless it is started with --port.
 pub const LOCAL: &str = "http://127.0.0.1:3774";
 
-const LOG_LIMIT: usize = 600;
-const TOAST_MS: i64 = 4_000;
-/// How long after waking a VM's card may still draw the light that crosses it.
-const WOKE_MS: i64 = 3_000;
+const TOAST_MS: i64 = 6_000;
+/// Longer for what went wrong, which takes longer to read and act on.
+const BAD_TOAST_MS: i64 = 12_000;
 /// How long a notice stays at the top of the panel when nothing newer replaces it.
 const NOTICE_MS: i64 = 30 * 60_000;
 const UPDATE_RETRY: Duration = Duration::from_secs(30 * 60);
@@ -38,6 +37,14 @@ pub enum Tab {
     Secrets,
     Devices,
     Settings,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub enum ReturnTo {
+    #[default]
+    Home,
+    Session(String),
+    Alerts,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,15 +64,15 @@ pub struct Server {
     pub origin: String,
     pub status: Status,
     pub overview: Option<Overview>,
-    pub log: Vec<Traffic>,
+    pub log: Recent,
+    pub icons: HashMap<String, Option<Image>>,
     /// VM Bridge's own notices, newest last, with when they came.
     pub notices: Vec<(i64, Notice)>,
     news: News,
-    /// When each VM woke while the app watched, in ms.
-    woke: HashMap<String, i64>,
     /// Signed out here. What its connection still brings from before is dropped.
     leaving: bool,
     sign_outs: u64,
+    pending: usize,
     /// None in headless scenes, which talk to no server.
     pub link: Option<Link>,
 }
@@ -78,22 +85,25 @@ impl Server {
             origin,
             status: Status::Connecting,
             overview: None,
-            log: Vec::new(),
+            log: Recent::default(),
+            icons: HashMap::new(),
             notices: Vec::new(),
             news: News::default(),
-            woke: HashMap::new(),
             leaving: false,
             sign_outs: 0,
+            pending: 0,
             link: None,
         }
     }
 
-    fn signed_out(&mut self, reason: Option<String>) {
-        self.status = Status::SignedOut(reason);
+    fn clear_session(&mut self, status: Status) {
+        self.status = status;
         self.overview = None;
-        self.log.clear();
+        self.log = Recent::default();
+        self.icons.clear();
         self.notices.clear();
         self.news = News::default();
+        self.pending = 0;
         self.sign_outs += 1;
     }
 
@@ -106,18 +116,12 @@ impl Server {
         client::loopback(client::host(&self.origin))
     }
 
-    #[cfg(debug_assertions)]
-    pub fn wake(&mut self, vm: &str) {
-        self.woke.insert(vm.into(), now_ms());
-    }
-
-    /// When the VM woke, if that was just now.
-    pub fn woke(&self, vm: &str) -> Option<i64> {
-        self.woke.get(vm).copied().filter(|at| now_ms() - at < WOKE_MS)
-    }
-
     pub fn name(&self) -> &str {
         if self.local() { "This Mac" } else { client::name(&self.origin) }
+    }
+
+    pub fn alert_count(&self, now: i64) -> usize {
+        self.overview.as_ref().map_or(0, |overview| alerts::count(overview, &self.log, now))
     }
 
     pub fn highlights(&self, now: i64) -> Vec<Highlight> {
@@ -130,7 +134,7 @@ impl Server {
 }
 
 /// A request to VM Bridge.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     pub method: Method,
     pub path: String,
@@ -159,17 +163,50 @@ impl Call {
 }
 
 /// Asked before something that cannot be undone.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Confirm {
+    pub machine: Option<Machine>,
     pub title: String,
     pub text: String,
     pub action: &'static str,
-    pub call: Call,
+    pub act: Act,
+}
+
+/// What a confirmed question does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    Call(Call),
+    SignOut,
+    RemoveServer,
+}
+
+/// Which ways the open page can still scroll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pager {
+    pub up: bool,
+    pub down: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Machine {
+    pub vm: String,
+    pub provider: String,
+    pub sandbox: Option<String>,
+    pub created_at: i64,
+}
+
+impl Confirm {
+    fn valid_for(&self, overview: &Overview) -> bool {
+        let Some(machine) = &self.machine else { return true };
+        crate::ui::removal(overview, &machine.vm).as_ref() == Some(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
     Servers,
+    Usage,
+    Alerts,
     NewVm,
     DefaultProvider,
 }
@@ -196,10 +233,15 @@ pub struct State {
     pub servers: Vec<Server>,
     pub current: usize,
     pub tab: Tab,
+    pub home: Tab,
+    pub expanded: Option<String>,
+    pub sessions_at: f32,
+    /// Nothing for a page that fits.
+    pub pager: Option<Pager>,
+    opener: Option<rune::ScrollAnchor>,
+    pub return_to: ReturnTo,
     /// The VM whose details are open.
     pub vm: Option<String>,
-    /// Where the page shown came from, for how it moves in.
-    pub came: Came,
     /// How far the list of VMs is scrolled, to come back to from a VM opened there. Nothing for one opened elsewhere.
     pub list_at: Option<f32>,
     /// What a clicked notification was about, to show with the server's next overview.
@@ -211,8 +253,8 @@ pub struct State {
     pub env_form: Option<Option<String>>,
     pub fields: Fields,
     pub signing_in: bool,
-    /// Requests that have not been answered yet.
-    pending: usize,
+    #[cfg(test)]
+    pub(crate) recorded_calls: Vec<Call>,
     pub menu: Option<Menu>,
     pub confirm: Option<Confirm>,
     pub toast: Option<Toast>,
@@ -226,12 +268,11 @@ pub struct State {
     pub opens_at_login: bool,
     /// Whether the panel shows.
     pub open: bool,
+    pub detail_tab_order: bool,
     /// The most height the panel can take on its screen.
     pub room: f32,
     pub images: Option<ImageCache>,
     pub logos: HashMap<&'static str, Image>,
-    /// Projects' logos, by URL.
-    pub icons: HashMap<String, Image>,
 }
 
 impl State {
@@ -245,8 +286,13 @@ impl State {
             servers,
             current,
             tab: Tab::default(),
+            home: Tab::Vms,
+            expanded: None,
+            sessions_at: 0.0,
+            pager: None,
+            opener: None,
+            return_to: ReturnTo::Home,
             vm: None,
-            came: Came::default(),
             list_at: None,
             awaited: None,
             adding: false,
@@ -254,7 +300,8 @@ impl State {
             env_form: None,
             fields: Fields { password: TextEdit::default().secure(), env_value: TextEdit::default().secure(), ..Fields::default() },
             signing_in: false,
-            pending: 0,
+            #[cfg(test)]
+            recorded_calls: Vec::new(),
             menu: None,
             confirm: None,
             toast: None,
@@ -265,16 +312,16 @@ impl State {
             updating: false,
             opens_at_login: false,
             open: false,
+            detail_tab_order: false,
             room: crate::ui::SIZE.1,
             images: None,
             logos: HashMap::new(),
-            icons: HashMap::new(),
         }
     }
 
     pub fn load_logos(&mut self, waker: Waker) {
         let cache = ImageCache::new(waker);
-        self.logos = logos::all().map(|(name, bytes)| (name, logos::load(&cache, bytes))).collect();
+        self.logos = logos::all().map(|(name, bytes)| (name, logos::load(&cache, name, bytes))).collect();
         self.images = Some(cache);
     }
 
@@ -298,106 +345,151 @@ impl State {
         let id = self.servers[index].id;
         let origin = &self.servers[index].origin;
         let link = Link::open(origin, self.saved.signed_out(origin), self.notifies(), move |event| {
-            app.update(move |state, tx| state.receive(id, event, tx));
+            app.update_if(move |state, tx| state.receive_from_link(id, event, tx));
         });
         self.servers[index].link = Some(link);
     }
 
-    pub fn receive(&mut self, id: u64, event: Event, tx: &mut Tx) {
-        let Some(index) = self.servers.iter().position(|server| server.id == id) else { return };
+    fn receive_from_link(&mut self, id: u64, event: Event, tx: &mut Tx) -> bool {
+        self.receive(id, event, tx) && self.open
+    }
+
+    pub fn receive(&mut self, id: u64, event: Event, tx: &mut Tx) -> bool {
+        let Some(index) = self.servers.iter().position(|server| server.id == id) else { return false };
         let shown = index == self.current;
         if self.servers[index].leaving {
             match event {
                 Event::SignedOut(_) | Event::NotSetUp | Event::Offline(_) => self.servers[index].leaving = false,
-                _ => return,
+                _ => return false,
             }
         }
-        if let Event::Icon(url, bytes, kind) = event {
-            if let Some(images) = &self.images {
-                self.icons.insert(url, images.load_mime(bytes, &kind, 20.0, 2.0));
-            }
-            return;
-        }
-        // Rune only animates what the user caused, and lands the rest at once. Here a VM waking is worth seeing.
-        if self.open && shown && !matches!(event, Event::Log(_) | Event::Traffic(_)) {
-            tx.animated();
-        }
+        let picker = self.menu == Some(Menu::Servers);
+        let home = shown && !self.adding && self.vm.is_none();
+        let devices = picker || home && matches!(self.tab, Tab::Vms | Tab::Sessions | Tab::Devices);
+        let activity = self.vm.as_deref().filter(|_| shown && !self.adding);
         let server = &mut self.servers[index];
+        let first_overview = server.overview.is_none() && matches!(event, Event::Overview(_));
+        if first_overview || matches!(event, Event::Online) {
+            self.saved.set_signed_out(&server.origin, false);
+            if shown {
+                self.signing_in = false;
+                self.fields.password.clear();
+            }
+        }
         match event {
-            Event::SignedOut(reason) => {
-                server.signed_out(reason);
+            Event::Icon(url, bytes, kind) => {
+                let Some(images) = &self.images else { return false };
+                let Some(slot @ None) = server.icons.get_mut(&url) else { return false };
+                let image = if kind.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml") {
+                    images.svg(bytes, 20.0, 2.0)
+                } else {
+                    images.load_scaled(bytes, 20.0, 2.0)
+                };
+                *slot = Some(image);
+                return shown
+                    && !self.adding
+                    && (self.vm.is_some() || self.tab == Tab::Sessions || (self.tab == Tab::Vms && self.expanded.is_some()));
+            }
+            Event::Log(log) => {
+                let changed =
+                    (devices && !server.log.same_failures(&log)) || activity.is_some_and(|vm| server.log.for_vm(vm).ne(log.for_vm(vm)));
+                server.log = log;
+                return changed;
+            }
+            Event::Traffic(event) => {
+                let visible = if event.kind == "http" { devices } else { activity.is_some_and(|vm| server.log.affects_vm(&event, vm)) };
+                return server.log.push(event) && visible;
+            }
+            Event::Notice(notice) => {
+                let now = now_ms();
+                self.notify(index, std::slice::from_ref(&notice));
+                let notices = &mut self.servers[index].notices;
+                notices.retain(|(at, old)| now - at < NOTICE_MS && old.tag != notice.tag);
+                notices.push((now, notice));
+                let visible = home && self.tab == Tab::Vms;
+                if self.open && visible {
+                    tx.animated();
+                }
+                return visible;
+            }
+            Event::SignedOut(_) | Event::NotSetUp => {
+                let was_connected = server.overview.is_some();
+                let status = if let Event::SignedOut(reason) = event { Status::SignedOut(reason) } else { Status::NotSetUp };
+                server.clear_session(status);
                 if shown {
+                    tx.cancel_pointer();
                     self.signing_in = false;
-                    self.vm = None;
-                    self.pairing = None;
+                    if was_connected || self.pairing.is_some() {
+                        self.reset_dashboard(true);
+                    }
                 }
             }
-            Event::NotSetUp => server.status = Status::NotSetUp,
             Event::Offline(reason) => {
                 server.status = Status::Offline(reason);
                 if shown {
                     self.signing_in = false;
                 }
             }
-            Event::Online => {
-                server.status = Status::Online;
-                self.saved.set_signed_out(&server.origin, false);
-                if shown {
-                    self.signing_in = false;
-                    self.fields.password.clear();
-                }
-            }
+            Event::Online => server.status = Status::Online,
             Event::Overview(overview) => {
+                let before = server.notices.len();
+                if overview.bridge.update.is_none() {
+                    server.notices.retain(|(_, notice)| notice.tag != UPDATE);
+                }
+                if server.overview.as_ref() == Some(&overview) {
+                    let dismissed = before != server.notices.len();
+                    let opened = shown && self.awaited.take().is_some_and(|tag| self.open_notice(&tag, tx));
+                    return opened || (home && dismissed);
+                }
                 let now = now_ms();
                 // VM Bridge says why a VM waits in its own words, just before the overview shows it.
                 let explained = |vm: &str| server.notices.iter().any(|(at, said)| said.tag == vm && now - at < 10_000);
                 let news = server.news.since(server.overview.as_ref(), &overview, explained);
-                let slept =
-                    |vm: &Vm| server.overview.as_ref().and_then(|before| before.vm(&vm.id)).is_some_and(|before| !before.state.awake());
-                let woke: Vec<String> = overview.vms.iter().filter(|vm| vm.state.awake() && slept(vm)).map(|vm| vm.id.clone()).collect();
-                server.woke.extend(woke.into_iter().map(|vm| (vm, now)));
+                if shown && self.expanded.as_deref().is_some_and(|id| !overview.has_row(id)) {
+                    self.expanded = None;
+                }
+                if shown && self.confirm.as_ref().is_some_and(|confirm| !confirm.valid_for(&overview)) {
+                    self.confirm = None;
+                }
                 if shown && self.vm.as_deref().is_some_and(|id| overview.vm(id).is_none()) {
                     self.vm = None;
+                    self.menu = None;
+                    self.confirm = None;
+                    self.return_to = ReturnTo::Home;
+                    tx.focus_when_shown(crate::ui::tab_key(self.tab), false);
                 }
-                if overview.bridge.update.is_none() {
-                    server.notices.retain(|(_, notice)| notice.tag != UPDATE);
-                }
-                server.overview = Some(*overview);
-                for notice in news {
-                    self.notify(index, &notice);
-                }
-                if shown && let Some(about) = self.awaited.take() {
-                    if about == UPDATE {
-                        tx.scroll_key_to("vm-bridge", 0.0);
-                    } else if self.overview().is_some_and(|overview| overview.vm(&about).is_some()) {
-                        self.show_vm(about);
+                let mut icons = HashMap::with_capacity(server.icons.len());
+                for url in overview.icon_urls() {
+                    if let Some((key, image)) = server.icons.remove_entry(url.as_ref()) {
+                        icons.insert(key, image);
+                    } else if !icons.contains_key(url.as_ref()) {
+                        icons.insert(url.into_owned(), None);
                     }
                 }
-            }
-            Event::Log(log) => server.log = log,
-            Event::Traffic(event) => {
-                server.log.push(event);
-                if server.log.len() > LOG_LIMIT {
-                    server.log.drain(..LOG_LIMIT / 4);
+                server.icons = icons;
+                server.overview = Some(*overview);
+                if first_overview && shown && self.open {
+                    self.want_permission();
+                }
+                self.notify(index, &news);
+                if shown && let Some(about) = self.awaited.take() {
+                    self.open_notice(&about, tx);
                 }
             }
-            Event::Notice(notice) => {
-                server.notices.retain(|(_, old)| old.tag != notice.tag);
-                server.notices.push((now_ms(), notice.clone()));
-                self.notify(index, &notice);
-            }
-            Event::Icon(..) => unreachable!("handled above"),
+        }
+        if self.open && shown {
+            tx.animated();
         }
         self.update_app();
-        tx.request_poll();
+        shown || picker
     }
 
     /// Brings this app up to date once a VM Bridge on another machine runs a newer release than before.
     fn update_app(&mut self) {
-        let Some(app) = self.app.clone() else { return };
-        if self.updating {
+        if self.updating || cfg!(debug_assertions) {
             return;
         }
+        let Some(app) = self.app.clone() else { return };
         let versions = self.app_updates();
         if versions.is_empty() {
             return;
@@ -437,28 +529,34 @@ impl State {
         !self.saved.notifications() || self.permission == Permission::Allowed
     }
 
-    fn notify(&self, index: usize, notice: &Notice) {
-        if !self.saved.notifications() || self.permission != Permission::Allowed {
+    fn notify(&self, index: usize, notices: &[Notice]) {
+        if notices.is_empty() || !self.saved.notifications() || self.permission != Permission::Allowed {
             return;
         }
         let server = &self.servers[index];
-        let mut shown = Notification::new(format!("{}/{}", server.origin, notice.tag), &notice.title)
-            .body(&notice.body)
-            .info("server", &server.origin)
-            .info("vm", &notice.tag);
-        if !server.local() {
-            shown = shown.group(&server.origin);
+        for notice in notices {
+            let mut shown = Notification::new(format!("{}/{}", server.origin, notice.tag), &notice.title)
+                .body(&notice.body)
+                .info("server", &server.origin)
+                .info("vm", &notice.tag);
+            if !server.local() {
+                shown = shown.group(&server.origin);
+            }
+            rune_notify::post(&shown);
         }
-        rune_notify::post(&shown);
         // They may have been turned off in System Settings since the panel last opened. VM Bridge then shows the next one.
         if let Some(app) = &self.app {
             read_permission(app);
         }
     }
 
-    pub fn set_permission(&mut self, permission: Permission) {
+    pub fn set_permission(&mut self, permission: Permission) -> bool {
+        if self.permission == permission {
+            return false;
+        }
         self.permission = permission;
         self.tell_notifies();
+        true
     }
 
     /// Has macOS ask the user, when the panel first opens or notifications are turned on here. Opening it asks at most once a
@@ -469,7 +567,7 @@ impl State {
         }
         let Some(app) = self.app.clone() else { return };
         self.asked = true;
-        rune_notify::request_permission(move |permission| app.update(move |state, _| state.set_permission(permission)));
+        rune_notify::request_permission(move |permission| app.update_if(move |state, _| state.set_permission(permission)));
     }
 
     pub fn set_notifications(&mut self, on: bool) {
@@ -508,83 +606,156 @@ impl State {
     // Moving around.
 
     pub fn show_tab(&mut self, tab: Tab) {
-        self.came = match (tab as i8 - self.tab as i8).signum() {
-            0 => Came::Back,
-            side => Came::Tab(side.into()),
-        };
+        if matches!(tab, Tab::Vms | Tab::Sessions) {
+            self.home = tab;
+        }
         self.tab = tab;
+        self.return_to = ReturnTo::Home;
         self.vm = None;
-        self.list_at = None;
         self.awaited = None;
         self.menu = None;
         self.env_form = None;
     }
 
+    pub fn remember_row(&self, list: &'static str, key: String, tx: &mut Tx) {
+        tx.read_anchors(list, 16, move |state: &mut State, anchors, _| {
+            state.opener = anchors.into_iter().find(|anchor| anchor.key == key);
+        });
+    }
+
     pub fn show_vm(&mut self, id: String) {
+        self.opener = None;
         self.awaited = None;
         // A fresh reading of its memory, CPU and disk. VM Bridge never wakes a VM for it.
         if self.overview().and_then(|overview| overview.vm(&id)).is_some_and(|vm| vm.state.awake()) {
             self.quietly(Call { method: Method::GET, path: format!("/vms/{id}/stats"), body: None, done: None });
         }
+        self.detail_tab_order = false;
         self.vm = Some(id);
-        self.came = Came::Into;
     }
 
-    /// Back to the list, with the VM's card in sight for its logo to land on.
+    pub fn has_session(&self, vm: &str, id: &str) -> bool {
+        self.overview().and_then(|data| data.vm(vm)).is_some_and(|vm| vm.all_sessions().any(|session| session.id == id))
+    }
+
     pub fn close_vm(&mut self, tx: &mut Tx) {
         let Some(vm) = self.vm.take() else { return };
-        self.came = Came::Back;
-        match self.list_at {
-            Some(at) => tx.scroll_to_instant("vms-page", 0.0, at),
-            None => tx.scroll_key_to(format!("vm-{vm}"), 120.0),
-        }
-    }
-
-    pub fn follow(&mut self, highlight: &Highlight) {
-        match highlight.goes {
-            Goes::Vm => {
-                self.show_tab(Tab::Vms);
-                if let Some(vm) = &highlight.vm {
-                    self.show_vm(vm.clone());
+        match &self.return_to {
+            ReturnTo::Alerts => self.return_home(tx),
+            ReturnTo::Session(id) => {
+                if self.has_session(&vm, id) {
+                    if let Some(anchor) = self.opener.take() {
+                        tx.scroll_to_anchor(anchor);
+                    } else {
+                        self.restore_scroll(tx);
+                        tx.scroll_key_to(format!("session-{id}"), 120.0);
+                    }
+                    tx.focus_when_shown(format!("session-{id}"), false);
+                } else {
+                    self.restore_scroll(tx);
+                    tx.focus_when_shown(crate::ui::tab_key(self.tab), false);
                 }
+                self.return_to = ReturnTo::Home;
             }
-            Goes::Devices => self.show_tab(Tab::Devices),
-            Goes::Secrets => self.show_tab(Tab::Secrets),
-            Goes::Settings => self.show_tab(Tab::Settings),
-            // In the browser, which the panel opens.
-            Goes::Addresses => {}
+            ReturnTo::Home => {
+                let key = format!("vm-{vm}");
+                if let Some(anchor) = self.opener.take() {
+                    tx.scroll_to_anchor(anchor);
+                } else if let Some(at) = self.list_at {
+                    tx.scroll_to_instant("vms-page", 0.0, at);
+                } else {
+                    tx.scroll_key_to(format!("unit-{vm}"), 120.0);
+                }
+                tx.focus_when_shown(key, false);
+            }
         }
     }
 
-    /// Opens what a clicked notification was about.
-    pub fn show_notice(&mut self, origin: &str, vm: &str, tx: &mut Tx) {
-        if let Some(index) = self.servers.iter().position(|server| server.origin == origin) {
-            self.show_server(index);
-            if vm == UPDATE {
-                self.show_tab(Tab::Settings);
+    pub fn return_home(&mut self, tx: &mut Tx) {
+        let tab = self.home;
+        let alerts = self.return_to == ReturnTo::Alerts;
+        self.show_tab(tab);
+        self.restore_scroll(tx);
+        if alerts && self.server().alert_count(now_ms()) != 0 {
+            self.menu = Some(Menu::Alerts);
+        }
+        tx.focus_when_shown(crate::ui::tab_key(tab), false);
+    }
+
+    pub fn restore_scroll(&self, tx: &mut Tx) {
+        let (page, at) =
+            if self.tab == Tab::Sessions { ("sessions-page", self.sessions_at) } else { ("vms-page", self.list_at.unwrap_or_default()) };
+        tx.scroll_to_instant(page, 0.0, at);
+    }
+
+    pub fn follow(&mut self, destination: &Goes, tx: &mut Tx) {
+        let (tab, row) = match destination {
+            Goes::Vm(id) => {
+                self.menu = None;
+                self.show_vm(id.clone());
+                return;
             }
-            if vm == UPDATE && self.overview().is_some() {
-                tx.scroll_key_to("vm-bridge", 0.0);
-            } else if self.overview().is_some_and(|overview| overview.vm(vm).is_some()) {
-                self.show_vm(vm.to_owned());
-            } else {
-                // The click may have started the app, which has nothing to show yet.
-                self.awaited = Some(vm.to_owned());
-            }
+            Goes::Device(id) => (Tab::Devices, format!("device-{id}")),
+            Goes::Provider(id) => (Tab::Secrets, format!("account-{id}")),
+            Goes::Agent(id) => (Tab::Secrets, format!("agent-{id}")),
+            Goes::Settings => (Tab::Settings, "budget-section".into()),
+            Goes::Addresses => return,
+        };
+        self.show_tab(tab);
+        tx.scroll_key_to(row, 16.0);
+    }
+
+    fn open_notice(&mut self, tag: &str, tx: &mut Tx) -> bool {
+        let Some(data) = self.overview() else { return false };
+        let vm = data
+            .vm(tag)
+            .or_else(|| {
+                let id = tag.strip_prefix("disk-").or_else(|| tag.strip_prefix("move-")).or_else(|| tag.strip_suffix(":memory"))?;
+                data.vm(id)
+            })
+            .or_else(|| {
+                let project = data.project(tag.strip_prefix("init:"))?;
+                let [id] = project.vm_ids.as_slice() else { return None };
+                data.vm(id)
+            });
+        if let Some(vm) = vm {
+            self.show_vm(vm.id.clone());
+        } else if tag == UPDATE {
+            tx.scroll_key_to("vm-bridge", 0.0);
+        } else if tag == "budget" {
+            self.follow(&Goes::Settings, tx);
+        } else if data.providers.iter().any(|provider| provider.id == tag) {
+            self.follow(&Goes::Provider(tag.into()), tx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn show_notice(&mut self, origin: &str, tag: &str, tx: &mut Tx) {
+        let Some(index) = self.servers.iter().position(|server| server.origin == origin) else { return };
+        tx.cancel_pointer();
+        self.show_server(index);
+        self.restore_scroll(tx);
+        if tag == UPDATE {
+            self.show_tab(Tab::Settings);
+        }
+        if !self.open_notice(tag, tx) {
+            self.awaited = Some(tag.to_owned());
         }
     }
 
     pub fn dismiss(&mut self, tag: &str) {
-        let current = self.current;
-        self.servers[current].notices.retain(|(_, notice)| notice.tag != tag);
+        self.servers[self.current].notices.retain(|(_, notice)| notice.tag != tag);
     }
 
     /// The panel opened: shows what is true now rather than when the stream last spoke.
     pub fn opened(&mut self, tx: &mut Tx) {
         self.open = true;
+        self.detail_tab_order = false;
         // The arrow keys work at once, without Tab first.
         if self.overview().is_some() && !self.adding {
-            tx.focus_when_shown(crate::ui::tab_key(self.tab), false);
+            tx.focus_when_shown(if self.vm.is_some() { "vm-back" } else { crate::ui::tab_key(self.tab) }, false);
         }
         // Takes the caret if the password is asked for, now or once the server has answered.
         self.fields.password.focused = true;
@@ -596,16 +767,33 @@ impl State {
 
     // Servers.
 
+    fn reset_dashboard(&mut self, clear_drafts: bool) {
+        self.expanded = None;
+        self.sessions_at = 0.0;
+        self.list_at = None;
+        self.opener = None;
+        self.pairing = None;
+        self.confirm = None;
+        self.toast = None;
+        self.revealed.clear();
+        if clear_drafts {
+            self.fields.budget.clear();
+            self.fields.device.clear();
+        }
+        self.close_env_form();
+        self.show_tab(Tab::Vms);
+    }
+
     pub fn show_server(&mut self, index: usize) {
+        self.reset_dashboard(self.current != index);
         self.current = index;
         self.adding = false;
         self.signing_in = false;
-        self.pairing = None;
-        // It was asked about the server shown until now.
-        self.confirm = None;
         self.fields.password.clear();
-        self.show_tab(Tab::Vms);
         self.saved.set_current(&self.servers[index].origin);
+        if self.open {
+            self.want_permission();
+        }
     }
 
     pub fn start_adding(&mut self) {
@@ -660,12 +848,33 @@ impl State {
         }
     }
 
+    pub fn ask_to_sign_out(&mut self) {
+        self.confirm = Some(Confirm {
+            machine: None,
+            title: format!("Sign out of {}?", self.server().name()),
+            text: "You will need the password to sign in again.".into(),
+            action: "Sign out",
+            act: Act::SignOut,
+        });
+    }
+
+    pub fn ask_to_remove_server(&mut self) {
+        self.confirm = Some(Confirm {
+            machine: None,
+            title: format!("Remove {}?", self.server().name()),
+            text: "You will need its address and password to add it again.".into(),
+            action: "Remove",
+            act: Act::RemoveServer,
+        });
+    }
+
     pub fn sign_out(&mut self) {
-        self.show_tab(Tab::Vms);
-        self.pairing = None;
+        self.reset_dashboard(true);
+        self.fields.password.clear();
+        self.signing_in = false;
         let current = self.current;
         let server = &mut self.servers[current];
-        server.signed_out(None);
+        server.clear_session(Status::SignedOut(None));
         self.saved.set_signed_out(&server.origin, true);
         if let Some(link) = &server.link {
             server.leaving = true;
@@ -682,11 +891,11 @@ impl State {
     // Requests.
 
     pub fn say(&mut self, text: impl Into<String>, bad: bool) {
-        self.toast = Some(Toast { text: text.into(), bad, until: now_ms() + TOAST_MS });
+        self.toast = Some(Toast { text: text.into(), bad, until: now_ms() + if bad { BAD_TOAST_MS } else { TOAST_MS } });
     }
 
     pub fn busy(&self) -> bool {
-        self.pending > 0
+        self.server().pending > 0
     }
 
     pub fn call(&mut self, call: Call) {
@@ -703,34 +912,69 @@ impl State {
     /// Sends a request, then runs `then` with its answer. A failure shows at the bottom of the panel. Neither happens once
     /// another server is shown or this one was signed out of.
     fn request(&mut self, call: Call, then: impl FnOnce(&mut State, Value) + Send + 'static) {
+        #[cfg(test)]
+        if self.app.is_none() {
+            self.recorded_calls.push(call);
+            return;
+        }
+        self.send(
+            move |client| client.call(call.method, &call.path, call.body),
+            move |state, value| {
+                if let Some(done) = call.done {
+                    state.say(done, false);
+                }
+                then(state, value);
+            },
+        );
+    }
+
+    fn send(
+        &mut self,
+        run: impl FnOnce(&client::Client) -> Result<Value, client::Failure> + Send + 'static,
+        then: impl FnOnce(&mut State, Value) + Send + 'static,
+    ) {
         let (Some(app), Some(link)) = (self.app.clone(), self.server().link.clone()) else { return };
-        self.pending += 1;
+        self.servers[self.current].pending += 1;
         let visit = self.visit();
         std::thread::spawn(move || {
-            let answer = link.client.call(call.method, &call.path, call.body);
+            let answer = run(&link.client);
             // The event stream brings the change too, but not through every proxy.
             link.refresh();
             app.update(move |state, _| {
-                state.pending -= 1;
-                if state.visit() != visit {
+                if !state.finish_request(visit) {
                     return;
                 }
                 match answer {
-                    Ok(value) => {
-                        if let Some(done) = call.done {
-                            state.say(done, false);
-                        }
-                        then(state, value);
-                    }
+                    Ok(value) => then(state, value),
                     Err(failure) => state.say(failure.to_string(), true),
                 }
             });
         });
     }
 
+    fn finish_request(&mut self, visit: (u64, u64)) -> bool {
+        let Some(server) = self.servers.iter_mut().find(|s| (s.id, s.sign_outs) == visit) else { return false };
+        server.pending -= 1;
+        self.visit() == visit
+    }
+
     /// The server shown, for as long as it stays signed in.
-    fn visit(&self) -> (u64, u64) {
+    pub fn visit(&self) -> (u64, u64) {
         (self.server().id, self.server().sign_outs)
+    }
+
+    /// Which form is open, and for which server. A paste can be answered after another one opens.
+    pub fn form_shown(&self) -> impl PartialEq + Clone + use<> {
+        (self.visit(), self.adding, self.env_form.clone())
+    }
+
+    pub fn on_server<F: Fn(&mut Self) + 'static>(&self, action: F) -> impl Fn(&mut Self, &mut Tx) + use<F> {
+        let visit = self.visit();
+        move |state, _| {
+            if state.visit() == visit {
+                action(state);
+            }
+        }
     }
 
     pub fn save_env(&mut self) {
@@ -768,12 +1012,23 @@ impl State {
         self.fields.env_value.clear();
     }
 
+    /// What a new device is called when nothing is typed.
+    pub fn next_device_name(&self) -> String {
+        let devices = self.overview().map_or(&[][..], |data| &data.clients);
+        let mut number = devices.len() + 1;
+        while devices.iter().any(|device| *device.name == *format!("Device {number}")) {
+            number += 1;
+        }
+        format!("Device {number}")
+    }
+
     pub fn pair(&mut self) {
-        let name = self.fields.device.text.trim().to_owned();
         // Enter pressed twice must not make two links.
-        if name.is_empty() || self.busy() {
+        if self.busy() {
             return;
         }
+        let typed = self.fields.device.text.trim();
+        let name = if typed.is_empty() { self.next_device_name() } else { typed.to_owned() };
         let sent = self.fields.device.text.clone();
         self.request(Call::post("/pairing", json!({ "name": name, "manageLinks": true })), move |state, value| {
             clear_sent(&mut state.fields.device, &sent);
@@ -792,26 +1047,80 @@ impl State {
         });
     }
 
+    pub fn set_idle(&mut self, provider: Option<&str>, displayed: u32, minutes: u32) {
+        if self.busy() {
+            return;
+        }
+        let Some(data) = self.overview() else { return };
+        let settings = &data.settings;
+        match (provider, &settings.provider_idle_minutes) {
+            (Some(id), Some(times)) => {
+                let Some(provider) = data.providers.iter().find(|provider| provider.id == id) else { return };
+                if settings.idle_for(provider) != displayed {
+                    return;
+                }
+                let previous = times.get(id).copied();
+                #[cfg(test)]
+                if self.app.is_none() {
+                    let body = client::idle_update(settings.clone(), id, previous, minutes).unwrap();
+                    self.call(Call::put("/settings", body));
+                    return;
+                }
+                let (id, before) = (id.to_owned(), settings.clone());
+                self.send(
+                    move |client| client.set_idle(&id, previous, minutes),
+                    move |state, answer| state.settings_saved(&before, answer),
+                );
+            }
+            (None, None) if settings.idle_minutes == displayed => {
+                let before = settings.clone();
+                self.request(Call::put("/settings", json!({ "idleMinutes": minutes })), move |state, answer| {
+                    state.settings_saved(&before, answer);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows what was saved before the next overview comes, so another click starts from it. Settings that changed since
+    /// `before` came in an overview, which may be newer than this answer.
+    fn settings_saved(&mut self, before: &Settings, answer: Value) {
+        let current = self.current;
+        if let (Some(overview), Ok(saved)) = (&mut self.servers[current].overview, serde_json::from_value(answer))
+            && overview.settings == *before
+        {
+            overview.settings = saved;
+        }
+    }
+
     pub fn save_budget(&mut self) {
         if self.busy() {
             return;
         }
         let sent = self.fields.budget.text.clone();
         let typed = sent.trim().trim_start_matches('$').to_owned();
-        let monthly = if typed.is_empty() {
-            Value::Null
-        } else {
-            typed.parse::<f64>().ok().filter(|usd| usd.is_finite()).map_or(Value::String(typed), |usd| json!(usd))
-        };
-        let said = if monthly.is_null() { "Budget removed" } else { "Budget saved" };
-        self.request(Call::put("/budget", json!({ "monthlyUsd": monthly })).done(said), move |state, _| {
+        // Saving an empty field must not take the budget away.
+        if typed.is_empty() {
+            return;
+        }
+        let monthly = typed.parse::<f64>().ok().filter(|usd| usd.is_finite()).map_or(Value::String(typed), |usd| json!(usd));
+        self.request(Call::put("/budget", json!({ "monthlyUsd": monthly })).done("Budget saved"), move |state, _| {
             clear_sent(&mut state.fields.budget, &sent);
         });
     }
 
     pub fn confirmed(&mut self) {
-        if let Some(confirm) = self.confirm.take() {
-            self.call(confirm.call);
+        let Some(confirm) = self.confirm.take() else { return };
+        match confirm.act.clone() {
+            Act::SignOut => self.sign_out(),
+            Act::RemoveServer => self.remove_server(),
+            Act::Call(call) => {
+                if self.overview().is_some_and(|data| confirm.valid_for(data))
+                    && confirm.machine.as_ref().is_none_or(|machine| self.vm.as_ref() == Some(&machine.vm))
+                {
+                    self.call(call);
+                }
+            }
         }
     }
 
@@ -828,7 +1137,7 @@ impl State {
 /// Reads whether notifications are allowed, which can change in System Settings at any time.
 pub fn read_permission(app: &AppHandle<State>) {
     let app = app.clone();
-    rune_notify::permission(move |permission| app.update(move |state, _| state.set_permission(permission)));
+    rune_notify::permission(move |permission| app.update_if(move |state, _| state.set_permission(permission)));
 }
 
 /// Clears a field once its text is saved, unless something else was typed since.
@@ -852,6 +1161,79 @@ mod tests {
     use crate::ui;
 
     #[test]
+    fn a_closed_panel_applies_updates_and_reopens_with_only_current_data() {
+        let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
+        panel.update(|state, tx| {
+            let server = state.server().id;
+            let mut data = Overview::default();
+            data.vms.push(crate::model::Vm { id: "removed".into(), ..Default::default() });
+            let icon = || crate::model::Project { icon: crate::model::ProjectIcon::Image { url: "/icon".into() }, ..Default::default() };
+            data.projects = vec![icon(), icon()];
+            assert!(!state.receive_from_link(server, Event::Overview(Box::new(data.clone())), tx));
+            assert_eq!(state.server().icons.len(), 1);
+            state.opened(tx);
+            assert!(!state.receive_from_link(server, Event::Overview(Box::new(data)), tx));
+            state.show_vm("removed".into());
+            state.open = false;
+            assert!(!state.receive_from_link(server, Event::Overview(Box::default()), tx));
+            assert!(state.server().icons.is_empty());
+            assert!(state.vm.is_none());
+            state.opened(tx);
+        });
+        panel.frame(1.0 / 60.0);
+        assert!(panel.elements().iter().any(|el| el.key.as_deref() == Some("tab-vms")));
+        assert!(!panel.elements().iter().any(|el| el.key.as_deref() == Some("vm-page")));
+    }
+
+    #[test]
+    fn traffic_invalidates_only_pages_with_changed_information() {
+        let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
+        panel.update(|state, tx| {
+            let server = state.server().id;
+            let http = |status: &str| {
+                Event::Traffic(crate::model::Traffic {
+                    kind: "http".into(),
+                    status: Some(status.into()),
+                    client_id: Some("tablet".into()),
+                    at: now_ms(),
+                    ..Default::default()
+                })
+            };
+            let activity =
+                || Event::Traffic(crate::model::Traffic { kind: "system".into(), vm_id: Some("box".into()), ..Default::default() });
+            state.show_tab(Tab::Sessions);
+            assert!(!state.receive(server, http("ok"), tx));
+            assert!(state.receive(server, http("error"), tx));
+            assert!(state.receive(server, http("ok"), tx));
+            assert!(!state.receive(server, activity(), tx));
+            state.show_vm("box".into());
+            assert!(state.receive(server, activity(), tx));
+            assert_eq!(state.server().log.for_vm("box").count(), 2);
+            assert!(!state.receive(
+                server,
+                Event::Traffic(crate::model::Traffic { kind: "provider".into(), vm_id: Some("elsewhere".into()), ..Default::default() }),
+                tx
+            ));
+            assert_eq!(state.server().log.for_vm("elsewhere").count(), 1);
+            assert!(state.receive(server, Event::Log(Recent::default()), tx));
+            assert!(!state.receive(server, Event::Log(Recent::default()), tx));
+            assert!(!state.receive(server, http("error"), tx));
+            assert!(state.server().log.failing("tablet", now_ms()).is_some());
+            state.show_tab(Tab::Devices);
+            assert!(state.receive(server, http("ok"), tx));
+            let other = Server::new("https://another.example.com".into());
+            let id = other.id;
+            state.servers.push(other);
+            assert!(!state.receive(id, Event::Overview(Box::default()), tx));
+            assert!(state.servers[1].overview.is_some());
+            state.menu = Some(Menu::Servers);
+            assert!(state.receive(id, http("error"), tx));
+            state.servers.pop();
+            assert!(!state.receive(id, Event::Online, tx));
+        });
+    }
+
+    #[test]
     fn a_notification_opens_its_vm_once_the_server_has_answered() {
         let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
         let overview = || {
@@ -861,8 +1243,16 @@ mod tests {
         };
         panel.update(|state, tx| state.show_notice(LOCAL, "vm1", tx));
         assert_eq!(panel.state.vm, None);
-        panel.update(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
+        panel.update_if(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
         assert_eq!(panel.state.vm.as_deref(), Some("vm1"));
+
+        panel.update(|state, tx| {
+            state.servers[0].overview.as_mut().unwrap().vms.pop();
+            state.show_notice(LOCAL, "move-vm2", tx);
+        });
+        assert_eq!(panel.state.vm, None);
+        panel.update_if(move |state, tx| state.receive(state.server().id, overview(), tx));
+        assert_eq!(panel.state.vm.as_deref(), Some("vm2"));
 
         // Someone who has moved on since stays where they are.
         let mut after = |moves_on: fn(&mut State)| {
@@ -871,7 +1261,7 @@ mod tests {
                 state.show_notice(LOCAL, "vm1", tx);
                 moves_on(state);
             });
-            panel.update(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
+            panel.update_if(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
             panel.state.vm.clone()
         };
         assert_eq!(after(|state| state.show_tab(Tab::Settings)), None);
@@ -889,7 +1279,7 @@ mod tests {
         assert_eq!(panel.state.tab, Tab::Settings);
         let mut overview = |update: Value| {
             let overview = serde_json::from_value(json!({ "bridge": { "version": "1.0.0", "update": update } })).unwrap();
-            panel.update(move |state, tx| state.receive(state.servers[0].id, Event::Overview(Box::new(overview)), tx));
+            panel.update_if(move |state, tx| state.receive(state.servers[0].id, Event::Overview(Box::new(overview)), tx));
             (panel.state.tab, panel.state.servers[0].notices.len())
         };
         assert_eq!(overview(json!({ "version": "2.0.0" })), (Tab::Settings, 1));
@@ -946,8 +1336,12 @@ mod tests {
     #[test]
     fn signing_out_drops_the_device_link_and_answers_on_their_way() {
         let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
-        let sign_outs: [fn(&mut State, &mut Tx); 2] =
-            [|state, _| state.sign_out(), |state, tx| state.receive(state.servers[0].id, Event::SignedOut(None), tx)];
+        let sign_outs: [fn(&mut State, &mut Tx); 2] = [
+            |state, _| state.sign_out(),
+            |state, tx| {
+                state.receive(state.servers[0].id, Event::SignedOut(None), tx);
+            },
+        ];
         for sign_out in sign_outs {
             panel.state.pairing = Some(PairingUrl::default());
             let before = panel.state.visit();
@@ -958,12 +1352,62 @@ mod tests {
     }
 
     #[test]
+    fn a_successful_login_clears_the_password_before_traffic_arrives() {
+        let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
+        panel.update(|state, tx| {
+            state.fields.password.text = "typed".into();
+            state.sign_in();
+            state.receive(state.server().id, Event::Overview(Box::default()), tx);
+            assert!(state.fields.password.text.is_empty() && !state.signing_in);
+            state.fields.password.text = "typed".into();
+            state.sign_out();
+            assert!(state.fields.password.text.is_empty() && !state.signing_in);
+        });
+    }
+
+    #[test]
+    fn a_saved_sleep_timer_shows_before_the_next_overview() {
+        let mut state = State::new(None);
+        state.servers[0].overview = Some(Overview::default());
+        let shown = |state: &State| state.overview().unwrap().settings.provider_idle_minutes.as_ref().unwrap()["boat"];
+        let before = Settings::default();
+        state.settings_saved(&before, json!({ "providerIdleMinutes": { "boat": 35 } }));
+        assert_eq!(shown(&state), 35);
+        // Someone else's change came in an overview before this answer.
+        state.settings_saved(&before, json!({ "providerIdleMinutes": { "boat": 40 } }));
+        assert_eq!(shown(&state), 35);
+    }
+
+    #[test]
+    fn pending_requests_belong_to_one_signed_in_server() {
+        let mut state = State::new(None);
+        state.servers.push(Server::new("https://other.example".into()));
+        let first = state.visit();
+        state.servers[0].pending = 1;
+        state.show_server(1);
+        assert!(!state.busy());
+        state.servers[1].pending = 1;
+        assert!(!state.finish_request(first));
+        assert!(state.busy());
+        state.show_server(0);
+        assert!(!state.busy());
+        state.servers[0].pending = 1;
+        state.sign_out();
+        assert!(!state.busy());
+        state.servers[0].pending = 1;
+        assert!(!state.finish_request(first));
+        assert!(state.busy());
+        assert!(state.finish_request(state.visit()));
+        assert!(!state.busy());
+    }
+
+    #[test]
     fn signing_out_is_remembered_until_the_next_sign_in() {
         let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
         assert!(!panel.state.saved.signed_out(LOCAL));
         panel.update(|state, _| state.sign_out());
         assert!(panel.state.saved.signed_out(LOCAL));
-        panel.update(|state, tx| state.receive(state.servers[0].id, Event::Online, tx));
+        panel.update_if(|state, tx| state.receive(state.servers[0].id, Event::Online, tx));
         assert!(!panel.state.saved.signed_out(LOCAL));
         // A server that was removed asks for its password when it is added again.
         panel.update(|state, _| {
