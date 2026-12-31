@@ -1068,10 +1068,12 @@ test("the boot script runs in bash", async () => {
   expect(await child.exited).toBe(0);
 });
 
-test("the boot script changes how the network sends only on instances VM Bridge launched", () => {
+test("the boot script changes the system's settings only on instances VM Bridge launched", () => {
   const script = (launched: boolean) => bootScript("ssh-ed25519 AAAA test", { idleStop: false, launched });
-  expect(script(true)).toContain("tcp_congestion_control=bbr");
-  expect(script(false)).not.toContain("tcp_congestion_control");
+  for (const setting of ["net.ipv4.tcp_congestion_control=bbr", "kernel.apparmor_restrict_unprivileged_userns=0"]) {
+    expect(script(true)).toContain(`sysctl -qw ${setting}`);
+    expect(script(false)).not.toContain(setting);
+  }
 });
 
 // As root, or where /workspace exists, the script would not need sudo, or would change the real folder.

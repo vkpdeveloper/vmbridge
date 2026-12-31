@@ -337,6 +337,13 @@ const fasterNetwork = `{ as_root modprobe tcp_bbr && as_root sysctl -qw net.ipv4
 `;
 
 /**
+ * Lets programs make sandboxes of their own. Ubuntu 24.04 keeps them from it unless they are root, and Codex then runs no
+ * command in any mode but full access. Nothing is lost here: the user agents run as has passwordless sudo anyway.
+ */
+const allowSandboxes = `as_root sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+`;
+
+/**
  * Run as the SSH user on every start, before VM Bridge uses the instance. It keeps VM Bridge's key so later SSH
  * connections need no Instance Connect, makes the folders VM Bridge works in, and installs the tools its setup needs
  * if the image lacks any. `launched`: not on the user's own instances, which get `idleScript` here (see `userData`).
@@ -354,7 +361,7 @@ if [ ! -d ${checkoutRoot} ] || [ ! -w ${checkoutRoot} ]; then
   { as_root mkdir -p ${checkoutRoot} && as_root chown "$(id -u):$(id -g)" ${checkoutRoot}; } || needs_root "a ${checkoutRoot} folder it can write to" "sudo mkdir -p ${checkoutRoot} && sudo chown $(id -un): ${checkoutRoot}"
 fi
 mkdir -p /tmp/.sandbox-sdk
-${launched ? `${fasterNetwork}(setsid sudo -n snap refresh --hold >/dev/null 2>&1 < /dev/null &)\n` : ""}missing=""
+${launched ? `${fasterNetwork}${allowSandboxes}(setsid sudo -n snap refresh --hold >/dev/null 2>&1 < /dev/null &)\n` : ""}missing=""
 for tool in curl git pkill setsid timeout; do command -v "$tool" >/dev/null 2>&1 || missing=1; done
 if [ -n "$missing" ]; then
   if command -v apt-get >/dev/null; then
