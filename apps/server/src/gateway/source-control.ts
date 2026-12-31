@@ -34,7 +34,9 @@ export const hostProviders = (hosts: GitHosts) =>
  */
 export async function lookupHostRepository(hosts: GitHosts, branches: Pick<RemoteBranches, "check">, kind: GitHostKind, reference: string) {
   const typed = reference.trim().replace(/^\/+/, "");
-  const named = /^[a-z]+:\/\/|^git@/i.test(typed) ? typed : hosts.kind(typed.split("/")[0]!) ? `https://${typed}` : null;
+  const [first = ""] = typed.split("/");
+  // A group can be called gitlab too, but a host VMs can reach has a dot.
+  const named = /^[a-z]+:\/\/|^git@/i.test(typed) ? typed : first.includes(".") && hosts.kind(first) ? `https://${typed}` : null;
   const own = hosts.list().filter((account) => account.kind === kind).map((account) => account.host);
   const usual = kind === "gitlab" ? "gitlab.com" : "bitbucket.org";
   const known = own.length ? own.sort((a, b) => Number(b === usual) - Number(a === usual)) : [usual];

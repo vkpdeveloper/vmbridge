@@ -1,5 +1,5 @@
-import { allowedHosts, hostPattern, repoParts, type RepoRule, type Usage } from "@vmbridge/contracts";
-import { repoKey } from "./gateway/repos.ts";
+import { allowedHosts, hostPattern, repoId, repoParts, type RepoRule, type Usage } from "@vmbridge/contracts";
+import { repoIdOf } from "./gateway/repos.ts";
 import type { OwnVm } from "./store.ts";
 
 /**
@@ -21,8 +21,8 @@ export const overflowRetryMs = 10 * 60_000;
 
 /** The rule for a repository, however its URL spells the name. */
 export function ruleFor(rules: readonly RepoRule[], url: string): RepoRule | undefined {
-  const name = repoKey(url)?.toLowerCase();
-  return name ? rules.find((rule) => rule.repo.toLowerCase() === name) : undefined;
+  const id = repoIdOf(url);
+  return id ? rules.find((rule) => repoId(rule.repo) === id) : undefined;
 }
 
 /** What a new VM for a repository is kept to, by its rule now. Null for one that others may join, or for no repository. */
@@ -31,9 +31,9 @@ export function ownVm(rules: readonly RepoRule[], url: string | undefined): OwnV
   if (!rule?.separate && !rule?.env?.length && !rule?.limitInternet) return null;
   const added = rule.limitInternet?.hosts;
   // Its own host, or it could not be cloned. GitHub's are among the usual ones.
-  const own = repoParts(rule.repo.toLowerCase()).host.replace(/:\d+$/, "");
+  const own = repoParts(rule.repo).host.replace(/:\d+$/, "");
   return {
-    repo: rule.repo.toLowerCase(),
+    repo: repoId(rule.repo),
     ...(rule.separate && { separate: rule.separate }),
     ...(added && { internet: { hosts: [...new Set([...allowedHosts, ...(hostPattern.test(own) ? [own] : []), ...added])], added } }),
   };
@@ -49,7 +49,7 @@ export function mayHold(rules: readonly RepoRule[], url: string | undefined, own
   const wanted = ownVm(rules, url);
   if (!own) return !wanted;
   const sameHosts = wanted?.internet?.added.join() === own.internet?.added.join();
-  return url !== undefined && repoKey(url)?.toLowerCase() === own.repo && !wanted?.separate === !own.separate && sameHosts;
+  return url !== undefined && repoIdOf(url) === own.repo && !wanted?.separate === !own.separate && sameHosts;
 }
 
 /** Whether agents on one VM may be linked to another. A VM kept separate links only with its repository's others. */

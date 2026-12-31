@@ -82,9 +82,9 @@ export function hostGitConfig(logins: GitHostLogin[]) {
       `[url "https://${host}/"]`,
       `\tinsteadOf = git@${name}:`,
       `\tinsteadOf = ssh://git@${name}/`,
-      // Commits there are by the account there, whatever the VM commits as elsewhere. A git before 2.36 skips it.
-      `[includeIf "hasconfig:remote.*.url:https://${host}/**"]`,
-      `\tpath = ${authorPath(host)}`,
+      // Commits there are by the account there, whatever the VM commits as elsewhere. A git before 2.36 skips it. It goes by
+      // the address as the checkout has it, which can be an SSH one.
+      ...[`https://${host}/**`, `git@${name}:*/**`, `ssh://git@${name}/**`].flatMap((remote) => [`[includeIf "hasconfig:remote.*.url:${remote}"]`, `\tpath = ${authorPath(host)}`]),
     ];
   });
 }

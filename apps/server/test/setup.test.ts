@@ -237,7 +237,7 @@ describe("VM setup", () => {
       env: { DATABASE_URL: "s3cr3t-dashboard" },
     };
     // The shell that starts setup can hold an earlier set, as login shells read the env file.
-    Object.assign(env, { GH_TOKEN: "s3cr3t-shell", DATABASE_URL: "s3cr3t-shell", IMAGE_NODE_HOME: "/opt/node" });
+    Object.assign(env, { GH_TOKEN: "s3cr3t-shell", T3CODE_BITBUCKET_EMAIL: "s3cr3t-shell", T3CODE_BITBUCKET_API_TOKEN: "s3cr3t-shell", DATABASE_URL: "s3cr3t-shell", IMAGE_NODE_HOME: "/opt/node" });
     // OpenCode's CLI installs in the background, past the point where the sign-ins are written.
     writeFileSync(join(dir, "bin", "setsid"), "#!/bin/sh\n", { mode: 0o755 });
     await prepareVm(box, "1.0.0", credentials, "fingerprint");

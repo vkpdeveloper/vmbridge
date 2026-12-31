@@ -2193,6 +2193,12 @@ export class Hub extends EventEmitter<HubEvents> {
     return true;
   }
 
+  /** An account was connected or removed, and with it what VM Bridge knows of its host, which projects' rows say. */
+  hostsChanged() {
+    this.bump();
+    this.emit("shell");
+  }
+
   /** The native root, including T3's own scratch and local projects outside the catalog. */
   workspaceRoot(vmId: string, projectId: string) {
     return str(this.shells.get(vmId)?.projects?.find((row) => row.id === projectId)?.workspaceRoot)

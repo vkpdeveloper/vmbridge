@@ -1,4 +1,4 @@
-import { gitHostNames, hostKind, repoParts } from "@vmbridge/contracts";
+import { gitHostNames, hostKind, repoId, repoParts } from "@vmbridge/contracts";
 import type { GitHosts } from "../git-hosts.ts";
 import { githubHeaders, type GitHubToken } from "../github.ts";
 import type { ProjectRow } from "../store.ts";
@@ -53,10 +53,12 @@ export function normalizeRemote(reference: string): string {
     throw new Error("Use an HTTPS repository URL, such as https://github.com/owner/repo.");
   }
   if (!publicHost(url.hostname)) throw notPublic();
+  // GitLab has a project's pages below this, also at an address that does not say it is GitLab's.
+  url.pathname = url.pathname.replace(/(?<=[^/])\/-\/.*$/, "");
   const kind = hostKind(url.host);
   if (kind !== "gitlab" && kind !== "bitbucket") return url.href;
   // One address for each repository, from that of any of its pages too. Without the suffix GitLab answers git with a redirect.
-  const path = url.pathname.replace(/\/-\/.*$/, "").split("/").filter(Boolean);
+  const path = url.pathname.split("/").filter(Boolean);
   if (path.length < 2) throw new Error(`Use the repository's address, such as https://${url.host}/${kind === "gitlab" ? "group/project" : "workspace/repository"}.`);
   return `https://${url.host}/${(kind === "gitlab" ? path : path.slice(0, 2)).join("/").replace(/\.git$/, "")}.git`;
 }
@@ -70,11 +72,17 @@ export function repoKey(reference: string): string | undefined {
   if (github) return github;
   const typed = reference.trim();
   try {
-    const { host, pathname } = new URL(normalizeRemote(/^[\w-]+(?:\.[\w-]+)+(?::\d+)?\//.test(typed) ? `https://${typed}` : typed));
+    const { host, pathname } = new URL(normalizeRemote(/^(?:[\w-]+(?:\.[\w-]+)+\.?|\[[\da-f:]+\])(?::\d+)?\//i.test(typed) ? `https://${typed}` : typed));
     return host + pathname.replace(/\/{2,}/g, "/").replace(/\/$/, "").replace(/\.git$/, "");
   } catch {
     return undefined;
   }
+}
+
+/** The `repoId` of a repository, by its address or name. */
+export function repoIdOf(reference: string) {
+  const key = repoKey(reference);
+  return key && repoId(key);
 }
 
 /** Where a repository named by `repoKey` is cloned from. */

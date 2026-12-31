@@ -11,8 +11,9 @@ import { GitHosts, type GitHostLogin } from "../src/git-hosts.ts";
 import { Clones } from "../src/gateway/clones.ts";
 import { normalizeRemote, RemoteBranches, repoKey, repoUrl, repositoryIdentity } from "../src/gateway/repos.ts";
 import { Rpc } from "../src/gateway/rpc.ts";
-import { ownVm } from "../src/placement.ts";
-import { Secrets } from "../src/settings.ts";
+import { mayHold, ownVm } from "../src/placement.ts";
+import { repoEnvVars, Secrets } from "../src/settings.ts";
+import { hostGitConfig, hostSignIns } from "../src/vm/git-hosts.ts";
 import { credentialsFingerprint } from "../src/vm/runtime.ts";
 import { saveCheckout } from "../src/vm/saved-checkout.ts";
 import { fakeGitHosts } from "./fake-git-hosts.ts";
@@ -32,7 +33,7 @@ let fetches: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "vmbridge-hosts-"));
   hosts = fakeGitHosts(join(dir, "hosts"));
-  hosts.accounts["gitlab.com"] = { token: gitlab, repositories: ["group/sub/app", "group/tool"] };
+  hosts.accounts["gitlab.com"] = { token: gitlab, repositories: ["group/sub/app", "group/tool", "gitlab/app"] };
   hosts.accounts["git.example.com"] = { token: own, repositories: ["team/site"] };
   hosts.accounts["bitbucket.org"] = { token: bitbucket, email, repositories: ["acme/web"] };
   fetches = spyOn(globalThis, "fetch").mockImplementation(hosts.fetch(realFetch));
@@ -51,6 +52,13 @@ describe("a repository's name", () => {
     same("bitbucket.org/acme/web", "https://bitbucket.org/acme/web/src/main/", "git@bitbucket.org:acme/web.git");
     // One folder deep, it is still not a GitHub owner and name.
     same("git.example.com:8443/app", "https://git.example.com:8443/app.git", "git.example.com:8443/app");
+    // Every name is taken back as it is, or a saved rule could not be saved again.
+    for (const url of ["https://[2606:4700:4700::1111]/app.git", "https://[2606:4700:4700::1111]:8443/team/app", "https://git.example.com./app"]) {
+      expect(repoKey(url)).toBeString();
+      expect(repoKey(repoKey(url)!)).toBe(repoKey(url)!);
+    }
+    // As copied from a page of a GitLab whose address does not say so.
+    same("git.example.com/team/site", "https://git.example.com/team/site/-/tree/main", "https://git.example.com/team/site.git");
     expect(["acme/app", "gitlab.com/group/sub/app"].map(repoUrl)).toEqual(["https://github.com/acme/app.git", "https://gitlab.com/group/sub/app.git"]);
   });
 
@@ -97,11 +105,21 @@ describe("accounts", () => {
     hosts.accounts["bitbucket.org"]!.token = "ATATT-new";
     await accounts.connect({ kind: "bitbucket", host: "", email: "", token: "ATATT-new" });
     expect(accounts.list().map(({ host }) => host)).toEqual(["gitlab.com", "bitbucket.org", "git.example.com"]);
-    expect(await accounts.repositories()).toEqual(["gitlab.com/group/sub/app", "gitlab.com/group/tool", "bitbucket.org/acme/web", "git.example.com/team/site"]);
+    expect(await accounts.repositories()).toEqual(["gitlab.com/group/sub/app", "gitlab.com/group/tool", "gitlab.com/gitlab/app", "bitbucket.org/acme/web", "git.example.com/team/site"]);
     accounts.remove("gitlab.com");
     expect(accounts.token("gitlab.com")).toBeUndefined();
     // Each token went to its own host only.
     expect(hosts.seen.filter((line) => line.includes(gitlab) && !line.startsWith("gitlab.com ")).concat(hosts.seen.filter((line) => line.includes(own) && !line.startsWith("git.example.com ")))).toEqual([]);
+  });
+
+  test("disconnected while a new token is checked stay disconnected", async () => {
+    const { hosts: accounts } = setup();
+    const connect = () => accounts.connect({ kind: "gitlab", host: "gitlab.com", email: "", token: gitlab });
+    await connect();
+    const replacing = connect();
+    accounts.remove("gitlab.com");
+    await expect(replacing).rejects.toThrow("changed during the check");
+    expect(accounts.list()).toEqual([]);
   });
 
   test("say what a token with too few scopes cannot do", async () => {
@@ -125,6 +143,19 @@ describe("accounts", () => {
     fetches.mockImplementation((async () => Response.json({ id: 1, username: "mona", name: 'Mona"\n[core]\n\tsshCommand = x' })) as unknown as typeof fetch);
     expect((await connect("git.example.com")).name).toBe('Mona" [core] sshCommand = x');
   });
+});
+
+test("commits are by the host's account, whether its repository was cloned over HTTPS or SSH", async () => {
+  const vm = (text: string) => text.replaceAll("/workspace", dir);
+  const logins: GitHostLogin[] = [{ kind: "gitlab", host: "gitlab.com", login: "mona", name: "Mona", email: "mona@gitlab.com", token: gitlab }];
+  for (const [path, text] of Object.entries(hostSignIns(logins).files)) await Bun.write(vm(path), vm(text));
+  writeFileSync(join(dir, ".gitconfig"), vm(`[user]\n\temail = someone@else.example\n${hostGitConfig(logins).join("\n")}\n`));
+  const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: dir, env: { PATH: "/usr/bin:/bin", HOME: dir } }).stdout.toString().trim();
+  git("init", "-q");
+  git("remote", "add", "origin", "https://example.com/other.git");
+  const author = (url: string) => (git("remote", "set-url", "origin", url), git("config", "user.email"));
+  expect(author("https://example.com/other.git")).toBe("someone@else.example");
+  for (const url of ["https://gitlab.com/group/app.git", "git@gitlab.com:group/sub/app.git", "ssh://git@gitlab.com/group/app.git"]) expect(`${url} ${author(url)}`).toBe(`${url} mona@gitlab.com`);
 });
 
 /** A VM Bridge whose VMs are folders here. Git on them reaches the fake hosts, with the config its setup includes. */
@@ -201,6 +232,7 @@ describe("on a VM", () => {
     hosts.repository("git.example.com", "team/site");
     hosts.repository("bitbucket.org", "acme/web");
     hosts.repository("gitlab.com", "public/docs");
+    hosts.repository("gitlab.com", "gitlab/app");
   });
   afterEach(() => b.stop());
 
@@ -246,6 +278,24 @@ describe("on a VM", () => {
     expect(await b.run(1, "git fetch origin", "workspace/tool")).toContain("could not read Username");
     // It still had it once, so the user is told to revoke it.
     expect(b.store.given(vmId).map(({ kind, name }) => `${kind} ${name}`).sort()).toEqual(["gitlab git.example.com", "gitlab gitlab.com"]);
+  });
+
+  onLinux("a token whose write was cut short is gone from the VM with the next look", async () => {
+    await b.connect();
+    await b.place("https://bitbucket.org/acme/web");
+    const held = () => b.file(1, ".vmbridge/git-hosts/credentials")!.trim().split("\n").map((line) => line.split("\t")[0]);
+    // A file where a folder goes, so the write fails once the token is there.
+    const inTheWay = join(b.vms.home("machine1"), "workspace/.vmbridge/git-hosts/glab");
+    rmSync(inTheWay, { recursive: true, force: true });
+    writeFileSync(inTheWay, "");
+    // As T3 clones it: the VM gets the repository only once that worked.
+    await b.t3("projectClone.start", { projectId: "tool", remoteUrl: "https://gitlab.com/group/tool" });
+    await b.clones.settle();
+    expect(b.clones.list()).toMatchObject([{ phase: "failed", error: expect.stringContaining("Writing git tokens failed") }]);
+    expect(held()).toEqual(["gitlab.com", "bitbucket.org"]);
+    rmSync(inTheWay);
+    await b.fleet.renewGitHubTokens();
+    expect(held()).toEqual(["bitbucket.org"]);
   });
 
   onLinux("T3 finds Bitbucket's account in its environment from its first start, on VMs with a repository there only", async () => {
@@ -305,6 +355,9 @@ describe("on a VM", () => {
 
     expect(await lookup("gitlab", "group/sub/app")).toEqual({ provider: "gitlab", nameWithOwner: "group/sub/app", url: "https://gitlab.com/group/sub/app", sshUrl: "git@gitlab.com:group/sub/app.git" });
     expect(await lookup("gitlab", "team/site")).toMatchObject({ url: "https://git.example.com/team/site" });
+    expect(await lookup("gitlab", "https://git.example.com/team/site/-/tree/main")).toMatchObject({ nameWithOwner: "team/site" });
+    // A group can be called what a host is.
+    expect(await lookup("gitlab", "gitlab/app")).toMatchObject({ url: "https://gitlab.com/gitlab/app" });
     expect(await lookup("bitbucket", "https://bitbucket.org/acme/web")).toMatchObject({ provider: "bitbucket", sshUrl: "git@bitbucket.org:acme/web.git" });
     const missing = JSON.stringify(await lookup("gitlab", "group/none"));
     expect(missing).toMatch(/SourceControlRepositoryError.*GitLab has no repository group\/none that this account can read/);
@@ -337,7 +390,7 @@ describe("on a VM", () => {
 
   onLinux("rules, setup scripts and variables work for them, and the picker lists them", async () => {
     await b.connect();
-    expect((await b.dashboard("GET", "/git-hosts/repos")).value).toEqual(["gitlab.com/group/sub/app", "gitlab.com/group/tool", "git.example.com/team/site", "bitbucket.org/acme/web"]);
+    expect((await b.dashboard("GET", "/git-hosts/repos")).value).toEqual(["gitlab.com/group/sub/app", "gitlab.com/group/tool", "gitlab.com/gitlab/app", "git.example.com/team/site", "bitbucket.org/acme/web"]);
     const rule = (repo: string) => ({ repo, provider: null, size: null });
     const saved = await b.dashboard<RepoRule[]>("PUT", "/repo-rules", { rules: [rule("Acme/app"), rule("https://gitlab.com/group/sub/app"), rule("https://codeberg.org/acme/lib.git")] });
     expect(saved.value.map(({ repo }) => repo)).toEqual(["Acme/app", "gitlab.com/group/sub/app", "codeberg.org/acme/lib"]);
@@ -355,6 +408,36 @@ describe("on a VM", () => {
     expect(b.file(1, ".vmbridge/env")).toContain("export API_KEY='for the app'");
     expect(b.store.vms()[0]!.own).toMatchObject({ repo: "gitlab.com/group/sub/app" });
     expect(b.fleet.initScript("https://gitlab.com/group/sub/app.git")).toMatchObject({ repo: "gitlab.com/group/sub/app", source: "file" });
+  });
+
+  test("names that differ only in case are two repositories on a host that may tell them apart, with nothing of each other's", async () => {
+    const [one, other] = ["https://code.example.com/team/App.git", "https://code.example.com/team/app.git"];
+    const rule = (repo: string, more: Partial<RepoRule> = {}) => ({ repo, provider: null, size: null, ...more });
+    const save = (...rules: object[]) => b.dashboard<RepoRule[]>("PUT", "/repo-rules", { rules });
+    expect((await save(rule(one, { setupScript: "true" }), rule(other))).value.map(({ repo }) => repo)).toEqual(["code.example.com/team/App", "code.example.com/team/app"]);
+    await b.dashboard("PUT", "/repo-env", { repo: one, vars: { API_KEY: "one" } });
+    expect([repoEnvVars(b.secrets, "code.example.com/team/App"), repoEnvVars(b.secrets, "code.example.com/team/app")]).toEqual([{ API_KEY: "one" }, {}]);
+    const rules = b.settings.get("repoRules");
+    expect(rules.map(({ env }) => env)).toEqual([["API_KEY"], undefined]);
+    expect([mayHold(rules, one, ownVm(rules, one)), mayHold(rules, other, ownVm(rules, one))]).toEqual([true, false]);
+    expect([b.fleet.initScript(one)?.script, b.fleet.initScript(other)]).toEqual(["true", null]);
+    // GitHub, GitLab and Bitbucket take any spelling for the same one.
+    await b.dashboard("DELETE", `/repo-env/API_KEY?${new URLSearchParams({ repo: one })}`, {});
+    for (const [same, spelled] of [["acme/app", "Acme/App"], ["gitlab.com/group/app", "https://gitlab.com/Group/App"], ["bitbucket.org/acme/web", "https://bitbucket.org/Acme/Web"]]) {
+      expect((await save(rule(same!), rule(spelled!))).status).toBe(400);
+    }
+  });
+
+  test("T3 is told a project's host is GitLab as soon as its account is connected", async () => {
+    b.clones.add("https://git.example.com/team/site.git");
+    const provider = () => (b.hub.shell().projects![0]!.repositoryIdentity as { provider?: string }).provider;
+    expect(provider()).toBeUndefined();
+    let told = 0;
+    b.hub.on("shell", () => told++);
+    await b.dashboard("PUT", "/git-hosts", { kind: "gitlab", host: "git.example.com", token: own });
+    expect([provider(), told > 0]).toEqual(["gitlab", true]);
+    await b.dashboard("DELETE", "/git-hosts", { host: "git.example.com" });
+    expect(provider()).toBeUndefined();
   });
 
   test("the dashboard gets the accounts without their tokens", async () => {

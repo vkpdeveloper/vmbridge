@@ -5,7 +5,7 @@ import { put, quote, root, runProgram, vmPath, writes } from "./runtime.ts";
 
 /** A repository's setup script, which installs the tools its work needs on a VM. */
 export interface InitScript {
-  /** Its `repoKey`, in lower case. */
+  /** Its `repoId`. */
   repo: string;
   /** The same as its project or rule writes it. */
   name: string;

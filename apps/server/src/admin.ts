@@ -10,6 +10,7 @@ import {
   providerIds,
   gitHostKinds,
   gitHostNames,
+  repoId,
   type AddressKind,
   type LiveMessage,
   type BridgeNetworkInfo,
@@ -666,6 +667,7 @@ export class Admin {
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});
       hub.emit("config");
+      hub.hostsChanged();
       return json(fleet.gitHosts.list());
     }
     if (path === "/repo-rules" && method === "PUT") {
@@ -675,8 +677,8 @@ export class Admin {
       const parsed = rules.map((rule): RepoRule => {
         const repo = typeof rule?.repo === "string" ? repoKey(rule.repo) : undefined;
         if (!repo) throw new BadRequest(nameRepository);
-        if (seen.has(repo.toLowerCase())) throw new BadRequest(`${repo} is listed twice.`);
-        seen.add(repo.toLowerCase());
+        if (seen.has(repoId(repo))) throw new BadRequest(`${repo} is listed twice.`);
+        seen.add(repoId(repo));
         if (rule.provider !== null && !isProvider(rule.provider)) throw new BadRequest("Unknown provider.");
         // A rule that names no provider keeps its size when the default provider changes, as it applies again on one
         // that has it (see Fleet.placement).
@@ -715,9 +717,9 @@ export class Admin {
         if (names.length) rule.env = names;
       }
       // Their values cannot be read back, and a page open since before they were added sends a list without the rule.
-      const kept = before.find((rule) => rule.env && !seen.has(rule.repo.toLowerCase()));
+      const kept = before.find((rule) => rule.env && !seen.has(repoId(rule.repo)));
       if (kept) throw new BadRequest(`${kept.repo} has environment variables of its own. Remove them first.`);
-      const signIns = (list: RepoRule[]) => JSON.stringify(list.flatMap((rule) => (rule.separate || rule.env ? [[rule.repo.toLowerCase(), rule.separate, rule.env]] : [])).sort());
+      const signIns = (list: RepoRule[]) => JSON.stringify(list.flatMap((rule) => (rule.separate || rule.env ? [[repoId(rule.repo), rule.separate, rule.env]] : [])).sort());
       const changed = signIns(before) !== signIns(parsed);
       settings.set("repoRules", parsed);
       fleet.emit("changed");

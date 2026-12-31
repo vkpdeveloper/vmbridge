@@ -5,6 +5,8 @@ import type { Secrets } from "./settings.ts";
 export class GitHostRejected extends Error {}
 
 const secretName = "git.hosts";
+/** Removed or replaced while the host answered: that stays as it is now. */
+const changedMeanwhile = "This account changed during the check. Try again.";
 const bitbucketApi = "https://api.bitbucket.org/2.0";
 /** As for GitHub: enough for the picker, and an account with thousands of repositories still answers in time. */
 const maxPages = 10;
@@ -79,8 +81,10 @@ export class GitHosts {
     const { kind, token } = input;
     // Replacing a token where only that is asked for keeps the email address.
     const email = input.email || (this.list().find((account) => account.kind === "bitbucket")?.email ?? "");
-    const account = kind === "gitlab" ? await this.gitlabAccount(gitlabHost(input.host), token) : await this.bitbucketAccount(email, token);
-    const known = this.entries().find((entry) => entry.account.host === account.host);
+    const host = kind === "gitlab" ? gitlabHost(input.host) : "bitbucket.org";
+    const known = this.entries().find((entry) => entry.account.host === host);
+    const account = kind === "gitlab" ? await this.gitlabAccount(host, token) : await this.bitbucketAccount(email, token);
+    if (known && !this.entries().includes(known)) throw new GitHostRejected(changedMeanwhile);
     this.save(known ? this.entries().map((entry) => (entry === known ? { account, token } : entry)) : [...this.entries(), { account, token }]);
     return account;
   }
@@ -91,8 +95,7 @@ export class GitHosts {
     if (!entry) throw new GitHostRejected("Connect this account first.");
     const { kind, email } = entry.account;
     const account = kind === "gitlab" ? await this.gitlabAccount(host, entry.token) : await this.bitbucketAccount(email, entry.token);
-    // Replaced or removed while the host answered: that stays as it is now.
-    if (!this.entries().includes(entry)) throw new GitHostRejected("This token changed during the check. Check again.");
+    if (!this.entries().includes(entry)) throw new GitHostRejected(changedMeanwhile);
     this.save(this.entries().map((other) => (other === entry ? { ...entry, account } : other)));
     return account;
   }

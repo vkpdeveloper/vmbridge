@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
 import { Add01Icon, Cancel01Icon, CommandLineIcon, Delete02Icon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type GitHostAccount, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent, type VmInfo } from "@vmbridge/contracts";
+import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, repoId, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type GitHostAccount, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent, type VmInfo } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -311,7 +311,7 @@ function RepoPicker({ id, value, repos, hosts, onChange }: { id: string; value: 
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const typed = search.trim();
-  const custom = repoName.test(typed) && !repos.some((repo) => repo.toLowerCase() === typed.toLowerCase()) ? typed : null;
+  const custom = repoName.test(typed) && !repos.some((repo) => repoId(repo) === repoId(typed)) ? typed : null;
   const pick = (repo: string) => {
     onChange(repo);
     setSearch("");
@@ -391,10 +391,10 @@ function RepoRules({ overview }: { overview: Overview }) {
   useEffect(() => {
     if (!action.busy) show(overview.repoRules);
   }, [live]);
-  const same = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
-  const listed = new Set(rules.map((rule) => rule.repo.toLowerCase()));
+  const same = (one: string, other: string) => repoId(one) === repoId(other);
+  const listed = new Set(rules.map((rule) => repoId(rule.repo)));
   // A repository with a vb-init.sh is listed too. Its first change here makes it a rule.
-  const rows = [...rules, ...overview.repoSetups.filter((setup) => !listed.has(setup.repo.toLowerCase())).map(({ repo }): RepoRule => ({ repo, provider: null, size: null }))];
+  const rows = [...rules, ...overview.repoSetups.filter((setup) => !listed.has(repoId(setup.repo))).map(({ repo }): RepoRule => ({ repo, provider: null, size: null }))];
   const change = (repo: string, update: Partial<RepoRule>) =>
     save((list) =>
       list.some((entry) => same(entry.repo, repo))
@@ -445,7 +445,7 @@ function RepoRules({ overview }: { overview: Overview }) {
                           size="icon-sm"
                           aria-label={`Remove ${rule.repo}`}
                           // One listed only for its vb-init.sh has nothing here to remove. Hidden, so the rows stay aligned.
-                          className={cn("text-muted-foreground hover:text-destructive", !listed.has(rule.repo.toLowerCase()) && "invisible")}
+                          className={cn("text-muted-foreground hover:text-destructive", !listed.has(repoId(rule.repo)) && "invisible")}
                           disabled={action.busy}
                           onClick={() => void save((list) => list.filter((entry) => entry.repo !== rule.repo))}
                         >
@@ -472,7 +472,7 @@ function RepoRules({ overview }: { overview: Overview }) {
               void save((list) => [...list, { ...draft, repo: draft.repo.trim() }]).then((ok) => ok && setDraft({ repo: "", provider: null, size: null }));
             }}
           >
-            <RepoPicker id="rule-repo" value={draft.repo} repos={repos.filter((repo) => !listed.has(repo.toLowerCase()))} hosts={overview.gitHosts} onChange={(repo) => setDraft({ ...draft, repo })} />
+            <RepoPicker id="rule-repo" value={draft.repo} repos={repos.filter((repo) => !listed.has(repoId(repo)))} hosts={overview.gitHosts} onChange={(repo) => setDraft({ ...draft, repo })} />
             <div className="grid grid-cols-2 gap-2 sm:flex">
               <RuleChoices overview={overview} rule={draft} onChange={(update) => setDraft((current) => ({ ...current, ...update }))} />
             </div>

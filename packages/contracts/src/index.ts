@@ -1024,6 +1024,12 @@ export function hostKind(host: string, accounts: readonly Pick<GitHostAccount, "
   return accounts.find((account) => account.host === host)?.kind ?? (host.replace(/:\d+$/, "").split(".").includes("gitlab") ? "gitlab" : null);
 }
 
+/**
+ * What tells a repository apart, from its name: GitHub, GitLab and Bitbucket take any case for the same one, and another
+ * host may have two that differ only in that. By the host's name alone, so it stays the same when an account is connected.
+ */
+export const repoId = (repo: string) => (hostKind(repoParts(repo).host) ? repo.toLowerCase() : repo);
+
 /** A GitHub App the user made for VM Bridge on one account. It gives VMs tokens that last an hour. */
 export interface GitHubAppInfo {
   id: number;

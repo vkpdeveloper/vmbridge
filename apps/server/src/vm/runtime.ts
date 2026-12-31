@@ -175,6 +175,9 @@ const providerVars = [
   "OPENCODE_API_KEY",
 ];
 
+/** T3's names for Bitbucket's account. Not among those above: the setup script holds these, and a change to it runs setup again on every VM. */
+const bitbucketVars = ["T3CODE_BITBUCKET_EMAIL", "T3CODE_BITBUCKET_API_TOKEN"];
+
 /** The variables VM Bridge sets itself. Every name in here is reserved: the dashboard cannot set it. */
 function managedVars(credentials: VmCredentials): Record<string, string | undefined> {
   return {
@@ -1111,7 +1114,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     writes({ [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
     // Packages run scripts of their own as they install, so every install comes before the sign-ins and the dashboard's
     // variables are written and read. The shell may hold an earlier set already, when it is a login shell.
-    `unset ${[...providerVars, ...Object.keys(credentials.env ?? {}).filter((name) => !envNameProblem(name))].join(" ")}`,
+    `unset ${[...providerVars, ...bitbucketVars, ...Object.keys(credentials.env ?? {}).filter((name) => !envNameProblem(name))].join(" ")}`,
     toolPath,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
     `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,

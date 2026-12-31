@@ -9,6 +9,7 @@ import {
   type RepoRule,
   type RepoSetup,
   gitHostNames,
+  repoId,
   repoParts,
   type SeparateRepo,
   type StartPart,
@@ -40,7 +41,7 @@ import { Backend, previewAnswers, previewTarget, TokenRejected } from "./vm/back
 import { onlyAgent, type AgentAuth } from "./agent-auth/profiles.ts";
 import { GitHosts, type GitHostLogin } from "./git-hosts.ts";
 import { fetchRepoFile, githubOwners, githubTokenFor } from "./github.ts";
-import { githubName, repoKey, repoUrl } from "./gateway/repos.ts";
+import { githubName, repoIdOf, repoKey, repoUrl } from "./gateway/repos.ts";
 import { awaitsJob, hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { armBase, baseRepo, Bases, type SpecialBase } from "./vm/bases.ts";
@@ -791,7 +792,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const project = choice.url === undefined ? null : (this.store.projects().find(({ url }) => url === choice.url) ?? null);
     const auto = providers[provider].autoSize && !choice.size ? this.autoSize(provider, project) : null;
     const size = this.checkCreate(provider, auto?.size ?? choice.size, kept);
-    const repo = choice.thread && choice.url ? repoKey(choice.url)?.toLowerCase() : undefined;
+    const repo = choice.thread && choice.url ? repoIdOf(choice.url) : undefined;
     const own: OwnVm | null = repo ? { repo, ...kept, thread: true } : kept;
     if (own?.internet && !choice.own) {
       // Claude's and Codex's service may be the user's, at any address.
@@ -1065,7 +1066,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   initScript(url: string): (InitScript & { source: RepoSetup["source"] }) | null {
     const name = repoKey(url);
     if (!name) return null;
-    const repo = name.toLowerCase();
+    const repo = repoId(name);
     const rule = this.ruleFor(url);
     const tokenless = rule?.separate?.github === false;
     const hosts = ownVm(this.settings.get("repoRules"), url)?.internet?.hosts;
@@ -1076,7 +1077,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** Reads a repository's vb-init.sh again, unless a script saved in the dashboard replaces it. A failed read keeps the last one. */
   private async refreshInitFile(url: string) {
-    const repo = repoKey(url)?.toLowerCase();
+    const repo = repoIdOf(url);
     if (!repo || !this.readInitFile || this.ruleFor(url)?.setupScript) return;
     const known = this.store.initFile(repo);
     if (known && Date.now() - known.checkedAt < initFileFreshMs) return;
@@ -1113,10 +1114,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Every repository with a setup script: those opened, and those with one saved in the dashboard before that. */
   private scripted() {
     const opened = this.store.projects().map((project) => project.url);
-    const known = new Set(opened.map((url) => repoKey(url)?.toLowerCase()));
+    const known = new Set(opened.map(repoIdOf));
     const rules = this.settings
       .get("repoRules")
-      .filter((rule) => rule.setupScript && !known.has(rule.repo.toLowerCase()))
+      .filter((rule) => rule.setupScript && !known.has(repoId(rule.repo)))
       .map((rule) => repoUrl(rule.repo));
     return [...opened, ...rules].flatMap((url) => {
       const init = this.initScript(url);
@@ -1964,6 +1965,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           this.noteGiven(vmId, credentials);
           // A failed program may already have replaced some files, even if the next edit restores the old settings.
           this.installed.delete(box);
+          this.gitWritten.delete(box);
           this.writing.add(box);
           try {
             await writeCredentials(box, credentials, fingerprint);
@@ -4079,7 +4081,7 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     // Its tokens cover only the repositories it holds, so it needs one that covers this one too.
     await this.writeGitTokens(vmId, box);
     const staging = `${root}/clone-${crypto.randomUUID()}`;
-    const saved = takeCheckout(repoKey(project.url)?.toLowerCase() ?? "", project.url, path, project.branch);
+    const saved = takeCheckout(repoIdOf(project.url) ?? "", project.url, path, project.branch);
     const command = `set -eu\n. ${root}/env\n${saved}\n${cloneProgram(project.url, path, project.branch, staging)}\n: > ${clonedPath}`;
     try {
       const result = await box.run(command, { timeoutMs: 10 * 60_000, signal });
@@ -4405,6 +4407,8 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     const written = gitTokens(credentials);
     if (this.gitWritten.get(box) === written) return;
     this.noteGiven(vmId, credentials);
+    // A failed program may already have replaced some files, so the next look writes them again.
+    this.gitWritten.delete(box);
     await writeGitTokens(box, credentials);
     this.gitWritten.set(box, written);
   }

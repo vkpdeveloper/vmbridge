@@ -1,6 +1,6 @@
 import { legacySizes, type LegacySize } from "./db.ts";
 import type { Sql } from "./sql.ts";
-import { machineNameMaxLength, providerIds, type AgentFeedbackMode, type AgentKind, type FleetAccess, type GitHubAccount, type ProjectRule, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
+import { machineNameMaxLength, providerIds, repoId, type AgentFeedbackMode, type AgentKind, type FleetAccess, type GitHubAccount, type ProjectRule, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
 import type { FleetLink } from "./gateway/fleet-links.ts";
 import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
@@ -319,16 +319,16 @@ export class Secrets {
 /** Environment variables every VM gets, set in the dashboard. Kept as one secret, since the values are secrets too. */
 export const envVars = (secrets: Secrets): Record<string, string> => JSON.parse(secrets.get("env") ?? "{}");
 
-/** Those only one repository's VMs get (`owner/name`), kept the same way. */
-export const repoEnvVars = (secrets: Secrets, repo: string): Record<string, string> => JSON.parse(secrets.get(`env.${repo.toLowerCase()}`) ?? "{}");
+/** Those only one repository's VMs get, by its name, kept the same way. */
+export const repoEnvVars = (secrets: Secrets, repo: string): Record<string, string> => JSON.parse(secrets.get(`env.${repoId(repo)}`) ?? "{}");
 
 /** Saves them, with their names on the repository's rule, which says it needs VMs of its own. */
 export function saveRepoEnvVars(settings: Settings, secrets: Secrets, repo: string, vars: Record<string, string>) {
   const names = Object.keys(vars);
-  const same = (rule: RepoRule) => rule.repo.toLowerCase() === repo.toLowerCase();
+  const same = (rule: RepoRule) => repoId(rule.repo) === repoId(repo);
   const rules = settings.get("repoRules");
   const named = (rule: RepoRule): RepoRule => ({ ...rule, env: names.length ? names : undefined });
-  secrets.set(`env.${repo.toLowerCase()}`, names.length ? JSON.stringify(vars) : null);
+  secrets.set(`env.${repoId(repo)}`, names.length ? JSON.stringify(vars) : null);
   const known = rules.some(same) || !names.length;
   settings.set("repoRules", known ? rules.map((rule) => (same(rule) ? named(rule) : rule)) : [...rules, named({ repo, provider: null, size: null })]);
 }
