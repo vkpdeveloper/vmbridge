@@ -167,6 +167,18 @@ describe("House VMs", () => {
     expect(sent("POST", "/houses/7-maple-st/resume").map((call) => call.body)).toEqual([{ idle_stop_seconds: 1800 }]);
   });
 
+  test("a wake goes on when House says to try again, and past its limit of starts a minute", async () => {
+    const wake = async (status: number, code: string) => {
+      const refusals = [refused(status, code)];
+      const { provider, sent } = oneHouse((call) => (call.method === "GET" ? json({ id: "7-maple-st", state: "stopped", created_at: createdAt }) : refusals.shift()));
+      await provider.resume!(id);
+      return sent("POST", "/houses/7-maple-st/resume").length;
+    };
+    expect(await Promise.all([wake(503, "still_stopped"), wake(502, "host_error"), wake(429, "start_rate_limited")])).toEqual([2, 2, 2]);
+    // One the plan does not allow fails at once.
+    await expect(wake(402, "plan_required")).rejects.toMatchObject({ code: "quota" });
+  });
+
   test("a VM whose purpose was changed in House's dashboard does not seem deleted, and is not taken for a VM Bridge one", async () => {
     const { account, open } = fakeProvider("house");
     const driver = open();
@@ -348,7 +360,7 @@ describe("leaving House", () => {
       if (answered) return answered;
       if (call === "POST /oauth/token") return json({ access_token: "access_1", refresh_token: "refresh_1", expires_in: 3600 });
       if (call === "GET /v1/connection") return json({ permissions: everything, accounts: [personal] });
-      // House is then connected but not added, so no base snapshot build starts in the background.
+      // House is then connected but not added.
       if (call === "GET /v1/houses") return refused(401, "unauthorized");
       return json({ id: "7-maple-st", state: calls.includes("POST /v1/houses/7-maple-st/stop") ? "stopped" : "ready", created_at: createdAt });
     }) as typeof fetch;
@@ -408,7 +420,6 @@ describe("leaving House", () => {
   test.each([["a disconnect", "POST", "/disconnect"], ["a removal", "DELETE", ""]])("%s waits for a VM still being created, and nothing wakes it again", async (_, method, action) => {
     const creating = Promise.withResolvers<void>();
     let added = false;
-    let creates = 0;
     const answer = async (call: string) => {
       if (call === "GET /v1/houses" && added) return json({ houses: [], total: 0 });
       if (call.endsWith("/files")) return new Response("x 0\n");
@@ -416,8 +427,6 @@ describe("leaving House", () => {
       // A removal waits for this with the VM asleep already, long enough for a wake.
       if (call.startsWith("DELETE /v1/snapshots/")) await Bun.sleep(1_000);
       if (call !== "POST /v1/houses") return;
-      // The first is for the base snapshot, without which VMs start the slower way.
-      if (!creates++) return refused(403, "forbidden");
       creating.resolve();
       await Bun.sleep(200);
     };
@@ -426,45 +435,16 @@ describe("leaving House", () => {
       async (send) => {
         added = true;
         expect((await send("POST", "/providers/house/add")).status).toBe(200);
-        const made = (async () => {
-          // Refused until the build of the base snapshot has failed.
-          while (!(await send("POST", "/vms", { provider: "house" })).ok) await Bun.sleep(20);
-        })();
+        const made = send("POST", "/vms", { provider: "house" });
         await creating.promise;
         const answered = await send(method, `/providers/house${action}`);
-        await made;
+        expect((await made).status).toBe(200);
         return answered;
       },
       { answer },
     );
     expect(left).toMatchObject({ provider: { signIn: { connected: false } }, stillAwake: 0 });
     expect(changes.filter((call) => /\/(stop|resume|revoke)$/.test(call))).toEqual(["POST /v1/houses/7-maple-st/stop", "POST /oauth/revoke"]);
-  });
-
-  test.each([["a disconnect", "POST", "/disconnect", 1], ["a removal", "DELETE", "", 1], ["the first of two disconnects at once", "POST", "/disconnect", 2]])("%s first deletes the VM of a base snapshot still being built", async (_, method, action, times) => {
-    const creating = Promise.withResolvers<void>();
-    let added = false;
-    const answer = async (call: string) => {
-      if (call === "GET /v1/houses" && added) return json({ houses: [], total: 0 });
-      if (call.endsWith("/files")) return new Response("x 0\n");
-      if (call.endsWith("/commands")) return json({ id: "cmd_1", state: "running" });
-      if (call !== "POST /v1/houses") return;
-      creating.resolve();
-      await Bun.sleep(200);
-    };
-    const { answer: left, changes } = await connected(
-      [],
-      async (send) => {
-        added = true;
-        expect((await send("POST", "/providers/house/add")).status).toBe(200);
-        await creating.promise;
-        const [first] = await Promise.all(Array.from({ length: times }, () => send(method, `/providers/house${action}`)));
-        return first!;
-      },
-      { answer },
-    );
-    expect(left).toMatchObject({ provider: { signIn: { connected: false } }, stillAwake: 0 });
-    expect(changes.filter((call) => /^DELETE .*-st$|revoke$/.test(call))).toEqual(["DELETE /v1/houses/7-maple-st", "POST /oauth/revoke"]);
   });
 
   test("removing House says how many VMs it left awake", async () => {

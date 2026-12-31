@@ -129,7 +129,8 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
     expect(account.vms.size).toBe(0);
   });
 
-  test("a VM becomes a base snapshot new VMs start from, and deleting it twice is fine", async () => {
+  // House has none: its new VMs start sooner without one.
+  test.skipIf(id === "house")("a VM becomes a base snapshot new VMs start from, and deleting it twice is fine", async () => {
     const { account, open } = fakeProvider(id);
     const driver = open();
     const builder = await driver.create(newVm(id));

@@ -79,6 +79,10 @@ const inlineCommandBytes = 32 * 1024;
 const pollMs = { first: 100, most: 1_000 };
 /** How long a command may stay silent before VM Bridge asks House whether it still runs. */
 const silentMs = 5_000;
+/** How long to wait when House allows no more starts this minute. Wakes count as starts, and free hours allow 5 a minute. */
+const startLimitMs = 5_000;
+/** House's codes for a wake that can work when asked again. */
+const wakeAgain = new Set(["house_not_stopped", "still_stopped", "host_error", "start_rate_limited"]);
 /** How long House may fail to answer while a command runs before that command is given up on. */
 const unreachableMs = 60_000;
 
@@ -370,6 +374,7 @@ export function house(options: HouseOptions): HouseProvider {
         if (code === "request_used") used++;
         // Its first try still runs.
         else if (code === "request_pending") await sleep(2_000);
+        else if (code === "start_rate_limited") await sleep(startLimitMs);
         else throw error;
       }
     }
@@ -413,9 +418,11 @@ export function house(options: HouseOptions): HouseProvider {
           await machine(client.request(of(id, "/resume", { method: "POST", body: { idle_stop_seconds: idleStopSeconds }, detail: "message" })), id);
           return;
         } catch (error) {
-          // Started meanwhile, or its answer was lost: the state says which.
-          const unsure = failureCode(error) === "house_not_stopped" || (error instanceof SandboxError && error.code === "outcome_unknown");
-          if (!unsure || Date.now() > deadline) throw error;
+          const code = failureCode(error) ?? "";
+          // When it started meanwhile, or its answer was lost, the state says so.
+          const again = wakeAgain.has(code) || (error instanceof SandboxError && error.code === "outcome_unknown");
+          if (!again || Date.now() > deadline) throw error;
+          if (code === "start_rate_limited") await sleep(startLimitMs);
         }
       }
       if (Date.now() > deadline) throw fail("House did not start this VM within 3 minutes.", "timeout", id);
@@ -786,6 +793,8 @@ export const houseProvider: ProviderDefinition = {
     const provider = house({ credentials: signInOrKey("house", config) });
     return {
       ...sdkDriver({ id: "house", provider, sleep: "pause" }),
+      // No base snapshots: a new VM is ready 4 to 5 seconds sooner without one, and the $20 plan cannot save any.
+      snapshot: undefined,
 
       // OpenCode has 5 seconds to answer its first check, which a new port's first request can take alone.
       async preview(box, port) {
