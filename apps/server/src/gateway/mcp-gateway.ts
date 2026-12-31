@@ -159,7 +159,7 @@ export class McpGateway {
     const projectId = settings || thread ? undefined : projectOf(payload);
     const start = tag.endsWith(".start");
     const complete = tag.endsWith(".complete");
-    const refuse = () =>
+    const refuse = (detail = "Couldn't reach the VM for this server. Check the server name and start again.") =>
       fail(
         call,
         settings
@@ -167,7 +167,7 @@ export class McpGateway {
           : {
               _tag: "ProviderMcpSignInError",
               server,
-              detail: "Couldn't reach the VM for this server. Check the server name and start again.",
+              detail,
             },
       );
     const id = String(call.id);
@@ -209,11 +209,13 @@ export class McpGateway {
         )
           throw new Error();
       }
-      if (projectId) {
-        // An older T3 would ignore the project and take the environment's server of the same name.
-        if ((this.hub.nativeConfig(vmId)?.environment?.capabilities as Wire | undefined)?.projectMcpServerEdits !== true) throw new Error();
-        if (projectRoutes(this.hub, projectId).get(server)?.behind) throw new Error();
+      // An older T3 would ignore the project, also one a server is removed from, and take the environment's server of the same name.
+      const forProject = projectId ?? (tag === "mcpGateway.signOut" ? payload.removingFrom : undefined);
+      if (forProject && (this.hub.nativeConfig(vmId)?.environment?.capabilities as Wire | undefined)?.projectMcpServerEdits !== true) {
+        finish();
+        return refuse("This project's VM runs a T3 release without sign-in for a project's own MCP servers. It updates the next time the VM wakes.");
       }
+      if (projectId && projectRoutes(this.hub, projectId).get(server)?.behind) throw new Error();
       let attempts = this.attempts.get(backend);
       if (!attempts) {
         attempts = new Map<string, Attempt>();

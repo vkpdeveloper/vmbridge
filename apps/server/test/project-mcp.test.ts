@@ -230,12 +230,18 @@ describe("a project's own MCP servers in Settings", () => {
     expect(await shown("p1")).toEqual({ docs: "signed-out https://docs.example" });
   });
 
-  test("a T3 that ignores the project never lists or signs in to the environment's server instead", async () => {
+  test("a T3 that ignores the project never lists, signs in to or signs out of the environment's server instead", async () => {
     const vm1 = gatewayVm("vm1", { docs: http("https://env.example") }, { p1: { docs: http("https://p1.example") } }, { older: true });
     const { ask, shown, signIn } = await setup({ vm1 });
+    const environment = await signIn({ server: "docs" });
+    if (typeof environment !== "string") await environment.finish();
+    vm1.requests.length = 0;
     expect(await shown("p1")).toEqual({ docs: "unreachable https://p1.example" });
     expect(await signIn({ server: "docs", projectId: "p1" })).toBe("refused");
     expect(await ask("mcpGateway.signOut", { server: "docs", projectId: "p1" })).toEqual(refused);
+    // As T3's clients start removing one.
+    expect(await ask("mcpGateway.signOut", { server: "docs", removingFrom: "p1" })).toEqual(refused);
     expect(vm1.requests.map(({ tag }) => tag)).toEqual(["mcpGateway.servers"]);
+    expect((await ask("mcpGateway.servers")).servers).toMatchObject([{ name: "docs", signIn: "signed-in" }]);
   });
 });
