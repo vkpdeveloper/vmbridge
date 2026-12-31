@@ -132,6 +132,9 @@ describe("uncommitted changes while a VM sleeps", () => {
     const uncommitted = await ask("review.getDiffPreview", { cwd, metadataOnly: true, sourceKind: "working-tree", ignoreWhitespace: false, trackedOnly: true });
     expect(uncommitted.value).toEqual({ cwd, generatedAt: "2026-12-01T00:00:00.000Z", sources: [sources()[0]!] });
     expect((await ask("review.getDiffPreview", { cwd })).value?.sources).toEqual(sources());
+    // Each file of the comparison it is asked for.
+    const mixed = await ask("review.getDiffPreview", { cwd, files: [{ path: "notes.md", sourceKind: "working-tree" }, { path: "src/app.ts", sourceKind: "branch-range" }] });
+    expect(mixed.value?.sources.map(({ id, diff }) => [id, diff])).toEqual([["working-tree", notes], ["branch-range", code]]);
     // The project's own folder, which another path leads to.
     expect((await ask("vcs.refreshStatus", { cwd: "/projects/app/app" })).value).toMatchObject({ hasWorkingTreeChanges: true, workingTree: { rootPath: "/projects/app/app" } });
     expect(woken).toEqual([]);

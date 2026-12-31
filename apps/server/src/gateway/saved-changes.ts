@@ -69,11 +69,9 @@ function patchOf(source: Source, path: string): Source[] {
 function asked(sources: Source[], input: Wire): Source[] | undefined {
   if (input.commitSha !== undefined) return undefined;
   const files = (input.file ? [input.file] : input.files) as { path: string; sourceKind: string }[] | undefined;
-  const kind = files?.[0]?.sourceKind ?? input.sourceKind;
-  const wanted = sources.filter(
-    (source) => (kind === undefined || source.kind === kind) && (source.kind !== "branch-range" || input.baseRef === undefined || input.baseRef === source.baseRef),
-  );
-  const found = files ? wanted.slice(0, 1).flatMap((source) => files.flatMap(({ path }) => patchOf(source, path))) : wanted;
+  const wanted = (kind: unknown) =>
+    sources.filter((source) => (kind === undefined || source.kind === kind) && (source.kind !== "branch-range" || input.baseRef === undefined || input.baseRef === source.baseRef));
+  const found = files ? files.flatMap(({ path, sourceKind }) => wanted(sourceKind).slice(0, 1).flatMap((source) => patchOf(source, path))) : wanted(input.sourceKind);
   return found.length ? found : undefined;
 }
 
