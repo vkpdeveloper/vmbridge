@@ -53,7 +53,7 @@ async function forward(...args: string[]) {
     said,
     async stop() {
       child.kill("SIGINT");
-      await child.exited;
+      expect(await child.exited).toBe(0);
       forwards.delete(child);
       return await child.stderr.text();
     },

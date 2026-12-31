@@ -150,5 +150,7 @@ export async function forwardPort([ports = "", vm, ...rest]: string[]) {
     }
   };
   await listen(localPort, target.port, (local) => void connected(local));
+  // Ctrl+C is how this is meant to end, so it is no failure. Rex keeps the tab of one that failed.
+  process.once("SIGINT", () => process.exit(0));
   console.log(`localhost:${localPort} is port ${target.port} on ${target.name.replace(/\p{Cc}/gu, "")}. Press Ctrl+C to stop.`);
 }
