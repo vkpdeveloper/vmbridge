@@ -1,6 +1,6 @@
 import type { Sql } from "./sql.ts";
 import { EventEmitter } from "node:events";
-import { skillNamePattern, skillUploadProblem, type AgentKind, type LocalSkill, type SkillInfo, type SkillSearchResult, type SkillSource } from "@vmbridge/contracts";
+import { skillNamePattern, skillUploadProblem, type InstructionAgent, type LocalSkill, type SkillInfo, type SkillSearchResult, type SkillSource } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
 import { Instructions } from "./instructions.ts";
 import { Settings, type Plaintext } from "./settings.ts";
@@ -27,7 +27,7 @@ export interface Machine {
   /** A path as the dashboard shows it, the home folder as `~`. */
   tildify(path: string): string;
   /** An agent's global instructions file, its path as the dashboard shows it. */
-  instructions(agent: AgentKind): { path: string; text: string } | undefined;
+  instructions(agent: InstructionAgent): { path: string; text: string } | undefined;
 }
 
 interface SkillRow {

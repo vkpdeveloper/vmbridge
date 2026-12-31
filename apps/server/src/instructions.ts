@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { agentKinds, instructionFor, instructionNames, uploadLimits, type AgentKind, type InstructionFile, type InstructionName } from "@vmbridge/contracts";
+import { instructionAgents, instructionFor, instructionNames, uploadLimits, type InstructionAgent, type InstructionFile, type InstructionName } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
 import type { Settings, Plaintext } from "./settings.ts";
 import type { Machine } from "./skills.ts";
@@ -17,7 +17,7 @@ const context = (name: InstructionName) => `instructions:${name}`;
  * so they are never stored or logged. Emits `changed` when what VMs should get, or a switch, changes.
  */
 export class Instructions extends EventEmitter<{ changed: [] }> {
-  private found: Partial<Record<AgentKind, { path: string; text: string; hash: string }>> = {};
+  private found: Partial<Record<InstructionAgent, { path: string; text: string; hash: string }>> = {};
 
   constructor(
     private readonly db: Sql,
@@ -31,13 +31,13 @@ export class Instructions extends EventEmitter<{ changed: [] }> {
   /** The machine's files, with whether each is switched on. */
   list(): InstructionFile[] {
     const sync = this.settings.get("instructionSync");
-    return agentKinds.flatMap((agent) => {
+    return instructionAgents.flatMap((agent) => {
       const file = this.found[agent];
       return file ? [{ agent, path: file.path, sync: sync[agent] === true }] : [];
     });
   }
 
-  setSync(agent: AgentKind, sync: boolean) {
+  setSync(agent: InstructionAgent, sync: boolean) {
     this.settings.set("instructionSync", { ...this.settings.get("instructionSync"), [agent]: sync });
     this.emit("changed");
   }
@@ -71,7 +71,7 @@ export class Instructions extends EventEmitter<{ changed: [] }> {
   state(): InstructionsState {
     const sync = this.settings.get("instructionSync");
     const saved = this.saved();
-    return agentKinds.flatMap((agent) => {
+    return instructionAgents.flatMap((agent) => {
       const text = saved[instructionFor[agent]];
       if (text !== undefined) return [{ agent, text, hash: instructionHash(text) }];
       const file = this.found[agent];
@@ -83,7 +83,7 @@ export class Instructions extends EventEmitter<{ changed: [] }> {
   refresh() {
     if (!this.machine) return false;
     let changed = false;
-    for (const agent of agentKinds) {
+    for (const agent of instructionAgents) {
       const read = this.machine.instructions(agent);
       const file = read && { ...read, hash: instructionHash(read.text) };
       if (file?.hash === this.found[agent]?.hash) continue;

@@ -44,12 +44,17 @@ export interface AgentSecrets {
   anthropicAuthToken?: string;
   anthropicBaseUrl?: string;
   opencodeApiKey?: string;
+  opencodeOnVm?: boolean;
+  pi?: { provider: string; key: string } | "vm";
+  grokApiKey?: string;
 }
 
 const agentSecrets: Record<AgentKind, (keyof AgentSecrets)[]> = {
   claude: ["claudeOAuthToken", "anthropicAuthToken", "anthropicBaseUrl"],
   codex: ["codexAuthJson", "codexSignIn", "codexApiKey", "codexBaseUrl"],
-  opencode: ["opencodeApiKey"],
+  opencode: ["opencodeApiKey", "opencodeOnVm"],
+  pi: ["pi"],
+  grok: ["grokApiKey"],
 };
 
 /** Only one agent's part of the sign-ins. */
@@ -60,7 +65,8 @@ export type TokenInput =
   | { agent: "claude"; method: "setup-token"; name: string; token: string }
   | { agent: "claude"; method: "auth-token"; name: string; token: string; baseUrl: string | null }
   | { agent: "codex"; method: "api-key"; name: string; token: string; baseUrl: string | null }
-  | { agent: "opencode"; method: "api-key"; name: string; token: string };
+  | { agent: "opencode" | "grok"; method: "api-key"; name: string; token: string }
+  | { agent: "pi"; method: "api-key"; name: string; token: string; provider: string };
 
 export class InvalidSignIn extends Error {}
 
@@ -121,7 +127,7 @@ export const codexAuthContext = (id: string) => `auths/${id}/auth.json`;
 
 /**
  * Agent sign-ins, one row per profile in `agent_profiles`, encrypted: VMs get the plain text, which exists here only
- * in memory. Every VM gets the profile each agent uses, never sign-ins from the VM provider.
+ * in memory. VM configuration profiles opt into the agent's own local sign-ins without importing them.
  */
 export class AgentAuth {
   private readonly logins = new Map<string, CodexLogin & { abort: AbortController }>();
@@ -153,7 +159,10 @@ export class AgentAuth {
     });
   }
 
-  /** Checks a token or key with its service, then saves it, in place of the sign-in `replaces` when given. */
+  /**
+   * Checks a Claude, Codex or OpenCode token or key with its service, then saves it, in place of the sign-in
+   * `replaces` when given. Pi and Grok Build validate credentials through their own runtimes on the VM.
+   */
   async addToken(input: TokenInput, detail: string | null = null, replaces?: string): Promise<AgentProfile> {
     this.replaced(input.agent, replaces);
     let baseUrl: string | undefined;
@@ -167,12 +176,25 @@ export class AgentAuth {
       // Checked from here, where a proxy on this machine answers, but Codex runs on the VMs.
       if (baseUrl && loopback.test(new URL(baseUrl).hostname)) throw new InvalidSignIn("VMs cannot reach localhost on this machine. Use an address they can reach.");
       await checkToken(`${baseUrl ?? "https://api.openai.com/v1"}/models`, { authorization: `Bearer ${input.token}` }, baseUrl ? new URL(baseUrl).host : "OpenAI", "The base URL has no list of models. It usually ends in /v1.");
-    } else {
+    } else if (input.agent === "opencode") {
       await checkToken("https://opencode.ai/inference/v1/models", { authorization: `Bearer ${input.token}` }, "OpenCode");
+    } else {
+      if (!input.token || /[\s\0]/.test(input.token) || input.token.length > 16384) throw new InvalidSignIn("Paste a valid API key.");
+      if (input.agent === "pi") {
+        if (!/^[a-z0-9][a-z0-9._-]{0,127}$/.test(input.provider) || input.provider === "constructor") throw new InvalidSignIn("Enter a Pi provider ID, such as openai.");
+        // Pi runs a key starting with ! as a shell command.
+        if (input.token.startsWith("!")) throw new InvalidSignIn("Paste the Pi provider's API key, not a command.");
+        detail = input.provider;
+      }
     }
     // Read after the check, which takes a moment: it may be gone by now.
     const old = this.replaced(input.agent, replaces);
-    const fallback = { "setup-token": "Claude subscription", "auth-token": "Anthropic token", "api-key": input.agent === "codex" ? "OpenAI key" : "OpenCode" }[input.method];
+    const fallback =
+      input.agent === "pi"
+        ? `Pi (${input.provider})`
+        : input.agent === "grok"
+          ? "Grok Build"
+          : { "setup-token": "Claude subscription", "auth-token": "Anthropic token", "api-key": input.agent === "codex" ? "OpenAI key" : "OpenCode" }[input.method];
     return this.save({
       id: old?.id ?? this.newId(input.agent, input.name || fallback),
       agent: input.agent,
@@ -253,6 +275,15 @@ export class AgentAuth {
     }
   }
 
+  useVmConfig(agent: "pi" | "opencode") {
+    const existing = this.list().find((profile) => profile.agent === agent && profile.method === "vm");
+    if (existing) return existing;
+    return this.save({
+      id: this.newId(agent, "vm"), agent, method: "vm", name: agent === "pi" ? "Pi on the VM" : "OpenCode on the VM",
+      detail: null, createdAt: Date.now(), error: null,
+    });
+  }
+
   use(id: string) {
     const profile = this.read(id);
     this.settings.set("agentProfiles", { ...this.settings.get("agentProfiles"), [profile.agent]: profile.id });
@@ -284,7 +315,12 @@ export class AgentAuth {
       secrets.anthropicBaseUrl = claude.baseUrl;
     }
     const opencode = inUse.opencode ? this.find(inUse.opencode) : undefined;
-    if (opencode) secrets.opencodeApiKey = opencode.token;
+    if (opencode?.method === "vm") secrets.opencodeOnVm = true;
+    else if (opencode) secrets.opencodeApiKey = opencode.token;
+    const pi = inUse.pi ? this.find(inUse.pi) : undefined;
+    if (pi?.method === "vm") secrets.pi = "vm";
+    else if (pi?.token && pi.detail) secrets.pi = { provider: pi.detail, key: pi.token };
+    if (inUse.grok) secrets.grokApiKey = this.find(inUse.grok)?.token;
     const codexKey = inUse.codex ? this.find(inUse.codex) : undefined;
     if (codexKey?.method === "api-key" && codexKey.token) {
       secrets.codexAuthJson = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: codexKey.token }, null, 2);

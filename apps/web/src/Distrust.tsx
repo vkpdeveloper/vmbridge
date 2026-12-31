@@ -158,7 +158,7 @@ function revokeLink({ kind, method }: HeldCredential, profile?: AgentProfile): {
   if (method === "setup-token") return { url: "https://claude.ai/settings/claude-code", label: "Revoke on claude.ai" };
   // A key's detail is the address it goes to, when that is not OpenAI's own.
   if (kind === "codex" && method === "api-key") return profile && !profile.detail ? { url: "https://platform.openai.com/api-keys", label: "Revoke at OpenAI" } : null;
-  if (method === "api-key") return { url: "https://opencode.ai/auth", label: "Revoke at OpenCode" };
+  if (kind === "opencode" && method === "api-key") return { url: "https://opencode.ai/auth", label: "Revoke at OpenCode" };
   // Its detail is the address it goes to, when that is not Anthropic's own.
   if (method === "auth-token" && profile && !profile.detail) return { url: "https://platform.claude.com/settings/keys", label: "Revoke at Anthropic" };
   return null;
@@ -211,8 +211,10 @@ function Replace({ entry, profile, onDone }: { entry: HeldCredential; profile?: 
   if (!profile) return null;
   if (profile.method === "chatgpt") return <CodexForm replaces={profile.id} onDone={onDone} />;
   if (profile.method === "setup-token") return <ClaudeForm replaces={profile.id} onDone={onDone} />;
+  if (profile.method === "vm") return null;
   const { agent, method, detail, id } = profile;
-  return <NewValue label={`New ${agentNames[agent]} key`} onSave={(token) => api("/agents", { body: { agent, method, token, baseUrl: detail, replaces: id } })} onDone={onDone} />;
+  const extra = agent === "pi" ? { provider: detail } : { baseUrl: detail };
+  return <NewValue label={`New ${agentNames[agent]} key`} onSave={(token) => api("/agents", { body: { agent, method, token, ...extra, replaces: id } })} onDone={onDone} />;
 }
 
 function NewValue({ label, placeholder = "New value", multiline, onSave, onDone }: { label: string; placeholder?: string; multiline?: boolean; onSave: (value: string) => Promise<unknown>; onDone: () => void }) {

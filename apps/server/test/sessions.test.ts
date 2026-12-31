@@ -47,6 +47,7 @@ test("a VM's sessions name their agent and model as T3 lists them, and never by 
     thread("t4", "codex", "gpt-6.2-sol"),
     thread("t5", "codex", "gpt-7-luna"),
     thread("t6", "pi", "local/my-model-2"),
+    thread("t7", "customAgent", "custom-1"),
   ];
   const shell = { snapshotSequence: 1, projects: [], threads, archivedThreads: [] };
   for (const { id } of threads) db.run("INSERT INTO threads (id, vm_id) VALUES (?, 'a1b2c3d4e5f6')", id);
@@ -73,8 +74,9 @@ test("a VM's sessions name their agent and model as T3 lists them, and never by 
     // The agent is switched off, which hides its models from T3.
     { agent: codex, model: "GPT-6.2-Sol" },
     { agent: codex, model: "GPT 7 Luna" },
+    { agent: { kind: "pi", name: "Pi" }, model: "My Model 2" },
     // An agent VM Bridge has no logo for keeps its name.
-    { agent: { kind: null, name: "Pi" }, model: "My Model 2" },
+    { agent: { kind: null, name: "customAgent" }, model: "Custom 1" },
   ]);
 });
 
