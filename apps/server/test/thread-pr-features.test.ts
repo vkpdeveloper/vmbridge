@@ -27,6 +27,7 @@ const newer: ServerConfig = {
       pullRequests: true,
       threadPullRequests: true,
       threadPullRequestLinking: true,
+      threadPullRequestWatch: true,
       pullRequestChecks: true,
     },
   },
@@ -130,12 +131,12 @@ describe("thread and pull request features across a mixed fleet", () => {
       return hub.descriptor().capabilities as Wire;
     };
     const mixed = capabilities({ vm1: newer, vm2: older });
-    expect(mixed).toMatchObject({ threadForceStop: true, sideChats: true, freshContext: true, linkedThreadRefreshes: true });
+    expect(mixed).toMatchObject({ threadForceStop: true, sideChats: true, freshContext: true, threadPullRequestWatch: true, linkedThreadRefreshes: true });
     expect(mixed).not.toHaveProperty("commandOutputStreaming");
     expect(mixed).not.toHaveProperty("pullRequestChecks");
     expect(capabilities({ vm1: newer, vm2: newer })).toMatchObject({ commandOutputStreaming: true, pullRequestChecks: true });
     const none = capabilities({ vm1: older });
-    for (const capability of ["threadForceStop", "sideChats", "freshContext", "commandOutputStreaming", "pullRequestChecks"]) {
+    for (const capability of ["threadForceStop", "sideChats", "freshContext", "threadPullRequestWatch", "commandOutputStreaming", "pullRequestChecks"]) {
       expect(none).not.toHaveProperty(capability);
     }
 
@@ -222,6 +223,25 @@ describe("thread and pull request features across a mixed fleet", () => {
     vm1.push([{ kind: "replace", text: "building\n", truncated: false, running: true }]);
     expect(sent.at(-1)).toMatchObject({ _tag: "Chunk", requestId: 8, values: [{ kind: "replace", text: "building\n" }] });
     expect(store.threadVm("side1")).toBe("vm1");
+  });
+
+  test("a pull request watch reaches its thread's VM, waking it, and is refused on an older T3", async () => {
+    const vm1 = fakeVm(() => ({ sequence: 1 }));
+    const vm2 = fakeVm(() => ({ sequence: 1 }));
+    const { store, rpc, woken, leases } = setup({ asleep: { vm1: vm1.backend, vm2: vm2.backend }, configs: { vm1: newer, vm2: older } });
+    const { sent, rpcClient } = client();
+    const watch = (n: number, watching: boolean) => ({ type: "thread.pull-request.watch", threadId: `t${n}`, host: "github.com", repository: `acme/app${n}`, number: 7, watching });
+    await rpc.handle(rpcClient, dispatch(1, watch(1, true)));
+    await rpc.handle(rpcClient, dispatch(2, watch(1, false)));
+    await rpc.handle(rpcClient, dispatch(3, watch(2, true)));
+    await Bun.sleep(0);
+    expect(vm1.requests.map(({ payload }) => payload)).toEqual([{ commandId: "c1", ...watch(1, true) }, { commandId: "c2", ...watch(1, false) }]);
+    for (const id of [1, 2]) expect(exitOf(sent, id)._tag).toBe("Success");
+    expect(errorOf(sent, 3)).toMatchObject({ _tag: "OrchestrationV2DispatchCommandError", message: "This thread's VM runs a T3 release that cannot watch pull requests." });
+    expect(vm2.requests).toEqual([]);
+    expect(woken).toEqual(["vm1", "vm1", "vm2"]);
+    expect(store.heldCommands("vm1")).toEqual([]);
+    expect(leases()).toBe(0);
   });
 
   test("a fresh context for a VM last seen on an older T3 waits for its wake instead of being held, and is refused if still older", async () => {

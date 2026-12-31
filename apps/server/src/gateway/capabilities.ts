@@ -18,6 +18,7 @@ const relayed = {
   sideChats: "any",
   freshContext: "any",
   threadGroups: "any",
+  threadPullRequestWatch: "any",
 } as const;
 
 type Relayed = keyof typeof relayed;
@@ -30,6 +31,7 @@ const unsupported: Record<Relayed, string> = {
   sideChats: "This thread's VM runs a T3 release without side chats.",
   freshContext: "This thread's VM runs a T3 release that cannot start a fresh context.",
   threadGroups: "This thread's VM runs a T3 release without thread groups.",
+  threadPullRequestWatch: "This thread's VM runs a T3 release that cannot watch pull requests.",
 };
 
 const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads", "deleteOldToolCalls", "projectSettingsOverrides", "projectProviderInstanceOverrides", "storageCleanup", "storageCleanupRun", "projectWorktreeCleanup", "settledWorktreeCleanup", "agentFeedback"] as const;
@@ -61,6 +63,7 @@ function needed(tag: string, payload: Wire): Relayed | undefined {
   if (payload.type === "thread.fork" && payload.sideChat === true) return "sideChats";
   if (payload.type === "message.dispatch" && payload.freshContext === true) return "freshContext";
   if (payload.type === "thread.group.set") return "threadGroups";
+  if (payload.type === "thread.pull-request.watch") return "threadPullRequestWatch";
   return undefined;
 }
 

@@ -7559,6 +7559,78 @@ describe("news on a watched pull request", () => {
     expect([tries, store.vm(vm.id)?.state]).toEqual([3, "sleeping"]);
   });
 
+  test("wakes the VM for a watch a client started, from what T3 reported before the sleep, until the client stops it", async () => {
+    const { fleet, store, settings, traffic, t3, events } = setup();
+    const { watch: _, ...unwatched } = link();
+    const row = { id: "t1", status: "completed", pullRequests: [unwatched] as Wire[] };
+    const shell = { threads: [row], archivedThreads: [], projects: [] };
+    t3.state.shell = shell;
+    let shellId: unknown;
+    const report = (item: Wire) => t3.sockets.forEach((socket) => socket.send(JSON.stringify({ _tag: "Chunk", requestId: shellId, values: [item] })));
+    t3.state.answer = (tag, payload, requestId) => {
+      if (tag === "server.getConfig") return { environment: { orchestrationProtocolVersion: 2, capabilities: { threadPullRequestWatch: true } }, providers: [] };
+      if (tag === "orchestration.subscribeShell") {
+        shellId = requestId;
+        report({ kind: "snapshot", snapshot: shell });
+      }
+      if (tag.toLowerCase().includes("subscribe")) return open;
+      if (tag !== "orchestration.dispatchCommand") return null;
+      // As T3 records a watch, once it read the pull request.
+      const watch = { startedAt: "2026-12-01T00:00:00.000Z", headSha: "abc", failedChecks: [], passed: true, passedChecks: ["test"], remarksThrough: "2026-12-01T00:00:00.000Z", remarkIds: [], conflicting: false, wakes: 0, checksPending: false };
+      row.pullRequests = [payload.watching ? { ...unwatched, watch } : unwatched];
+      report({ kind: "thread.updated", thread: row, location: "active", sequence: 2 });
+      return { sequence: 2 };
+    };
+    const newHub = () => new Hub(store, settings, fleet, traffic, unmeasured);
+    let hub = newHub();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await until(() => hub.vmThreads(vm.id).length === 1);
+    expect(hub.descriptor().capabilities).toMatchObject({ threadPullRequestWatch: true });
+    const sleeps = async () => {
+      store.updateVm(vm.id, { lastActivityAt: 0 });
+      await hub.sweep();
+      expect(store.vm(vm.id)?.state).toBe("sleeping");
+      events.length = 0;
+    };
+    const watching = () => (hub.shell().threads![0]!.pullRequests as Wire[])[0]!.watch !== undefined;
+    /** What a client's Watch and Stop watching send. */
+    const asks = async (watching: boolean) => {
+      const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false);
+      const sent: Wire[] = [];
+      const client: RpcClient = { clientId: "c1", cancels: new Map(), send: (frame) => sent.push(frame as Wire), open: () => true };
+      await rpc.handle(client, { _tag: "Request", id: 1, tag: "orchestration.dispatchCommand", payload: { type: "thread.pull-request.watch", commandId: `watch-${watching}`, threadId: "t1", host: "github.com", repository: "o/r", number: 7, watching } });
+      await until(() => sent.length > 0);
+      expect(sent[0]!.exit).toEqual({ _tag: "Success", value: { sequence: 2 } });
+      expect(events).toEqual(["wake"]);
+    };
+    const merged = () => new WaitingAgents(hub, async () => ({ ...quiet, open: false })).watch();
+
+    await sleeps();
+    await merged();
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    await asks(true);
+    await until(watching);
+    await sleeps();
+
+    // VM Bridge restarts while it sleeps, so all it knows is what it saved.
+    hub.close();
+    hub = newHub();
+    expect(watching()).toBe(true);
+    await merged();
+    await until(() => Boolean(fleet.backend(vm.id)));
+    expect(events).toEqual(["wake"]);
+
+    await sleeps();
+    await asks(false);
+    await until(() => !watching());
+    await sleeps();
+    store.saveSnapshot(vm.id, "agent_wakes", null);
+    await merged();
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    hub.close();
+  });
+
   test("wakes the VM for news on one pull request when another cannot be read", async () => {
     const { fleet, hub, vm } = await asleep(link(), { pullRequests: [link({}, { number: 8 }), link()] });
     const agents = new WaitingAgents(hub, async (_, number) => {
