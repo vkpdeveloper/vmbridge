@@ -1,3 +1,4 @@
+import { automationOptions } from "./automation-options.ts";
 import type { ServerConfig, Wire } from "./types.ts";
 
 /**
@@ -19,9 +20,13 @@ const relayed = {
   freshContext: "any",
   threadGroups: "any",
   threadPullRequestWatch: "any",
+  oneTimeSchedules: "any",
+  scheduledTaskThreadModes: "any",
+  scheduledTaskSendMode: "any",
+  scheduledTaskGateScripts: "any",
 } as const;
 
-type Relayed = keyof typeof relayed;
+export type Relayed = keyof typeof relayed;
 
 const unsupported: Record<Relayed, string> = {
   commandOutputStreaming: "This thread's VM runs a T3 release that cannot stream command output.",
@@ -32,6 +37,10 @@ const unsupported: Record<Relayed, string> = {
   freshContext: "This thread's VM runs a T3 release that cannot start a fresh context.",
   threadGroups: "This thread's VM runs a T3 release without thread groups.",
   threadPullRequestWatch: "This thread's VM runs a T3 release that cannot watch pull requests.",
+  oneTimeSchedules: "This automation's VM runs a T3 release without one-time schedules.",
+  scheduledTaskThreadModes: "This automation's VM runs a T3 release that cannot keep one thread for every run.",
+  scheduledTaskSendMode: "This automation's VM runs a T3 release that cannot change how automations deliver their prompt.",
+  scheduledTaskGateScripts: "This automation's VM runs a T3 release without gate scripts.",
 };
 
 const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads", "deleteOldToolCalls", "projectSettingsOverrides", "projectProviderInstanceOverrides", "storageCleanup", "storageCleanupRun", "projectWorktreeCleanup", "settledWorktreeCleanup", "agentFeedback"] as const;
@@ -69,8 +78,9 @@ function needed(tag: string, payload: Wire): Relayed | undefined {
 
 /** Why a VM whose T3 reported `config` cannot serve this request, or undefined when it can. */
 export function refusal(tag: string, payload: Wire, config: ServerConfig | undefined) {
-  const capability = needed(tag, payload);
-  return capability && !serves(config, capability) ? unsupported[capability] : undefined;
+  const capabilities = tag === "scheduledTasks.upsert" ? automationOptions(payload) : [needed(tag, payload)];
+  const missing = capabilities.find((capability) => capability && !serves(config, capability));
+  return missing && unsupported[missing];
 }
 
 /** Nightly offers handoff under peerLinks, subject to the owning VM's managed policy. */

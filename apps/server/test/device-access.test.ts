@@ -248,6 +248,8 @@ describe("requests on a socket", () => {
       ["issues.setState", { ...issue("b"), state: "closed" }, ["full"]],
       ["issues.list", { state: "open", from: issue("a") }, ["full", "view"]],
       ["issueTrackers.connect", { tracker: "linear" }, ["full"]],
+      ["scheduledTasks.upsert", { id: "hook-a", projectId: "a", gateScript: null }, ["full", "fullA"]],
+      ["scheduledTasks.upsert", { id: "hook-a", projectId: "a", gateScript: "cat ../b/.env" }, ["full"]],
       ["scheduledTasks.rotateWebhookToken", { id: "hook-a" }, ["full", "fullA"]],
       ["scheduledTasks.rotateWebhookToken", { id: "hook-b" }, ["full"]],
       ["scheduledTasks.listWebhookDeliveries", { id: "hook-a" }, ["full", "fullA"]],

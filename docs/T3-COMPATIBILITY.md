@@ -302,8 +302,8 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `assets.persistChatAttachments` | Compatible | Persists inline images on the owner or holds them under native IDs for up to 24 hours until a message assigns them to a VM. |
 | `secrets.answerRequest` | Compatible | A sleeping VM's run has ended, so it answers `agent_stopped`, as T3 does. |
 | `agentFeedback.answerRequest` | Compatible | Wakes. |
-| `scheduledTasks.subscribe` | Compatible | Every VM's schedules, merged. |
-| `scheduledTasks.upsert` | Compatible | Wakes. |
+| `scheduledTasks.subscribe` | Compatible | Every VM's schedules, merged, also while they sleep. |
+| `scheduledTasks.upsert` | Compatible | Wakes. A new one goes to the VM of the thread it continues or the worktree it runs in, else its project's. Refuses a one-time schedule, thread mode, delivery mode or gate script that the VM's older T3 would drop, and an edit to continue a thread on another VM. Devices paired for some projects cannot set a gate script. |
 | `scheduledTasks.setEnabled` | Compatible | Wakes. |
 | `scheduledTasks.delete` | Compatible | Wakes. |
 | `scheduledTasks.runNow` | Compatible | Wakes. |

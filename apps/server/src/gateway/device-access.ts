@@ -136,7 +136,7 @@ const rules = new Map<string, Rule>([
   ...tags(`
     orchestration.dispatchCommand orchestration.launchThread orchestration.forceStopThread orchestration.stopWorkflow threads.moveWorkspace projects.mutate projects.writeFile
     projectClone.retry projectClone.cancel tools.list
-    scheduledTasks.upsert scheduledTasks.setEnabled scheduledTasks.delete scheduledTasks.runNow
+    scheduledTasks.setEnabled scheduledTasks.delete scheduledTasks.runNow
     scheduledTasks.rotateWebhookToken scheduledTasks.listWebhookDeliveries scheduledTasks.getWebhookDelivery
     issues.create issues.comment issues.updateComment issues.deleteComment issues.update issues.setState issues.react
     vcs.pull vcs.createWorktree vcs.removeWorktree vcs.createRef vcs.switchRef vcs.init git.runStackedAction git.preparePullRequestThread
@@ -145,6 +145,14 @@ const rules = new Map<string, Rule>([
     pullRequests.requestReviewers pullRequests.setLabels pullRequests.generateReviewGuide pullRequests.reportState
     preview.open preview.resize preview.adjust preview.close preview.reportStatus`,
   { names: true }),
+  // A gate script is a shell command on the whole VM, as a terminal is.
+  ...tags("scheduledTasks.upsert", {
+    names: true,
+    ask: (payload, view) => {
+      if (view.access.projects && payload.gateScript) throw new NotAllowed("A device paired for some projects cannot set a gate script.");
+      return payload;
+    },
+  }),
   // A draft's key stays in VM Bridge until a message the device may send names it.
   ...tags("secrets.storePasted", { names: ["threadId"], draft: true }),
   ...tags("secrets.answerRequest agentFeedback.answerRequest mcpApps.callTool", { names: ["threadId"] }),
@@ -246,7 +254,7 @@ export class View {
     const environment = config.environment as Wire | undefined;
     return {
       ...config,
-      ...(environment ? { environment: { ...environment, capabilities: { ...(environment.capabilities as Wire), localServerStop: false } } } : {}),
+      ...(environment ? { environment: { ...environment, capabilities: { ...(environment.capabilities as Wire), localServerStop: false, ...(this.allowed ? { scheduledTaskGateScripts: false } : {}) } } } : {}),
       ...(config.settings ? { settings: this.settings(config.settings as Wire) } : {}),
     };
   }
