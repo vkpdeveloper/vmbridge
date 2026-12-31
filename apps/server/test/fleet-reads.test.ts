@@ -310,6 +310,16 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     hub.close();
   });
 
+  test("a sleeping VM's list goes on from a T3 cursor within a second both write differently", async () => {
+    const updatedAt = "2026-11-01T00:01:00Z";
+    fakeGitHub({ "acme/app2": [pull(3, { updatedAt }), pull(2, { updatedAt }), pull(1, { updatedAt: "2026-11-01T00:00:00Z" })] });
+    const { rpc } = setup({}, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    // T3 writes GitHub's times with milliseconds. It has sent number 3 of that second, and not number 2.
+    await rpc.handle(rpcClient, request(1, "pullRequests.list", { state: "open", projectIds: ["p2"], cursors: { "github.com acme/app2": "2026-11-01T00:01:00.000Z|1|3" } }));
+    expect((valueOf(sent, 1).entries as Wire[]).map((entry) => entry.number)).toEqual([2, 1]);
+  });
+
   test("a sleeping VM's list asked for again within the minute misses nothing", async () => {
     fakeGitHub({ "acme/app2": Array.from({ length: 120 }, (_, index) => pull(index + 1)), "acme/app3": [] });
     const { rpc } = setup({}, {}, {}, "token");

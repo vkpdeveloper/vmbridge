@@ -104,6 +104,8 @@ const listQuery = `query($owner: String!, $name: String!, $states: [PullRequestS
   }
 }`;
 
+/** GitHub leaves out milliseconds, which T3's cursors have, and times are compared as text. */
+const secondOf = (time: string) => time.replace(/\.000Z$/, "Z");
 const present = <T>(list: Nodes<T> | null) => (list?.nodes ?? []).filter((node) => node !== null);
 const fold = (text: string) => text.trim().toLowerCase();
 
@@ -258,11 +260,12 @@ export class SleepingPullRequests {
    * fourth part to what reads the host, and its own GitHub reads ignore it: here it is where GitHub goes on.
    */
   private async page(project: Row, repository: string, asked: Asked, cursor: string | undefined) {
-    const [before, sent = "0", seen = "", resume] = cursor?.split("|") ?? [];
+    const [from, sent = "0", seen = "", resume] = cursor?.split("|") ?? [];
+    const before = from && secondOf(from);
     const seenNumbers = seen.split(",").filter(Boolean).map(Number);
     const limit = Math.min(500, Math.max(1, Math.trunc(Number(asked.limit ?? defaultLimit)) || defaultLimit));
     const unsent = ({ pulls }: Listing) =>
-      before ? pulls.filter((pull) => pull.updatedAt < before || (pull.updatedAt === before && !seenNumbers.includes(pull.number))) : pulls;
+      before ? pulls.filter((pull) => secondOf(pull.updatedAt) < before || (secondOf(pull.updatedAt) === before && !seenNumbers.includes(pull.number))) : pulls;
     const wanted = (listing: Listing) => unsent(listing).filter((pull) => matches(pull, repository, listing.viewer, asked));
     const state = asked.state ?? "open";
     const enough = (read: Listing) => unsent(read).length >= scannedRows || wanted(read).length >= limit;
@@ -281,7 +284,7 @@ export class SleepingPullRequests {
     const time = passed.at(-1)?.updatedAt ?? before;
     let next: string | undefined;
     if (after !== null && time) {
-      const numbers = [...(time === before ? seenNumbers : []), ...passed.flatMap((pull) => (pull.updatedAt === time ? [pull.number] : []))];
+      const numbers = [...(secondOf(time) === before ? seenNumbers : []), ...passed.flatMap((pull) => (pull.updatedAt === time ? [pull.number] : []))];
       next = [time, Number(sent) + page.length, numbers.join(","), toResume(after)].join("|");
     }
     return { viewer: listing.viewer, entries: page.map((pull) => toEntry(pull, project, repository, listing)), more: after !== null, next };
