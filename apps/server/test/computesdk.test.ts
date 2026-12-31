@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
+import { keepOpenCodeScript, restoreOpenCodeScript } from "../src/providers/computesdk-native.ts";
 import { computeSdkDriver, computeSdkProvider } from "../src/providers/computesdk.ts";
 import { shape } from "../src/providers/types.ts";
 
@@ -230,6 +234,48 @@ describe("ComputeSDK sleep", () => {
 
     await driver.wake({ ...input, sandboxId: "box-1", checkpoint: checkpoint! });
     expect(commands().join("\n")).toContain("root cp -alf");
+  });
+
+  test("where the home folder cannot be saved, OpenCode's sessions go with /workspace, and the wake puts them back", async () => {
+    const { driver, sent, commands } = fake({}, ({ method, path, body }) => {
+      if (path.endsWith("/commands") && String(body.command).includes("$HOME\"")) return ended("1000:1000 /vercel\n");
+      if (method === "GET" && path === "/snapshots/snap-1") return { json: { snapshot: snapshot({ paths: ["/workspace"] }) } };
+    });
+    const { checkpoint } = await driver.sleep(await driver.connect("box-1"));
+    expect(sent("POST", "/sandboxes/box-1/snapshots")[0]!.body.paths).toEqual(["/workspace"]);
+    expect(commands().at(-1)).toContain('cp -a "$2/.local/share/opencode" /workspace/.vmbridge/opencode-home');
+
+    await driver.wake({ ...input, sandboxId: "box-1", checkpoint: checkpoint! });
+    expect(commands().join("\n")).toContain('cp -a /workspace/.vmbridge/opencode-home/. "$HOME/.local/share/opencode/"');
+  });
+
+  test("OpenCode's sessions survive the copy out of one home folder and into the next, more than once", async () => {
+    const machine = mkdtempSync(join(tmpdir(), "vmbridge-opencode-"));
+    try {
+      const folder = (home: string) => join(machine, home, ".local/share/opencode");
+      const run = async (script: string, home: string) => {
+        const child = Bun.spawn(["sh", "-c", script.replaceAll("/workspace", join(machine, "workspace")), "_", "1000:1000", join(machine, home)], { env: { ...process.env, HOME: join(machine, home) } });
+        expect(await child.exited).toBe(0);
+      };
+      const kept = join(machine, "workspace/.vmbridge/opencode-home");
+      mkdirSync(join(folder("one"), "log"), { recursive: true });
+      writeFileSync(join(folder("one"), "opencode.db"), "first");
+      // Setup never got far enough to make VM Bridge's folder: the VM must still be saved.
+      await run(keepOpenCodeScript, "one");
+      expect(existsSync(kept)).toBe(false);
+
+      mkdirSync(join(machine, "workspace/.vmbridge"), { recursive: true });
+      await run(keepOpenCodeScript, "one");
+      // The save failed, so the VM ran on, and is saved again later.
+      writeFileSync(join(folder("one"), "opencode.db"), "second");
+      await run(keepOpenCodeScript, "one");
+      await run(restoreOpenCodeScript, "two");
+      expect(readdirSync(folder("two"))).toEqual(["opencode.db"]);
+      expect(readFileSync(join(folder("two"), "opencode.db"), "utf8")).toBe("second");
+      expect(existsSync(kept)).toBe(false);
+    } finally {
+      rmSync(machine, { recursive: true, force: true });
+    }
   });
 
   test("a delete that fails afterwards does not lose what was saved", async () => {
