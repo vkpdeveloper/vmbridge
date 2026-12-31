@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { DeviceAccess } from "@vmbridge/contracts";
 import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -124,6 +124,13 @@ test("offers cloud dictation and the audio formats it takes, but no local model"
   expect(await (await call("models")).json()).toEqual({ models: [] });
 });
 
+/** The database and what SQLite keeps beside it. */
+function databaseFiles() {
+  const files = readdirSync(dir).filter((file) => file.startsWith(basename(databasePath(dir))));
+  expect(files.length).toBeGreaterThan(0);
+  return files;
+}
+
 describe("provider keys", () => {
   test("are saved encrypted, only ever shown as present, and removed", async () => {
     expect(await (await call("cloud/keys")).json()).toEqual({ openai: false, xai: false, openrouter: false, elevenlabs: false });
@@ -132,7 +139,7 @@ describe("provider keys", () => {
     expect(JSON.parse(listed)).toEqual({ openai: true, xai: false, openrouter: false, elevenlabs: false });
     const saved = db.all<{ name: string; value: string }>("SELECT name, value FROM secrets WHERE name LIKE 'voice.%'");
     expect(saved.map((row) => [row.name, Encryption.isSealed(row.value)])).toEqual([["voice.openai", true]]);
-    for (const file of readdirSync(dir)) if (file.startsWith("vmbridge")) expect(readFileSync(join(dir, file)).includes("sk-test-secret-value")).toBe(false);
+    for (const file of databaseFiles()) expect(readFileSync(join(dir, file)).includes("sk-test-secret-value")).toBe(false);
     expect((await setKey("openai", null)).status).toBe(204);
     expect(await (await call("cloud/keys")).json()).toMatchObject({ openai: false });
   });
@@ -277,8 +284,7 @@ describe("transcribing", () => {
     answer = () => Response.json({ text: spoken });
     const marked = new Uint8Array(Buffer.from("samples that must not be kept!!!"));
     expect((await transcribe("openai", recording(marked))).status).toBe(200);
-    for (const file of readdirSync(dir)) {
-      if (!file.startsWith("vmbridge")) continue;
+    for (const file of databaseFiles()) {
       const bytes = readFileSync(join(dir, file));
       expect([file, bytes.includes(spoken), bytes.includes(Buffer.from(marked))]).toEqual([file, false, false]);
     }
