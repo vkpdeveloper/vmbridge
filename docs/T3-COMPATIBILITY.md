@@ -109,7 +109,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `server.updateSettings` | Partial | Applies supported fleet settings. Whether T3 may read an agent's usage goes to every VM. An MCP patch must target one owner. New definitions go to the home VM. |
 | `server.upsertKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.removeKeybinding` | Compatible | Kept by VM Bridge. |
-| `server.refreshProviders` | Compatible | Refreshes the agents across the fleet. With `limitsOnly`, asks one awake VM signed in to the account in use and wakes none. |
+| `server.refreshProviders` | Compatible | Refreshes the agents across the fleet. With `limitsOnly`, asks one awake VM for each Codex and Claude account in use, and wakes none. |
 | `server.updateProvider` | Compatible | Updates the agent on every VM with an older version, waking those VMs. |
 | `server.discoverSourceControl` | Partial | Answered by VM Bridge: Git and GitHub only. |
 | `server.getProviderRuntimeModeLimits` | Partial | Awake only. |

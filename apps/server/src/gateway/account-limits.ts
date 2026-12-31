@@ -1,4 +1,4 @@
-import type { AgentKind, VmState } from "@vmbridge/contracts";
+import type { AgentKind } from "@vmbridge/contracts";
 import type { AgentAuth } from "../agent-auth/profiles.ts";
 import type { GivenCredential } from "../store.ts";
 import type { Backend, Exit } from "../vm/backend.ts";
@@ -22,6 +22,7 @@ interface Limits extends Wire {
 
 /** The sign-in an agent uses now. Signing in again to the same profile makes another one: its account can differ. */
 interface SignIn {
+  instanceId: string;
   kind: AgentKind;
   profileId: string;
   detail: string | null;
@@ -35,9 +36,6 @@ const kinds: Record<string, AgentKind | undefined> = { codex: "codex", claudeAge
 const redeemMs = 3 * 60_000;
 const dayMs = 24 * 60 * 60_000;
 
-/** States a VM's T3 can be reached from. */
-const reachable = new Set<VmState | null>(["starting", "ready", "busy", "sleeping"]);
-
 /**
  * What of a VM's reading clients get. The account's fingerprint stays here, and a reading that failed or waits for an
  * answer inside the VM has no numbers, so the last good one is kept instead.
@@ -46,6 +44,12 @@ function readLimits(reported: unknown): Limits | undefined {
   const { checkedAt, windows, zeroSpendCap, resetCredits, unavailable, needsUsageAccess } = (reported ?? {}) as Partial<Limits>;
   if (unavailable || needsUsageAccess || !Array.isArray(windows) || !windows.length || !Number.isFinite(Date.parse(checkedAt ?? ""))) return undefined;
   return { checkedAt: checkedAt!, windows, ...(zeroSpendCap ? { zeroSpendCap } : {}), ...(resetCredits ? { resetCredits } : {}) };
+}
+
+/** Whether a VM's T3 names another account than the sign-in's: someone can sign in to one inside the VM. */
+function otherAccount({ detail }: SignIn, provider: ProviderEntry | undefined) {
+  const email = str((provider?.auth as Wire | undefined)?.email);
+  return email !== undefined && detail !== null && detail.includes("@") && email.toLowerCase() !== detail.toLowerCase();
 }
 
 /** When a window starts over, from when its numbers say nothing. T3 gives no time for one nobody used yet. */
@@ -64,11 +68,8 @@ export class AccountLimits {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Sign-ins with a reset being used now. */
   private readonly spending = new Set<string>();
-  /**
-   * The VM that was asked to use a reset and did not say what came of it, by sign-in. Its T3 asks again under the same
-   * key, which spends nothing twice, so another press has to go to the same VM.
-   */
-  private readonly unsettled = new Map<string, string>();
+  /** How long a VM that did not say what came of a reset may still be using it: T3 gives up well before. Tests shorten it. */
+  settleMs = 60_000;
 
   constructor(
     private readonly hub: Hub,
@@ -83,14 +84,11 @@ export class AccountLimits {
   learn(vmId: string, providers: ProviderEntry[] = []) {
     const since = this.running.get(vmId)?.since;
     if (since === undefined) return;
-    for (const { instanceId, usageLimits, auth } of providers) {
-      const limits = readLimits(usageLimits);
+    for (const provider of providers) {
+      const limits = readLimits(provider.usageLimits);
       if (!limits || Date.parse(limits.checkedAt) < since) continue;
-      const signIn = this.signIn(instanceId);
-      if (!signIn || !this.runs(vmId, signIn)) continue;
-      // Someone can sign in to another account inside the VM.
-      const email = str((auth as Wire | undefined)?.email);
-      if (email && signIn.detail?.includes("@") && email.toLowerCase() !== signIn.detail.toLowerCase()) continue;
+      const signIn = this.signIn(provider.instanceId);
+      if (!signIn || !this.runs(vmId, signIn) || otherAccount(signIn, provider)) continue;
       // A VM's clock that runs ahead must not keep newer readings out.
       const at = Math.min(Date.parse(limits.checkedAt), Date.now());
       const { db } = this.hub.store;
@@ -124,27 +122,35 @@ export class AccountLimits {
     return { ...limits, windows, ...(resetCredits && !expired ? { resetCredits } : {}) };
   }
 
-  /** Whether a VM's T3 can read the limits of an account in use. */
-  reads(vmId: string) {
-    return Object.keys(kinds).some((instanceId) => {
-      const signIn = this.signIn(instanceId);
-      return signIn !== undefined && this.runs(vmId, signIn);
-    });
+  /** T3's refresh of the limits alone: has one awake VM read each account in use, or the one named. Wakes none. */
+  async refresh({ instanceId: only, fresh }: Wire) {
+    await Promise.all(
+      Object.keys(kinds).map(async (instanceId) => {
+        const signIn = only === undefined || only === instanceId ? this.signIn(instanceId) : undefined;
+        const vmId = signIn && this.awake(signIn)[0];
+        if (vmId) await this.readAgain(vmId, instanceId, fresh === true);
+      }),
+    );
   }
 
   /**
    * T3's `provider.consumeResetCredit`, which spends something real. It goes to one VM, once, and only while the device
    * that asked is there to see what came of it. One at a time for an account: VMs do not know of each other's.
+   *
+   * T3 asks again under the same key only until it has an answer, which VM Bridge may not have heard. So the VM first
+   * reads how many resets are left, and none is used when that is fewer than were shown.
    */
   async redeem(call: ToolCall) {
     const { payload, client } = call;
     const instanceId = str(payload.instanceId) ?? "";
     const signIn = this.signIn(instanceId);
     const reply = (exit: Wire) => client.send({ _tag: "Exit", requestId: call.id, exit });
+    const offered = this.shown(instanceId)?.resetCredits?.availableCount;
     // Clients offer only what they were shown, so this wakes no VM to find there is none.
-    if (!signIn || !this.shown(instanceId)?.resetCredits?.availableCount) return reply({ _tag: "Success", value: { outcome: "noCredit" } });
+    if (!signIn || !offered) return reply({ _tag: "Success", value: { outcome: "noCredit" } });
     const { fingerprint } = signIn;
     if (this.spending.has(fingerprint)) throw new Error("A reset is already being used. Wait for it to finish.");
+    if (this.unsettled(signIn)) throw new Error("The VM did not say whether the last reset was used. Wait a minute, then check your limits before you try again.");
     const vmId = this.vmFor(signIn);
     if (!vmId) throw new Error(`No VM can use this ${agentName(instanceId)} account now. Nothing was used.`);
 
@@ -155,16 +161,28 @@ export class AccountLimits {
     const release = this.hub.fleet.lease(vmId);
     try {
       const backend = await this.hub.fleet.ensure(vmId);
-      if (left || !client.open()) throw new Error("The device disconnected. Nothing was used.");
-      if (!this.runs(vmId, signIn) || this.signIn(instanceId)?.fingerprint !== fingerprint) {
-        throw new Error(`The VM still uses an earlier ${agentName(instanceId)} sign-in. Nothing was used. Try again once its agents are done.`);
+      if (!this.runs(vmId, signIn)) throw new Error(`The VM still uses an earlier ${agentName(instanceId)} sign-in. Nothing was used. Try again once its agents are done.`);
+      const read = await backend.call<{ providers?: ProviderEntry[] }>("server.refreshProviders", { instanceId, omitProviders: false, providerCatalogsOnDemand: false }).catch(() => null);
+      const provider = read?.providers?.find((entry) => entry.instanceId === instanceId);
+      const limits = readLimits(provider?.usageLimits);
+      // After a failed read T3 repeats the one before.
+      if (!provider || !limits || !(Date.parse(limits.checkedAt) >= Date.parse(String(provider.checkedAt)))) throw new Error("The VM could not read how many resets are left. Nothing was used.");
+      if (otherAccount(signIn, provider) || this.signIn(instanceId)?.fingerprint !== fingerprint) {
+        throw new Error(`The VM is signed in to another ${agentName(instanceId)} account. Nothing was used.`);
       }
-      this.unsettled.set(fingerprint, vmId);
+      this.learn(vmId, [provider]);
+      if ((limits.resetCredits?.availableCount ?? 0) < offered) {
+        this.othersReadAgain(signIn, vmId);
+        throw new Error("Fewer resets are left than you were shown. Nothing was used. Check your limits before you try again.");
+      }
+      if (left || !client.open()) throw new Error("The device disconnected. Nothing was used.");
+      this.asked(signIn, Date.now());
       const exit = await this.ask(backend, { instanceId, ...(typeof payload.creditId === "string" ? { creditId: payload.creditId } : {}) });
       if (!exit) throw new Error("The VM did not say whether the reset was used. Check your limits before you try again.");
       if (exit._tag === "Success") {
-        this.unsettled.delete(fingerprint);
-        if ((exit.value as Wire | null)?.outcome === "reset") this.readAgain(instanceId, signIn, vmId);
+        this.asked(signIn, null);
+        const outcome = (exit.value as Wire | null)?.outcome;
+        if (outcome === "reset" || outcome === "alreadyRedeemed") this.othersReadAgain(signIn, vmId);
       }
       reply(exit);
     } finally {
@@ -193,24 +211,39 @@ export class AccountLimits {
     });
   }
 
-  /** The other VMs' T3 would go on reporting the limits from before the reset with each turn, until their next check. */
-  private readAgain(instanceId: string, signIn: SignIn, except: string) {
-    for (const vmId of this.hub.fleet.connected()) {
-      if (vmId === except || !this.runs(vmId, signIn)) continue;
-      void this.hub.fleet.backend(vmId)?.call("server.refreshProviders", { instanceId, limitsOnly: true, fresh: true }).catch(() => {});
-    }
+  /** Notes when a VM was asked to use a reset, until it says what came of it. Saved, as VM Bridge can restart meanwhile. */
+  private asked({ profileId }: SignIn, at: number | null) {
+    this.hub.store.db.run("UPDATE account_limits SET asked_at = ? WHERE profile_id = ?", at, profileId);
+  }
+
+  private unsettled({ profileId }: SignIn) {
+    const row = this.hub.store.db.one<{ at: number | null }>("SELECT asked_at AS at FROM account_limits WHERE profile_id = ?", profileId);
+    return Date.now() - (row?.at ?? 0) < this.settleMs;
+  }
+
+  private async readAgain(vmId: string, instanceId: string, fresh: boolean) {
+    await this.hub.fleet.backend(vmId)?.call("server.refreshProviders", { instanceId, limitsOnly: true, fresh }).catch(() => {});
+  }
+
+  /** After a reset, the other VMs' T3 would go on reporting the limits from before it with each turn, until their next check. */
+  private othersReadAgain(signIn: SignIn, except: string) {
+    for (const vmId of this.awake(signIn)) if (vmId !== except) void this.readAgain(vmId, signIn.instanceId, true);
+  }
+
+  /** The awake VMs that use an account, by what their T3 last said. */
+  private awake(signIn: SignIn) {
+    const reported = (vmId: string) => this.hub.nativeConfig(vmId)?.providers?.find((provider) => provider.instanceId === signIn.instanceId);
+    return this.hub.fleet.connected().filter((vmId) => this.runs(vmId, signIn) && !otherAccount(signIn, reported(vmId)));
   }
 
   /** The VM to use a reset on: one that is awake, or else the last used of those asleep, which it wakes. */
   private vmFor(signIn: SignIn): string | undefined {
-    const { fleet, store } = this.hub;
-    const asked = this.unsettled.get(signIn.fingerprint);
-    const vms = store.vms().filter((vm) => vm.distrustedAt === null);
-    if (vms.some((vm) => vm.id === asked && reachable.has(vm.state))) return asked;
-    const awake = fleet.connected().find((vmId) => this.runs(vmId, signIn));
-    if (awake) return awake;
-    const asleep = vms.filter(({ state, own }) => state === "sleeping" && (!own?.separate?.agent || own.separate.agent === signIn.kind));
-    return asleep.sort((a, b) => Number(a.own !== null) - Number(b.own !== null) || (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))[0]?.id;
+    const asleep = () =>
+      this.hub.store
+        .vms()
+        .filter(({ state, own, distrustedAt }) => state === "sleeping" && distrustedAt === null && (!own?.separate?.agent || own.separate.agent === signIn.kind))
+        .sort((a, b) => Number(a.own !== null) - Number(b.own !== null) || (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
+    return this.awake(signIn)[0] ?? asleep()[0]?.id;
   }
 
   private runs(vmId: string, { kind, fingerprint }: SignIn) {
@@ -220,6 +253,6 @@ export class AccountLimits {
   private signIn(instanceId: string): SignIn | undefined {
     const kind = kinds[instanceId];
     const profile = kind && this.agents.inUse(kind);
-    return profile && { kind, profileId: profile.id, detail: profile.detail, fingerprint: this.hub.store.encryption.fingerprint(profile.value) };
+    return profile && { instanceId, kind, profileId: profile.id, detail: profile.detail, fingerprint: this.hub.store.encryption.fingerprint(profile.value) };
   }
 }

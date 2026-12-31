@@ -1886,6 +1886,11 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** Refreshes agent status on one VM (the request's, or any connected one) and returns the catalog. */
   async refreshAgents(input: Wire) {
+    if (input.limitsOnly === true) {
+      await this.accountLimits?.refresh(input);
+      // As T3 answers. The config stream carries what changed.
+      return [];
+    }
     const cwd = str(input.cwd);
     const routed = cwd ? this.routeOrNull({ cwd }) : null;
     // T3 asks with a `cwd` when a composer opens, or a key is typed in it, and its 5-minute snapshot is stale, so that
@@ -1900,9 +1905,7 @@ export class Hub extends EventEmitter<HubEvents> {
     // Every VM is full. Like an early wake, this is only a guess that a message follows.
     if (project && !next && (!this.budget || this.budget.allowsEarlyWake())) this.fleet.createEarly(project.id);
     const awake = this.fleet.connected();
-    // A refresh of the limits alone is for the accounts in use, which a VM still on an earlier sign-in cannot read.
-    const reader = input.limitsOnly === true ? awake.find((id) => this.accountLimits?.reads(id)) : undefined;
-    const vmId = routed ?? reader ?? awake.find((id) => !this.store.vmOwn(id)) ?? awake[0];
+    const vmId = routed ?? awake.find((id) => !this.store.vmOwn(id)) ?? awake[0];
     const backend = vmId ? this.fleet.backend(vmId) : undefined;
     if (vmId && backend) {
       const request = this.into({ ...input }, vmId);

@@ -34,6 +34,8 @@ afterEach(() => hubs.splice(0).forEach((hub) => hub.close()));
 
 /** A VM's T3 server. It answers a reset only when told to with `settle`. */
 function t3() {
+  /** What it reads when asked to check Codex again: the account signed in there and its resets, unless the read fails. */
+  const account = { email: "work@example.com", resets: 1, readable: true };
   let config: ((frame: Wire) => void) | undefined;
   const resets: { payload: Wire; settle: (exit: Wire) => void }[] = [];
   const calls: { tag: string; payload: Wire }[] = [];
@@ -41,6 +43,11 @@ function t3() {
     open: true,
     call: async (tag: string, payload: Wire) => {
       calls.push({ tag, payload });
+      if (tag === "server.refreshProviders" && payload.instanceId && !payload.limitsOnly) {
+        const checkedAt = at(0);
+        const limits = { checkedAt: account.readable ? checkedAt : at(-60_000), windows: [session(100)], resetCredits: { availableCount: account.resets } };
+        return { providers: [{ ...codex(limits, account.email), checkedAt }] };
+      }
       return tag === "server.getConfig" ? { environment: { environmentId: "env", orchestrationProtocolVersion: 2, capabilities: {} }, settings: {}, providers: [] } : { providers: [] };
     },
     request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
@@ -51,6 +58,7 @@ function t3() {
   };
   return {
     backend: backend as unknown as Backend,
+    account,
     resets,
     calls,
     report: (...providers: object[]) => config!({ _tag: "Chunk", values: [{ version: 1, type: "providerStatuses", payload: { providers } }] }),
@@ -75,6 +83,13 @@ function setup(vmIds = ["vm1", "vm2"], db = openDatabase(":memory:")) {
     db.run("INSERT INTO agent_profiles (id, profile) VALUES (?, ?)", id, testEncryption.seal(JSON.stringify(profile), profileContext(id)));
     agents.use(id);
   };
+  const signInClaude = () => {
+    const profile = { id: "claude", agent: "claude", method: "setup-token", name: "claude", detail: null, createdAt: 1, error: null, token: "claude-token" };
+    db.run("INSERT INTO agent_profiles (id, profile) VALUES (?, ?)", "claude", testEncryption.seal(JSON.stringify(profile), profileContext("claude")));
+    agents.use("claude");
+  };
+  /** VMs that get only Claude's sign-in. */
+  const claudeOnly = new Set<string>();
   const vms = Object.fromEntries(vmIds.map((id) => [id, t3()]));
   const awake = new Map<string, Backend>();
   const woken: string[] = [];
@@ -104,8 +119,9 @@ function setup(vmIds = ["vm1", "vm2"], db = openDatabase(":memory:")) {
   hub.accountLimits = new AccountLimits(hub, agents);
   const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false);
   async function wake(id: string, since = Date.now() - hourMs) {
-    const value = agents.values().find((entry) => entry.id === (earlier.get(id) ?? settings.get("agentProfiles").codex))?.value;
-    fleet.emit("signedIn", id, value ? [{ kind: "codex", name: "", method: "chatgpt", fingerprint: testEncryption.fingerprint(value) }] : [], since);
+    const inUse = settings.get("agentProfiles");
+    const given = agents.values().filter((entry) => entry.id === inUse.claude || (entry.id === (earlier.get(id) ?? inUse.codex) && !claudeOnly.has(id)));
+    fleet.emit("signedIn", id, given.map(({ agent, method, value }) => ({ kind: agent, name: "", method, fingerprint: testEncryption.fingerprint(value) })), since);
     await fleet.onConnect(id, vms[id]!.backend);
     awake.set(id, vms[id]!.backend);
     store.updateVm(id, { state: "ready" });
@@ -128,7 +144,7 @@ function setup(vmIds = ["vm1", "vm2"], db = openDatabase(":memory:")) {
   const limits = async () => (await providers()).find((entry) => entry.instanceId === "codex")?.usageLimits as { checkedAt: string; windows: Wire[]; resetCredits?: Wire } | undefined;
   const used = async () => (await limits())?.windows.map((window) => window.usedPercent);
   const redeem = (access?: DeviceAccess) => send("provider.consumeResetCredit", { instanceId: "codex", creditId: "credit-1" }, access);
-  return { db, store, agents, hub, fleet, vms, woken, leases, earlier, faults, signIn, wake, sleep, send, providers, limits, used, redeem };
+  return { db, store, agents, hub, fleet, vms, woken, leases, earlier, claudeOnly, faults, signIn, signInClaude, wake, sleep, send, providers, limits, used, redeem };
 }
 
 const success = (value: unknown) => ({ _tag: "Success", value });
@@ -212,6 +228,21 @@ describe("account limits", () => {
     await send("server.refreshProviders", { limitsOnly: true, fresh: true }).done;
     expect(woken).toEqual([]);
   });
+
+  test("a refresh reads every account in use, though no one VM has them all", async () => {
+    const { signIn, signInClaude, wake, vms, send, claudeOnly } = setup();
+    signIn("work");
+    signInClaude();
+    claudeOnly.add("vm1");
+    await wake("vm1");
+    await wake("vm2");
+    const asked = () => ["vm1", "vm2"].map((id) => vms[id]!.calls.splice(0).filter(({ payload }) => payload.limitsOnly).map(({ payload }) => payload.instanceId));
+    asked();
+    await send("server.refreshProviders", { limitsOnly: true, fresh: true }).done;
+    expect(asked()).toEqual([["claudeAgent"], ["codex"]]);
+    await send("server.refreshProviders", { limitsOnly: true, fresh: true, instanceId: "codex" }).done;
+    expect(asked()).toEqual([[], ["codex"]]);
+  });
 });
 
 describe("using a reset", () => {
@@ -263,8 +294,8 @@ describe("using a reset", () => {
     expect(asked()).toHaveLength(1);
   });
 
-  test("is never sent again by itself when the VM drops, and the next press goes to the same VM", async () => {
-    const { redeem, vms, wake, sleep, asked } = await withReset();
+  test("is never sent again by itself when the VM drops, and another press spends nothing until the VM's count says the first did not", async () => {
+    const { db, redeem, vms, wake, sleep, asked } = await withReset();
     await wake("vm2");
     const press = redeem();
     await tick();
@@ -272,16 +303,62 @@ describe("using a reset", () => {
     expect(await press.exit()).toEqual(refused("The VM did not say whether the reset was used. Check your limits before you try again."));
     sleep("vm2");
     await wake("vm1");
-    (vms.vm2!.backend as { open: boolean }).open = true;
-    await wake("vm2");
     await tick();
     expect(asked()).toHaveLength(1);
 
-    const again = redeem();
+    // The first may still be on its way, also as VM Bridge restarts.
+    const restarted = setup(["vm1", "vm2"], db);
+    for (const pressAgain of [redeem, restarted.redeem]) {
+      expect(await pressAgain().exit()).toEqual(refused("The VM did not say whether the last reset was used. Wait a minute, then check your limits before you try again."));
+    }
+    expect(restarted.woken).toEqual([]);
+
+    // It was used. T3 on the other VM knows nothing of it, but reads one fewer.
+    restarted.hub.accountLimits!.settleMs = 0;
+    await restarted.wake("vm1");
+    restarted.vms.vm1!.account.resets = 0;
+    expect(await restarted.redeem().exit()).toEqual(refused("Fewer resets are left than you were shown. Nothing was used. Check your limits before you try again."));
+    expect((await restarted.limits())?.resetCredits).toEqual({ availableCount: 0 });
+
+    // Had it not been, the count is the same, and the press goes through.
+    restarted.vms.vm1!.account.resets = 1;
+    // Only a later reading counts as newer.
     await tick();
-    expect(vms.vm1!.resets).toEqual([]);
-    vms.vm2!.resets[1]!.settle(success({ outcome: "alreadyRedeemed" }));
-    expect(await again.exit()).toEqual(success({ outcome: "alreadyRedeemed" }));
+    restarted.vms.vm1!.report(codex({ checkedAt: at(0), windows: [session(100)], resetCredits: { availableCount: 1 } }));
+    const again = restarted.redeem();
+    await tick();
+    restarted.vms.vm1!.resets[0]!.settle(success({ outcome: "reset" }));
+    expect(await again.exit()).toEqual(success({ outcome: "reset" }));
+  });
+
+  test("never spends the reset of another account someone signed in to on the VM", async () => {
+    const { redeem, vms, wake, asked } = await withReset();
+    await wake("vm1");
+    vms.vm1!.account.email = "other@example.com";
+    expect(await redeem().exit()).toEqual(refused("The VM is signed in to another Codex account. Nothing was used."));
+    vms.vm1!.account.readable = false;
+    expect(await redeem().exit()).toEqual(refused("The VM could not read how many resets are left. Nothing was used."));
+    expect(asked()).toEqual([]);
+
+    // Once its T3 has said so, a VM with the right account is asked instead.
+    vms.vm1!.report(codex({ checkedAt: at(0), windows: [session(5)] }, "other@example.com"));
+    await wake("vm2");
+    const press = redeem();
+    await tick();
+    expect(vms.vm2!.resets).toHaveLength(1);
+    vms.vm2!.resets[0]!.settle(success({ outcome: "alreadyRedeemed" }));
+    expect(await press.exit()).toEqual(success({ outcome: "alreadyRedeemed" }));
+  });
+
+  test("the other VMs read the limits again after one that turns out to have been used before", async () => {
+    const { redeem, vms, wake } = await withReset();
+    await wake("vm1");
+    await wake("vm2");
+    const press = redeem();
+    await tick();
+    vms.vm1!.resets[0]!.settle(success({ outcome: "alreadyRedeemed" }));
+    await press.done;
+    expect(vms.vm2!.calls.at(-1)).toEqual({ tag: "server.refreshProviders", payload: { instanceId: "codex", limitsOnly: true, fresh: true } });
   });
 
   test("nothing is spent when the device leaves, the VM keeps an earlier sign-in, or no reset is left", async () => {
@@ -305,6 +382,8 @@ describe("using a reset", () => {
     for (const id of woken.splice(0)) sleep(id);
     earlier.clear();
     await wake("vm1");
+    // Only a later reading counts as newer.
+    await tick();
     vms.vm1!.report(codex({ checkedAt: at(0), windows: [session(100)], resetCredits: { availableCount: 0 } }));
     sleep("vm1");
     expect(await redeem().exit()).toEqual(success({ outcome: "noCredit" }));
