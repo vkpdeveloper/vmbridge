@@ -24,6 +24,8 @@ function projectVm(organizes: boolean, ...ids: string[]) {
   const at = "2026-12-31T00:00:00.000Z";
   let changes = 0;
   let shell: (frame: Wire) => void = () => {};
+  /** How a change VM Bridge passes on is answered, once made. Tests hold the answer back, or lose it. */
+  const answers = { with: async (project: Wire) => project };
   const tell = (...values: Wire[]) => shell({ _tag: "Chunk", values });
   const report = (item: Wire) => {
     for (const delay of [1, 2]) setTimeout(() => tell(item), delay);
@@ -48,7 +50,7 @@ function projectVm(organizes: boolean, ...ids: string[]) {
       if (tag === "server.getConfig") return { environment: { orchestrationProtocolVersion: 2, capabilities: organizes ? { projectOrganization: true } : {} }, settings: {}, keybindings: [], providers: [] };
       if (tag !== "projects.mutate") return {};
       updates.push(payload);
-      return mutate(payload);
+      return answers.with(mutate(payload));
     },
     request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
       if (tag === "orchestration.subscribeShell") {
@@ -64,7 +66,7 @@ function projectVm(organizes: boolean, ...ids: string[]) {
     },
   } as unknown as Backend;
   const marks = (id: string) => ({ pinned: projects.get(id)?.pinnedAt != null, archived: projects.get(id)?.archivedAt != null });
-  return { backend, updates, mutate, marks };
+  return { backend, updates, answers, mutate, marks };
 }
 type Vm = ReturnType<typeof projectVm>;
 
@@ -81,9 +83,13 @@ function setup(vms: Record<string, Vm>, db = openDatabase(":memory:")) {
   }
   const awake = new Set<string>();
   const woken: string[] = [];
-  const connect = async (vmId: string) => {
-    awake.add(vmId);
+  /** `late` is a VM whose MCP servers take longer to reach than its T3, so it lists its projects before it counts as awake. */
+  const connect = async (vmId: string, late = false) => {
+    if (!late) awake.add(vmId);
     await hub.fleet.onConnect(vmId, vms[vmId]!.backend);
+    await settle();
+    awake.add(vmId);
+    hub.fleet.emit("awake", vmId);
     await settle();
   };
   const fleet = Object.assign(new EventEmitter(), {
@@ -180,8 +186,10 @@ describe("pinning and archiving a project", () => {
     await update("p2", { pinned: true });
     expect(vm1.updates).toEqual([]);
     expect(vm2.marks("p1")).toEqual({ pinned: false, archived: true });
-    // Any other change still goes to the primary VM, whose report says nothing of the archive.
-    await update("p1", { title: "Renamed" });
+    // Any other change still goes to the primary VM, whose answer and report say nothing of the archive.
+    expect((await update("p1", { title: "Renamed" })).archivedAt).toEqual(expect.any(String));
+    expect((await update("p1", { title: "Again", pinned: true })).pinnedAt).toEqual(expect.any(String));
+    await update("p1", { pinned: false });
     expect(shown("p1")).toEqual({ pinned: false, archived: true });
     expect(shown("p2")).toEqual({ pinned: true, archived: false });
   });
@@ -217,6 +225,54 @@ describe("pinning and archiving a project", () => {
       expect(vm.marks("p1")).toEqual({ pinned: false, archived: false });
       expect(vm.updates.length).toBeLessThanOrEqual(4);
     }
+  });
+
+  test("reaches a VM that lists its projects before it counts as awake", async () => {
+    const vm1 = projectVm(true, "p1");
+    const { update, shown, sleep, connect } = setup({ vm1 });
+    await connect("vm1");
+    sleep("vm1");
+    await update("p1", { archived: true });
+    await connect("vm1", true);
+    expect(vm1.marks("p1")).toEqual({ pinned: false, archived: true });
+    expect(shown("p1")).toEqual({ pinned: false, archived: true });
+  });
+
+  test("undone while a VM is being told reaches it although that fails", async () => {
+    const vm1 = projectVm(true, "p1");
+    const { update, shown, connect } = setup({ vm1 });
+    await connect("vm1");
+    vm1.answers.with = async () => {
+      vm1.answers.with = async (project) => project;
+      await Bun.sleep(30);
+      throw new Error("timed out");
+    };
+    await update("p1", { archived: true });
+    await update("p1", { archived: false });
+    await Bun.sleep(40);
+    expect(vm1.marks("p1")).toEqual({ pinned: false, archived: false });
+    expect(shown("p1")).toEqual({ pinned: false, archived: false });
+  });
+
+  test("undone by an agent on the primary VM before that VM answered stays undone", async () => {
+    const vm1 = projectVm(true, "p1");
+    const vm2 = projectVm(true, "p1");
+    const { update, shown, connect } = setup({ vm1, vm2 });
+    await connect("vm1");
+    await connect("vm2");
+    vm1.answers.with = (project) => Bun.sleep(30).then(() => project);
+    await update("p1", { archived: true });
+    vm1.mutate({ type: "project.update", projectId: "p1", archived: false });
+    await Bun.sleep(60);
+    expect(shown("p1")).toEqual({ pinned: false, archived: false });
+    expect([vm1, vm2].map((vm) => vm.marks("p1").archived)).toEqual([false, false]);
+  });
+
+  test("is kept for any ID a client may pick", async () => {
+    const { db, store, update } = setup({});
+    store.insertProject({ id: "__proto__", url: "https://github.com/acme/odd.git", branch: "main", title: "odd", createdAt: 0 });
+    await update("__proto__", { pinned: true });
+    expect(setup({}, db).shown("__proto__")).toEqual({ pinned: true, archived: false });
   });
 
   test("stays when its primary VM comes back from an older copy of its disk", async () => {

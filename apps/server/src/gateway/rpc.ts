@@ -2238,6 +2238,10 @@ export class Rpc {
               const overlaid = this.hub.overlayProjection(threadId, vmId, exit.value as Projection);
               if (overlaid !== exit.value) outgoingFrame = { ...frame, exit: { ...exit, value: overlaid } };
             }
+          } else if (exit?._tag === "Success" && tag === "projects.mutate") {
+            // The VM may not have them, or not yet.
+            const marks = this.hub.marks.of(str(payload.projectId) ?? "");
+            outgoingFrame = { ...frame, exit: { ...exit, value: { ...(exit.value as Wire), ...marks } } };
           }
         }
         if (allowed) client.send({ ...(this.hub.out(outgoingFrame, vmId) as Wire), requestId: call.id });

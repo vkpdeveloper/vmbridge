@@ -226,6 +226,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly setupProgress = new Map<string, Wire>();
   /** The agent feedback mode each connected VM's T3 last reported or was sent. */
   private readonly feedbackModes = new Map<string, unknown>();
+  /** VMs that listed their projects before the fleet counted them as awake, as while it still sets up their MCP servers. */
+  private readonly listedEarly = new Set<string>();
   /** Threads placed on a VM without room or on another provider than usual, with the notice their setup shows. */
   private readonly busyNotices = new Map<string, string>();
   /** Top-level threads placed on a VM, by thread ID, counted toward its load until T3 lists them. */
@@ -346,6 +348,7 @@ export class Hub extends EventEmitter<HubEvents> {
       // A save while the VM connected reached neither it (not yet awake) nor the mode it was sent.
       const backend = fleet.backend(vmId);
       if (backend) void this.previewProfiles.send(backend).catch(() => {});
+      if (this.listedEarly.delete(vmId)) this.marks.listed(vmId, this.reported.get(vmId)?.projects ?? []);
       if (backend && this.feedbackModes.get(vmId) !== settings.get("agentFeedback")) void this.applyAgentFeedback(vmId, backend);
       if (backend) void this.applyFleetSettings(vmId, backend);
       void this.issueTrackers.sync(vmId);
@@ -472,6 +475,8 @@ export class Hub extends EventEmitter<HubEvents> {
         this.emit("config");
       },
     );
+    // From a connection that failed.
+    this.listedEarly.delete(vmId);
     backend.request("orchestration.subscribeShell", { requestCompletionMarker: true }, (frame) => {
       for (const item of chunks(frame)) this.applyShell(vmId, item as ShellItem);
     });
@@ -553,6 +558,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (told.some((thread) => !before?.has(thread.id)) && this.firstMessages(vmId).length) void this.replayHeld(vmId);
     const backend = this.fleet.backend(vmId);
     if (item.kind === "snapshot" && !enrichment && backend) void this.saveThreads(vmId, backend, reported, connectSaveMs);
+    if (item.kind === "snapshot" && !enrichment && !backend) this.listedEarly.add(vmId);
     if (backend && ((item.kind === "snapshot" && !enrichment) || item.kind === "project.updated")) {
       const only = item.kind === "project.updated" ? item.project?.id : undefined;
       this.refreshIcons(vmId, backend, only);

@@ -18,7 +18,8 @@ const flags = { pinnedAt: "pinned", archivedAt: "archived" } as const;
 const fields = ["pinnedAt", "archivedAt"] as const;
 
 export class ProjectMarks {
-  private readonly saved: Record<string, Marks>;
+  /** By project ID, which a client may pick: as a key of an object, `__proto__` would not be saved. */
+  private readonly saved: Map<string, Marks>;
   /** By VM and project, while the VM is being told: the latest it reported meanwhile. */
   private readonly telling = new Map<string, Row | null>();
   /**
@@ -28,12 +29,12 @@ export class ProjectMarks {
   private readonly told = new Map<string, string>();
 
   constructor(private readonly hub: Hub) {
-    this.saved = hub.settings.get("projectMarks");
+    this.saved = new Map(Object.entries(hub.settings.get("projectMarks")));
   }
 
   /** What clients see over the project's row. */
   of(projectId: string): Marks {
-    return this.saved[projectId] ?? {};
+    return this.saved.get(projectId) ?? {};
   }
 
   /** Whether a `project.update` pins or archives, or undoes it, and whether it does nothing else. */
@@ -72,14 +73,12 @@ export class ProjectMarks {
   }
 
   forget(projectId: string) {
-    if (!this.saved[projectId]) return;
-    delete this.saved[projectId];
-    this.hub.settings.set("projectMarks", this.saved);
+    if (this.saved.delete(projectId)) this.hub.settings.set("projectMarks", Object.fromEntries(this.saved));
   }
 
   private save(projectId: string, marks: Marks) {
-    this.saved[projectId] = marks;
-    this.hub.settings.set("projectMarks", this.saved);
+    this.saved.set(projectId, marks);
+    this.hub.settings.set("projectMarks", Object.fromEntries(this.saved));
   }
 
   /** Whether a VM's T3 has pins and archives. An older one answers as if it did, and changes nothing. */
@@ -108,29 +107,34 @@ export class ProjectMarks {
     if (differs.some((field) => !made.includes(field) && marks[field] !== undefined)) void this.tell(vmId, row.id);
   }
 
-  /** Gives an awake VM what is saved, again if that changes meanwhile. One asleep gets it as it connects. */
+  /**
+   * Gives an awake VM what is saved, again if that changes meanwhile. One asleep gets it as it connects, and one that
+   * did not take it once it next reports the project.
+   */
   private async tell(vmId: string, projectId: string) {
     const key = `${vmId}/${projectId}`;
     if (this.telling.has(key)) return;
     this.telling.set(key, null);
-    try {
-      let sent: Wire = {};
-      for (;;) {
-        const backend = this.hub.fleet.backend(vmId);
-        const marks = this.of(projectId);
-        const update = Object.fromEntries(fields.flatMap((field) => (marks[field] === undefined ? [] : [[flags[field], marks[field] !== null]])));
-        if (!backend || !this.keeps(vmId) || isDeepStrictEqual(update, sent)) break;
-        const project = await backend.call<Wire>("projects.mutate", { type: "project.update", commandId: crypto.randomUUID(), projectId, ...update });
-        this.told.set(key, String(project.updatedAt));
-        sent = update;
+    let sent: Wire = {};
+    /** The project as T3 answered the last send, unless that failed. */
+    let answered: Row | undefined;
+    for (;;) {
+      const backend = this.hub.fleet.backend(vmId);
+      const marks = this.of(projectId);
+      const update = Object.fromEntries(fields.flatMap((field) => (marks[field] === undefined ? [] : [[flags[field], marks[field] !== null]])));
+      if (!backend || !this.keeps(vmId) || isDeepStrictEqual(update, sent)) break;
+      sent = update;
+      answered = undefined;
+      try {
+        answered = await backend.call<Row>("projects.mutate", { type: "project.update", commandId: crypto.randomUUID(), projectId, ...update });
+        this.told.set(key, String(answered.updatedAt));
+      } catch (error) {
+        console.warn(`[hub] could not pin or archive project ${projectId} on VM ${vmId}: ${message(error)}`);
       }
-    } catch (error) {
-      console.warn(`[hub] could not pin or archive project ${projectId} on VM ${vmId}: ${message(error)}`);
-      this.telling.delete(key);
-      return;
     }
     const latest = this.telling.get(key);
     this.telling.delete(key);
-    if (latest) this.compare(vmId, latest);
+    // One newer than the answer is a change made on the VM since.
+    if (latest) this.compare(vmId, latest, answered);
   }
 }
