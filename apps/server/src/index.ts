@@ -379,7 +379,8 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
         }
         if (path.startsWith("/admin/api/")) {
           // Disconnecting or removing a provider answers once its VMs sleep and its snapshots are gone, however long that takes.
-          if (path.startsWith("/admin/api/providers/") && (request.method === "DELETE" || path.endsWith("/disconnect"))) server.timeout(request, 0);
+          // Only for someone logged in: anyone else could hold connections open with requests they never finish.
+          if (path.startsWith("/admin/api/providers/") && (request.method === "DELETE" || path.endsWith("/disconnect")) && auth.authenticated(request)) server.timeout(request, 0);
           return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel, publicUrl)).then(withSecurityHeaders);
         }
         if (isT3Path(path)) {
