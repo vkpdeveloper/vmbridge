@@ -104,8 +104,10 @@ export async function listVms({ json }: VmOptions) {
   console.log(vms.length + capy.length ? vmTable(vms, capy).join("\n") : "No VMs yet. Make one with `vb new`.");
 }
 
+export const makeVm = (choice: { provider?: string; size?: string }) => act("POST", path, choice);
+
 export async function newVm(choice: { provider?: string; size?: string }, options: VmOptions) {
-  const vm = await act("POST", path, choice);
+  const vm = await makeVm(choice);
   print(vm, `${vm.name} is online on ${vm.providerLabel}.`, options);
 }
 

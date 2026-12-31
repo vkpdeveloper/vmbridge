@@ -190,8 +190,12 @@ its terminals are closed. Running `vb rex remove` clears the indicator.
 - **Resume session** lists this repository's branches and pull requests without waking VMs. It focuses
   an existing agent pane in this Rex session when possible.
 - **Open VM shell** opens a terminal in `/workspace`.
-- **Manage VMs** lets you create a VM with your defaults, wake or sleep one, or forward a port.
-  Close the forwarding pane to stop the tunnel.
+- **Manage VMs** lets you create a VM with your defaults, open a shell on one, wake or sleep one, or
+  forward a port. A new VM opens its shell in the same tab once it is up. Close the forwarding pane to
+  stop the tunnel.
+
+Each action takes you to its tab. The tab closes when it is done, and stays open with the reason when
+something fails.
 
 VM Bridge's idle settings still apply. Typing in a sleeping shell wakes its VM. If the shell lost
 its memory, the shell holds the rest of the line as you type. Press Tab to review it, then Enter

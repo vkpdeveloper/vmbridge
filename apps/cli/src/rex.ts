@@ -6,6 +6,7 @@ import { notTyped } from "@vmbridge/contracts";
 import { launch, repository, resume, type TerminalAgent } from "./launch.ts";
 import { openShell } from "./shell.ts";
 import { ask, savedSignIn, signIn } from "./sign-in.ts";
+import { makeVm } from "./vms.ts";
 import actions from "./rex.lua" with { type: "text" };
 
 // Rex may run outside the shell that did setup. Pin the same directory in actions, splits and trusted restores.
@@ -122,8 +123,8 @@ export async function rex(agents: TerminalAgent[], args: string[], branch?: stri
     record(token, args.slice(1));
     if (!(await dormant())) return;
   }
-  const shell = restoring ? target === "shell" : action === "shell";
-  const id = restoring ? args[2] : target;
+  const shell = restoring ? target === "shell" : action === "shell" || action === "new";
+  let id = restoring ? args[2] : target;
   // A terminal restored after a different pairing or a change of origin must never connect to another project.
   const { url, given } = await signIn();
   if (given) throw new Error("Pair with `vb login` first. Rex panes cannot save a VM Bridge access token.");
@@ -131,13 +132,26 @@ export async function rex(agents: TerminalAgent[], args: string[], branch?: stri
   if (restoring && identity !== args[4]) throw new Error("VM Bridge or the repository changed. Open a new pane.");
   status("working", "Connecting");
   try {
+    if (action === "new") {
+      const vm = await makeVm({});
+      id = vm.id;
+      try {
+        rexCommand(["window", "rename", "--", vm.name]);
+      } catch (error) {
+        // The VM is there and billed, so its shell matters more than the tab's name.
+        console.error(String(error));
+      }
+    }
     if (shell) {
       // Rex's name matcher rejects hidden path components such as .worktrees.
       const directory = restoring ? Buffer.from(args[3]!, "base64url").toString() : folder;
       if (!id || !directory || !/^workspace(\/\.worktrees\/[^/\p{Cc}]+\/[a-z0-9]+)?$/u.test(directory) || directory.split("/").includes(".."))
         throw new Error("Expected a VM and its worktree.");
       const encoded = Buffer.from(directory).toString("base64url");
-      return await openShell([id], { directory, status, ready: (vm) => record(token, ["shell", vm.id, encoded, identity]) });
+      await openShell([id], { directory, status, ready: (vm) => record(token, ["shell", vm.id, encoded, identity]) });
+      // Rex keeps a pane that failed. How the last command in a shell went is no failure of the pane.
+      process.exitCode = 0;
+      return;
     }
     const paired = agents.map((agent): TerminalAgent => ({
       ...agent,

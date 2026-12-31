@@ -159,3 +159,28 @@ test("Rex reconnects to its worktree, keeps a cold-start draft unsent, and resto
     await bridge.stop();
   }
 }, 30_000);
+
+test("a VM made from Rex opens its shell in the same pane, and only that shell is restored", async () => {
+  const bridge = await localBridge();
+  writeFileSync(join(bridge.dir, "rex"), `#!/bin/sh\necho "$@" >> "${bridge.dir}/calls"\n`, { mode: 0o755 });
+  let screen = "";
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/index.ts"), "rex", "new"], {
+    cwd: bridge.dir,
+    env: { PATH: process.env.PATH, HOME: bridge.dir, VMBRIDGE_HOME: join(bridge.dir, "cli"), REX_BIN_DIR: bridge.dir, TERM: "xterm-256color", REX_BLOCK: "test", OSC7577_TOKEN: "local-test" },
+    terminal: { cols: 110, rows: 30, data: (_, bytes) => void (screen += Buffer.from(bytes).toString()) },
+  });
+  try {
+    await until(() => screen.includes("vm$ "), 20_000);
+    const vms = JSON.parse((await bridge.vb(["ls", "--json"])).out) as DeviceVm[];
+    expect(vms).toHaveLength(1);
+    expect(await Bun.file(join(bridge.dir, "calls")).text()).toBe(`window rename -- ${vms[0]!.name}\n`);
+    const records = [...screen.matchAll(/:argv=([^:]+):cwd=/g)].map(([, argv]) => argv!.split(",").map((part) => Buffer.from(part, "base64").toString()));
+    expect(records.map((argv) => argv.slice(-6, -2))).toEqual([["rex", "restore", "shell", vms[0]!.id]]);
+    // Rex would keep the pane, with nothing running in it, if this were the pane's exit code.
+    child.terminal!.write("exit 3\r");
+    expect(await child.exited).toBe(0);
+  } finally {
+    child.kill();
+    await bridge.stop();
+  }
+}, 30_000);
