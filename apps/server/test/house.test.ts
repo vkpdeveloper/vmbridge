@@ -441,7 +441,7 @@ describe("leaving House", () => {
     expect(changes.filter((call) => /\/(stop|resume|revoke)$/.test(call))).toEqual(["POST /v1/houses/7-maple-st/stop", "POST /oauth/revoke"]);
   });
 
-  test.each([["a disconnect", "POST", "/disconnect"], ["a removal", "DELETE", ""]])("%s first deletes the VM of a base snapshot still being built", async (_, method, action) => {
+  test.each([["a disconnect", "POST", "/disconnect", 1], ["a removal", "DELETE", "", 1], ["the first of two disconnects at once", "POST", "/disconnect", 2]])("%s first deletes the VM of a base snapshot still being built", async (_, method, action, times) => {
     const creating = Promise.withResolvers<void>();
     let added = false;
     const answer = async (call: string) => {
@@ -458,7 +458,8 @@ describe("leaving House", () => {
         added = true;
         expect((await send("POST", "/providers/house/add")).status).toBe(200);
         await creating.promise;
-        return send(method, `/providers/house${action}`);
+        const [first] = await Promise.all(Array.from({ length: times }, () => send(method, `/providers/house${action}`)));
+        return first!;
       },
       { answer },
     );

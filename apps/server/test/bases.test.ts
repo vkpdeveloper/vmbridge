@@ -533,6 +533,25 @@ describe("setting up a provider", () => {
     await until(() => refused.store.builders("boxd").length === 1);
     expect(await refused.fleet.bases.stop("boxd")).toBe(1);
 
+    const late = setup();
+    const { create } = late.driver;
+    const begun = Promise.withResolvers<void>();
+    late.driver.create = async (input) => {
+      begun.resolve();
+      await Bun.sleep(50);
+      return create(input);
+    };
+    const { destroy } = late.driver;
+    late.driver.destroy = async () => Promise.reject(new Error("Provider is down."));
+    late.fleet.prepareBase("boxd");
+    await begun.promise;
+    expect(await late.fleet.bases.stop("boxd")).toBe(1);
+    // Kept on record, so a later try deletes it.
+    late.driver.destroy = destroy;
+    await late.fleet.bases.reap("boxd");
+    expect(late.events).toEqual(["create sb1", "destroy sb1"]);
+    expect(late.store.builders()).toEqual([]);
+
     const slow = setup();
     const creating = Promise.withResolvers<void>();
     slow.driver.create = () => {

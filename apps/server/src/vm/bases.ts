@@ -411,7 +411,9 @@ export class Bases {
           })
         : await driver.create(input);
       if (signal.aborted) {
-        await driver.destroy(box.id).catch((error) => this.record(provider, "delete base snapshot VM", "error", undefined, error));
+        // On record until deleted, so a failed delete is tried again. A newer build may have its own VM there by now.
+        if (!this.store.base(provider, size, repo)?.builder) this.store.saveBase(provider, size, { builder: box.id }, repo);
+        await this.remove(provider, size, box.id, repo).catch(() => {});
         signal.throwIfAborted();
       }
       this.store.saveBase(provider, size, { builder: box.id }, repo);

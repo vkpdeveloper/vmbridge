@@ -219,6 +219,9 @@ export class Admin {
   /** Event streams of the menu bar app on this machine that take care of notices: it shows them, or the user turned them off there. */
   private notifiers = 0;
 
+  /** Each provider's latest disconnect, for the next one to wait for. */
+  private readonly disconnecting = new Map<SignInProviderId, Promise<unknown>>();
+
   constructor(private readonly deps: AdminDeps) {}
 
   /** The menu bar app takes care of notices on this machine, so VM Bridge must not show them. */
@@ -1252,11 +1255,18 @@ export class Admin {
     return slept.filter((result) => result.status === "rejected").length;
   }
 
+  /** Gives up a provider's sign-in. One at a time, as a second one would take the sign-in the first still needs. */
+  private disconnect(id: SignInProviderId, before?: () => Promise<unknown>) {
+    const turn = (this.disconnecting.get(id) ?? Promise.resolve()).then(() => this.signOut(id, before));
+    this.disconnecting.set(id, turn.catch(() => {}));
+    return turn;
+  }
+
   /**
-   * Gives up a provider's sign-in, once its VMs are asleep, those building a base snapshot are deleted and `before` is
+   * Gives up the sign-in once the provider's VMs are asleep, those building a base snapshot are deleted and `before` is
    * done. Nothing starts there meanwhile.
    */
-  private async disconnect(id: SignInProviderId, before?: () => Promise<unknown>) {
+  private async signOut(id: SignInProviderId, before?: () => Promise<unknown>) {
     const { fleet, signIns } = this.deps;
     const stops = providers[id].sleepOnDisconnect === true && signIns[id].connected();
     if (stops) fleet.leaving.add(id);
