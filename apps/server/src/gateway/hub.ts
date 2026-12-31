@@ -802,18 +802,13 @@ export class Hub extends EventEmitter<HubEvents> {
       this.replayAgain.add(vmId);
       return running;
     }
-    const replay = this.sendAllHeld(vmId).finally(() => this.replaying.delete(vmId));
+    const replay: Promise<void> = this.sendHeld(vmId).finally(() => {
+      this.replaying.delete(vmId);
+      // Returned, so whoever waits for this pass also waits for the next, and nothing overtakes what that one sends.
+      return this.replayAgain.delete(vmId) && this.fleet.backend(vmId) ? this.replayHeld(vmId) : undefined;
+    });
     this.replaying.set(vmId, replay);
     return replay;
-  }
-
-  /** Whoever waits for a replay also waits for the passes asked for during it, so nothing overtakes what they send. */
-  private async sendAllHeld(vmId: string) {
-    do {
-      this.replayAgain.delete(vmId);
-      await this.sendHeld(vmId);
-    } while (this.replayAgain.has(vmId) && this.fleet.backend(vmId));
-    this.replayAgain.delete(vmId);
   }
 
   /**
