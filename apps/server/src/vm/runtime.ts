@@ -731,6 +731,11 @@ export const removeOldT3 = `node -e ${quote(removeOldT3Script)} ${t3Versions} ${
 /** Frees what only VM Bridge put on the VM and can download again. It writes nothing, so it works on a full disk. */
 export const clearCaches = `rm -rf ${npmCache} ${openCodeDir}/npm-cache; [ ! -r ${root}/env ] || . ${root}/env; ${removeOldT3}`;
 
+/** For the scripts below: a settings file's text as T3 reads it (schemaJson.ts), which can have a byte order mark, comments and trailing commas. */
+const parseSettings = String.raw`const parseSettings = (text) => JSON.parse(text.replace(/^\uFEFF/, "")
+  .replace(/("(?:[^"\\]|\\.)*")|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (match, string) => (string ? match : " "))
+  .replace(/("(?:[^"\\]|\\.)*")|([[{]\s*,)|,(\s*[}\]])/g, (match, string, opener, closer) => (string || opener ? match : closer)));`;
+
 /**
  * Turns off, in T3's settings file, the cleanup rules VM Bridge turns off on every VM (see `refusedRules`). T3 cleans up
  * as soon as it starts, before VM Bridge can connect, so one left on in the file would already have deleted work.
@@ -739,11 +744,8 @@ const cleanupOffScript = String.raw`const fs = require("fs");
 // Written where a link leads, as T3 does.
 const path = fs.realpathSync(process.argv[1]);
 const off = ${JSON.stringify(refusedRuleOff)};
-// Read as T3 does (schemaJson.ts): a file edited by hand can have a byte order mark, comments and trailing commas.
-const text = fs.readFileSync(path, "utf8").replace(/^\uFEFF/, "")
-  .replace(/("(?:[^"\\]|\\.)*")|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (match, string) => (string ? match : " "))
-  .replace(/("(?:[^"\\]|\\.)*")|([[{]\s*,)|,(\s*[}\]])/g, (match, string, opener, closer) => (string || opener ? match : closer));
-const settings = JSON.parse(text);
+${parseSettings}
+const settings = parseSettings(fs.readFileSync(path, "utf8"));
 let changed = false;
 const turnOff = (rules) => {
   if (rules === null || typeof rules !== "object") return;
@@ -824,10 +826,13 @@ const t3SettingsPath = `${t3DataDir}/userdata/settings.json`;
  * not a settings object.
  */
 const enableAntigravityScript = `const fs = require("fs");
-const path = process.argv[1];
+${parseSettings}
+let path = process.argv[1];
 let settings = {};
 try {
-  settings = JSON.parse(fs.readFileSync(path, "utf8"));
+  // Written where a link leads, as T3 does.
+  path = fs.realpathSync(path);
+  settings = parseSettings(fs.readFileSync(path, "utf8"));
 } catch (error) {
   if (error.code !== "ENOENT") process.exit(0);
 }
@@ -1094,7 +1099,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     `unset ${[...providerVars, ...Object.keys(credentials.env ?? {}).filter((name) => !envNameProblem(name))].join(" ")}`,
     toolPath,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
-    `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; elif ! command -v agy >/dev/null 2>&1 && ! command -v antigravity >/dev/null 2>&1; then ${installAntigravityFn}; install_antigravity >&2 || rm -rf "\${agynew:-}"; fi`,
+    `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
     // Outside setup, as it follows the sign-ins rather than the image. Only with a sign-in: without one the CLI is not
     // installed, and T3 would list OpenCode as broken.
     ...(credentials.opencodeApiKey ? [installOpenCode] : []),
