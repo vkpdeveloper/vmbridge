@@ -47,13 +47,26 @@ interface Pull {
   stackEntry: { position: number } | null;
 }
 
-/** A repository's pull requests in one state as far as they were read, the last updated first. */
+/** A run of a repository's pull requests in one state, the last updated first. */
 interface Listing {
   viewer: string;
   at: number;
-  pulls: Pull[];
+  /** Each with GitHub's cursor for what comes after it. */
+  pulls: (Pull & { cursor: string })[];
+  /** Fields GitHub did not give for some of them. */
+  denied: Set<string>;
   /** Where GitHub goes on. Null at the end. */
   after: string | null;
+}
+
+interface PullPage {
+  pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; edges: ({ cursor: string; node: Pull | null } | null)[] | null };
+}
+
+interface Answer<T> {
+  viewer: { login: string };
+  repository: T;
+  errors: { path?: (string | number)[] }[];
 }
 
 const host = "github.com";
@@ -63,7 +76,8 @@ const maxAgeMs = 60_000;
 const pageRows = 50;
 /** How many pull requests one request looks through for those it asks for, before it leaves the rest to the next page. */
 const scannedRows = 150;
-const maxRows = 1_000;
+/** The most one request reads of a repository, and so the most held of one. It first has to find its place for a cursor of a VM's T3. */
+const maxRows = 500;
 /** T3's limit when a request has none. */
 const defaultLimit = 99;
 
@@ -72,15 +86,18 @@ const listQuery = `query($owner: String!, $name: String!, $states: [PullRequestS
   repository(owner: $owner, name: $name) {
     pullRequests(first: $first, after: $after, states: $states, orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
-      nodes {
-        number title url state isDraft mergeable reviewDecision createdAt updatedAt headRefName baseRefName
-        author { __typename login avatarUrl ... on User { name } }
-        labels(first: 20) { nodes { name color description } }
-        reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
-        latestOpinionatedReviews(first: 20) { nodes { state isMinimized } }
-        statusCheckRollup { state }
-        stack { number size baseRefName }
-        stackEntry { position }
+      edges {
+        cursor
+        node {
+          number title url state isDraft mergeable reviewDecision createdAt updatedAt headRefName baseRefName
+          author { __typename login avatarUrl ... on User { name } }
+          labels(first: 20) { nodes { name color description } }
+          reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
+          latestOpinionatedReviews(first: 20) { nodes { state isMinimized } }
+          statusCheckRollup { state }
+          stack { number size baseRefName }
+          stackEntry { position }
+        }
       }
     }
   }
@@ -120,6 +137,19 @@ function matches(pull: Pull, repository: string, viewer: string, { involvement, 
   const text = fold(`#${pull.number} ${pull.title} ${repository} ${pull.headRefName} ${author}`);
   return fold(query ?? "").split(/\s+/).every((word) => text.includes(word));
 }
+
+/** The fields `matches` goes by that GitHub can deny a token, such as checks to a GitHub App without that permission. */
+const fieldsFor = ({ involvement, filters = {}, query }: Asked) => [
+  ...(filters.checks ? ["statusCheckRollup"] : []),
+  ...(filters.review ? ["reviewDecision", "latestOpinionatedReviews"] : []),
+  ...(filters.labels || filters.excludedLabels ? ["labels"] : []),
+  ...(involvement === "reviewing" ? ["reviewRequests"] : []),
+  ...(involvement === "authored" || filters.author || query ? ["author"] : []),
+];
+
+// T3's cursors may not have every character of GitHub's, which are Base64.
+const toResume = (after: string) => after.replaceAll("/", "~").replace(/=+$/, "");
+const fromResume = (resume: string) => resume.replaceAll("~", "/").padEnd(Math.ceil(resume.length / 4) * 4, "=");
 
 function toEntry(pull: Pull, project: Row, repository: string, { viewer, at }: Listing) {
   const { author, stack, stackEntry } = pull;
@@ -210,6 +240,7 @@ export class SleepingPullRequests {
       chunks.map(async (chunk) => {
         const fields = [...new Set(chunk.map((ref) => ref.number))].map((number) => `p${number}: pullRequest(number: ${number}) { additions deletions }`);
         const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields.join(" ")} } }`;
+        // One GitHub does not give is null.
         const counts = await this.ask<Record<string, { additions: number; deletions: number } | null>>(chunk[0]!.repository, query).catch(() => null);
         return chunk.flatMap((ref) => {
           const count = counts?.repository[`p${ref.number}`];
@@ -222,49 +253,45 @@ export class SleepingPullRequests {
 
   /**
    * One repository's part of the list, from T3's cursor on: `<updated at>|<rows sent>|<numbers sent of that time>`. The
-   * VM can wake before the next page, whose T3 then goes on from it, or have been awake for the one before.
+   * VM can wake before the next page, whose T3 then goes on from it, or have been awake for the one before. T3 leaves a
+   * fourth part to what reads the host, and its own GitHub reads ignore it: here it is where GitHub goes on.
    */
   private async page(project: Row, repository: string, asked: Asked, cursor: string | undefined) {
-    const [before, sent = "0", seen = ""] = cursor?.split("|") ?? [];
+    const [before, sent = "0", seen = "", resume] = cursor?.split("|") ?? [];
     const seenNumbers = seen.split(",").filter(Boolean).map(Number);
     const limit = Math.min(500, Math.max(1, Math.trunc(Number(asked.limit ?? defaultLimit)) || defaultLimit));
     const unsent = ({ pulls }: Listing) =>
       before ? pulls.filter((pull) => pull.updatedAt < before || (pull.updatedAt === before && !seenNumbers.includes(pull.number))) : pulls;
     const wanted = (listing: Listing) => unsent(listing).filter((pull) => matches(pull, repository, listing.viewer, asked));
-    const listing = await this.read(repository, asked.state ?? "open", (read) => unsent(read).length >= scannedRows || wanted(read).length >= limit);
+    const state = asked.state ?? "open";
+    const enough = (read: Listing) => unsent(read).length >= scannedRows || wanted(read).length >= limit;
+    const listing = resume ? await this.readOn(repository, state, null, fromResume(resume), enough) : await this.read(repository, state, enough);
+    // Filtered by a field it does not have, the list would leave pull requests out without a word.
+    const denied = fieldsFor(asked).find((field) => listing.denied.has(field));
+    if (denied) throw new Error(`GitHub does not show VM Bridge ${denied} of ${repository}.`);
 
-    const rows = unsent(listing);
     const found = wanted(listing);
     const page = found.slice(0, limit);
-    const cut = found.length > limit;
-    const more = cut || listing.after !== null;
-    const last = cut ? page.at(-1) : rows.at(-1);
+    const last = found.length > limit ? page.at(-1) : undefined;
+    const after = last ? last.cursor : listing.after;
+    const passed = unsent(listing);
+    if (last) passed.splice(passed.indexOf(last) + 1);
+    // Not past the cursor yet when there are none.
+    const time = passed.at(-1)?.updatedAt ?? before;
     let next: string | undefined;
-    if (more && last) {
-      const numbers = rows.slice(0, rows.indexOf(last) + 1).flatMap((pull) => (pull.updatedAt === last.updatedAt ? [pull.number] : []));
-      next = [last.updatedAt, Number(sent) + page.length, [...(before === last.updatedAt ? seenNumbers : []), ...numbers].join(",")].join("|");
+    if (after !== null && time) {
+      const numbers = [...(time === before ? seenNumbers : []), ...passed.flatMap((pull) => (pull.updatedAt === time ? [pull.number] : []))];
+      next = [time, Number(sent) + page.length, numbers.join(","), toResume(after)].join("|");
     }
-    return { viewer: listing.viewer, entries: page.map((pull) => toEntry(pull, project, repository, listing)), more, next };
+    return { viewer: listing.viewer, entries: page.map((pull) => toEntry(pull, project, repository, listing)), more: after !== null, next };
   }
 
-  /** A repository's pull requests in one state, read on from what is held until there are enough. */
+  /** The start of a repository's pull requests in one state, read on from what is held until there are enough. */
   private read(repository: string, state: string, enough: (listing: Listing) => boolean): Promise<Listing> {
     const key = `${repository} ${state}`;
     for (const [old, { at }] of this.held) if (Date.now() - at >= maxAgeMs) this.held.delete(old);
     const { at, listing: start } = this.held.get(key) ?? { at: Date.now(), listing: Promise.resolve(null) };
-    const reading = start.then(async (held) => {
-      let listing: Listing | null = held;
-      while (!listing || (listing.after !== null && listing.pulls.length < maxRows && !enough(listing))) {
-        const { viewer, repository: found } = await this.ask<{ pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string | null } } & Nodes<Pull> }>(repository, listQuery, {
-          states: state === "all" ? null : [state.toUpperCase()],
-          first: pageRows,
-          after: listing?.after ?? null,
-        });
-        const { pageInfo } = found.pullRequests;
-        listing = { viewer: viewer.login, at, pulls: [...(listing?.pulls ?? []), ...present(found.pullRequests)], after: pageInfo.hasNextPage ? pageInfo.endCursor : null };
-      }
-      return listing;
-    });
+    const reading = start.then((held) => this.readOn(repository, state, held, null, enough));
     this.held.set(key, { at, listing: reading });
     reading.catch(() => {
       if (this.held.get(key)?.listing === reading) this.held.delete(key);
@@ -272,7 +299,31 @@ export class SleepingPullRequests {
     return reading;
   }
 
-  private async ask<T>(repository: string, query: string, variables: Wire = {}): Promise<{ viewer: { login: string }; repository: T }> {
+  /** Reads on from `held`, or else from `from`, until there are enough. */
+  private async readOn(repository: string, state: string, held: Listing | null, from: string | null, enough: (listing: Listing) => boolean): Promise<Listing> {
+    let listing = held;
+    while (!listing || (listing.after !== null && listing.pulls.length < maxRows && !enough(listing))) {
+      const at: number = listing?.at ?? Date.now();
+      const { viewer, repository: found, errors }: Answer<PullPage> = await this.ask<PullPage>(repository, listQuery, {
+        states: state === "all" ? null : [state.toUpperCase()],
+        first: pageRows,
+        after: listing ? listing.after : from,
+      });
+      const { pageInfo, edges } = found.pullRequests;
+      const pulls = (edges ?? []).flatMap((edge) => (edge?.node ? [{ ...edge.node, cursor: edge.cursor }] : []));
+      const denied = new Set(listing?.denied);
+      for (const { path = [] } of errors) {
+        const pull = path.indexOf("node");
+        if (pull !== -1) denied.add(String(path[pull + 1]));
+      }
+      // GitHub leaves out a whole pull request when it denies a field each one has.
+      if (errors.length && pulls.length < (edges ?? []).length) throw new Error(`GitHub does not show VM Bridge every pull request of ${repository}.`);
+      listing = { viewer: viewer.login, at, pulls: [...(listing?.pulls ?? []), ...pulls], denied, after: pageInfo.hasNextPage ? pageInfo.endCursor : null };
+    }
+    return listing;
+  }
+
+  private async ask<T>(repository: string, query: string, variables: Wire = {}): Promise<Answer<T>> {
     const token = await this.token(repository);
     if (!token) throw new Error(`VM Bridge has no GitHub token for ${repository}.`);
     const [owner, name] = repository.split("/");
@@ -282,8 +333,9 @@ export class SleepingPullRequests {
       body: JSON.stringify({ query, variables: { ...variables, owner, name } }),
       signal: AbortSignal.timeout(10_000),
     });
-    const { data } = (await response.json()) as { data?: { viewer: { login: string }; repository: T | null } };
+    // With a field the token may not read, GitHub answers the rest, with errors that name the field.
+    const { data, errors = [] } = (await response.json()) as { data?: { viewer: { login: string }; repository: T | null }; errors?: Answer<T>["errors"] };
     if (!data?.repository) throw new Error(`GitHub did not show ${repository}.`);
-    return { viewer: data.viewer, repository: data.repository };
+    return { viewer: data.viewer, repository: data.repository, errors };
   }
 }

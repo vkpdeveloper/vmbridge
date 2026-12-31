@@ -224,7 +224,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `pullRequests.list` | Partial | Merged across awake VMs. For a project on a sleeping VM, VM Bridge reads its repository's pull requests from GitHub itself, without waking the VM, and reuses them for up to a minute. Text matches the number, title, repository, branch and author only, and other repositories the project tracks are left out. A project that is not on GitHub, or that GitHub does not show VM Bridge, is listed as an error while its VM sleeps. |
+| `pullRequests.list` | Partial | Merged across awake VMs. For a project on a sleeping VM, VM Bridge reads its repository's pull requests from GitHub itself, without waking the VM, and reuses them for up to a minute. Text matches the number, title, repository, branch and author only, and other repositories the project tracks are left out. A project that is not on GitHub, or that GitHub does not show VM Bridge, is listed as an error while its VM sleeps, and so is one whose list is filtered by something the GitHub token may not read, such as checks. Without such a filter, its pull requests are listed without what is missing. |
 | `pullRequests.listStats` | Compatible | Merges the results from awake owners. Reads a sleeping VM's from GitHub. |
 | `pullRequests.filterOptions` | Partial | Merges and deduplicates options. Marks the result truncated when some projects cannot be read. |
 | `pullRequests.invalidate` | Compatible | Clears the awake VMs' caches and what VM Bridge read from GitHub; a sleeping VM reads the host again when it wakes. |
