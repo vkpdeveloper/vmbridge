@@ -310,6 +310,22 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     hub.close();
   });
 
+  test("a sleeping VM's list asked for again within the minute misses nothing", async () => {
+    fakeGitHub({ "acme/app2": Array.from({ length: 120 }, (_, index) => pull(index + 1)), "acme/app3": [] });
+    const { rpc } = setup({}, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    const list = async (id: number, payload: Wire) => {
+      await rpc.handle(rpcClient, request(id, "pullRequests.list", { state: "open", projectIds: ["p2"], ...payload }));
+      const value = valueOf(sent, id) as { entries: Wire[]; nextCursors: Wire };
+      return { numbers: value.entries.map((entry) => entry.number as number), cursors: value.nextCursors };
+    };
+    const first = await list(1, { limit: 10 });
+    const again = await list(2, { limit: 10 });
+    expect(again).toEqual(first);
+    const rest = await list(3, { limit: 500, cursors: again.cursors });
+    expect(new Set([...again.numbers, ...rest.numbers]).size).toBe(120);
+  });
+
   test("a sleeping VM's list goes on past 1,000 pull requests, a few reads at a time, also for a filter and from T3's own cursor", async () => {
     const pulls = Array.from({ length: 1_120 }, (_, index) => pull(index + 1));
     pulls[4]!.isDraft = true;

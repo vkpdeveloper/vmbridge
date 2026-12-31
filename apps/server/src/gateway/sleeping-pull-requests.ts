@@ -81,6 +81,7 @@ const maxRows = 500;
 /** T3's limit when a request has none. */
 const defaultLimit = 99;
 
+/** The lists in it are as long as GitHub gives, and as a pull request can have of labels, as filters go by them. */
 const listQuery = `query($owner: String!, $name: String!, $states: [PullRequestState!], $first: Int!, $after: String) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -91,9 +92,9 @@ const listQuery = `query($owner: String!, $name: String!, $states: [PullRequestS
         node {
           number title url state isDraft mergeable reviewDecision createdAt updatedAt headRefName baseRefName
           author { __typename login avatarUrl ... on User { name } }
-          labels(first: 20) { nodes { name color description } }
-          reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
-          latestOpinionatedReviews(first: 20) { nodes { state isMinimized } }
+          labels(first: 100) { nodes { name color description } }
+          reviewRequests(first: 100) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } }
+          latestOpinionatedReviews(first: 100) { nodes { state isMinimized } }
           statusCheckRollup { state }
           stack { number size baseRefName }
           stackEntry { position }
@@ -274,8 +275,8 @@ export class SleepingPullRequests {
     const page = found.slice(0, limit);
     const last = found.length > limit ? page.at(-1) : undefined;
     const after = last ? last.cursor : listing.after;
-    const passed = unsent(listing);
-    if (last) passed.splice(passed.indexOf(last) + 1);
+    const rows = unsent(listing);
+    const passed = last ? rows.slice(0, rows.indexOf(last) + 1) : rows;
     // Not past the cursor yet when there are none.
     const time = passed.at(-1)?.updatedAt ?? before;
     let next: string | undefined;
