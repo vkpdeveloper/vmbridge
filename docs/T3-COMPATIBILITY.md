@@ -21,10 +21,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 92 | 93 | 90 | 275 |
+| RPC methods | 93 | 92 | 90 | 275 |
 | HTTP and media routes | 13 | 21 | 66 | 100 |
 
-- RPC methods: 92 of 275 compatible (33%), 185 of 275 at least partly (67%).
+- RPC methods: 93 of 275 compatible (34%), 185 of 275 at least partly (67%).
 - HTTP and media routes: 13 of 100 compatible (13%), 34 of 100 at least partly (34%).
 <!-- t3-compat:totals:end -->
 
@@ -224,10 +224,10 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `pullRequests.list` | Partial | Merged across awake VMs; projects on sleeping VMs are listed as errors. |
-| `pullRequests.listStats` | Partial | Merges the results from awake owners. Skips sleeping VMs. |
+| `pullRequests.list` | Partial | Merged across awake VMs. For a project on a sleeping VM, VM Bridge reads its repository's pull requests from GitHub itself, without waking the VM, and reuses them for up to a minute. Text matches the number, title, repository, branch and author only, and other repositories the project tracks are left out. A project that is not on GitHub, or that GitHub does not show VM Bridge, is listed as an error while its VM sleeps. |
+| `pullRequests.listStats` | Compatible | Merges the results from awake owners. Reads a sleeping VM's from GitHub. |
 | `pullRequests.filterOptions` | Partial | Merges and deduplicates options. Marks the result truncated when some projects cannot be read. |
-| `pullRequests.invalidate` | Compatible | Clears the awake VMs' caches; a sleeping VM reads the host again when it wakes. |
+| `pullRequests.invalidate` | Compatible | Clears the awake VMs' caches and what VM Bridge read from GitHub; a sleeping VM reads the host again when it wakes. |
 | `pullRequests.subscribeRefreshes` | Compatible | Merged from every VM. |
 | `pullRequests.subscribeLinkedThreadRefreshes` | Compatible | Merges signals from live VMs and changes to links in the saved thread list. |
 | `pullRequests.detail` | Compatible | Wakes. |

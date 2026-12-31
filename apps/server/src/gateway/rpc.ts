@@ -19,6 +19,7 @@ import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
 import { shellChanges } from "./shell-changes.ts";
+import { SleepingPullRequests, type PullRequestList } from "./sleeping-pull-requests.ts";
 import { draftKeyFolder } from "./draft-keys.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
@@ -127,15 +128,6 @@ function narrowed(client: RpcClient, answer: (value: unknown) => unknown): RpcCl
 type StreamEvent = "config" | "scheduledTasks" | "clones";
 
 type SearchMatch = Wire & { threadId: string; source?: string; quality?: number; messageCreatedAt?: string | null };
-
-interface PullRequestList {
-  viewers: Record<string, string>;
-  providers: (Wire & { host: string; projectCount: number; projectIds?: string[]; configured: boolean; detail: string | null })[];
-  entries: (Wire & { updatedAt: string })[];
-  errors: Wire[];
-  truncated: boolean;
-  nextCursors: Record<string, string>;
-}
 
 interface IssueList {
   viewers: Record<string, string>;
@@ -262,6 +254,7 @@ export class Rpc {
   /** Message search and find in threads saved from VMs that are not connected. */
   private readonly savedSearch: SavedThreadSearch;
   private readonly savedFind = new SavedThreadFind();
+  private readonly sleepingPullRequests: SleepingPullRequests;
   /** Sends the merged shell to each client following it. */
   private readonly shellFollowers = new Set<() => void>();
   /** Runs from a send of the merged shell until the next may go out. */
@@ -285,6 +278,7 @@ export class Rpc {
   ) {
     this.fence = new DeviceFence(hub);
     this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
+    this.sleepingPullRequests = new SleepingPullRequests((repository) => hub.fleet.githubToken(repository));
     const handoffs = new ThreadHandoffs(hub);
     const mcp = new McpGateway(hub);
     this.local = {
@@ -351,8 +345,10 @@ export class Rpc {
       "orchestration.searchThread": (call) => this.findInThread(call),
       "orchestration.searchThreadStream": (call) => this.findInThread(call),
       "pullRequests.list": (call) => this.pullRequestList(call),
-      // A refresh someone pressed drops what the awake VMs cached. A sleeping VM reads the host again when it wakes.
+      // A refresh someone pressed drops what the awake VMs cached, and what GitHub said of a sleeping VM's, which reads
+      // the host again when it wakes.
       "pullRequests.invalidate": async (call) => {
+        this.sleepingPullRequests.forget();
         const reference = call.payload.reference as Wire | undefined;
         const only = reference ? this.hub.routeOrNull(reference) : null;
         if (!reference || only) await this.awakeAnswers(call.tag, (vmId) => (!only || vmId === only ? call.payload : null));
@@ -376,6 +372,7 @@ export class Rpc {
       "pullRequests.routingIdentity": (call) => this.routingIdentity(call),
       // A state a client saw, for the threads linked to the pull request on any VM. A sleeping VM reads the host again.
       "pullRequests.reportState": async (call) => {
+        this.sleepingPullRequests.forget();
         await this.awakeAnswers(call.tag, () => call.payload);
         this.reply(call, null);
       },
@@ -1705,22 +1702,32 @@ export class Rpc {
 
   /**
    * Pull requests are read by each project's primary VM, for the projects the client asked about (or all of them),
-   * and merged. A project whose VM is asleep is listed as an error rather than waking it.
+   * and merged. Those of a project whose VM is asleep are read from GitHub rather than waking it, and it is listed as an
+   * error when they cannot be.
    */
   private async pullRequestList(call: Call) {
     const { projectId: _, projectIds: __, ...rest } = call.payload;
     const { byVm, unread } = this.projectReaders(call.payload);
-    const merged: PullRequestList = { viewers: {}, providers: [], entries: [], errors: unread.map(notAwake), truncated: false, nextCursors: {} };
-    const answers = await this.awakeAnswers<PullRequestList>(call.tag, (vmId) => {
-      const rows = byVm.get(vmId);
-      return rows ? { ...rest, projectIds: rows.map((project) => project.id) } : null;
+    const asleep = unread.flatMap(({ project, vmId }) => {
+      const repository = vmId && this.repositoryOnGitHub(project.id);
+      return repository ? [{ project, repository }] : [];
     });
-    for (const { vmId, value } of answers) {
+    const [answers, { answer, listed }] = await Promise.all([
+      this.awakeAnswers<PullRequestList>(call.tag, (vmId) => {
+        const rows = byVm.get(vmId);
+        return rows ? { ...rest, projectIds: rows.map((project) => project.id) } : null;
+      }),
+      this.sleepingPullRequests.list(asleep, rest),
+    ]);
+    const errors = unread.filter(({ project }) => !listed.has(project.id)).map(notAwake);
+    const merged: PullRequestList = { viewers: {}, providers: [], entries: [], errors, truncated: false, nextCursors: {} };
+    // T3's own answers come first, as they say more about the host.
+    for (const { vmId, value } of [...answers, { vmId: "", value: answer }]) {
       if (!value) {
         merged.errors.push(...(byVm.get(vmId) ?? []).map((project) => unlisted(project, "Its pull requests could not be read.")));
         continue;
       }
-      merged.viewers = { ...merged.viewers, ...value.viewers };
+      merged.viewers = { ...value.viewers, ...merged.viewers };
       merged.entries.push(...value.entries);
       merged.errors.push(...value.errors);
       merged.truncated ||= value.truncated;
@@ -1822,22 +1829,39 @@ export class Rpc {
     return { byVm, unread };
   }
 
+  /** `owner/name` of the repository a project was made from, when it is on GitHub. */
+  private repositoryOnGitHub(projectId: unknown) {
+    const project = this.hub.store.project(str(projectId) ?? "");
+    return project ? githubName(project.url) : undefined;
+  }
+
   /**
-   * Line counts for listed pull requests, each read by its project's VM, as the list was. A sleeping VM's are left out,
-   * as T3 leaves out those its host cannot count.
+   * Line counts for listed pull requests, each read as the list was: by its project's VM, or from GitHub while that is
+   * asleep. Any that cannot be read is left out, as T3 leaves out those its host cannot count.
    */
   private async pullRequestStats(call: Call) {
     const refs = Array.isArray(call.payload.refs) ? (call.payload.refs as Wire[]) : [];
     const byVm = new Map<string, Wire[]>();
+    const asleep: Parameters<SleepingPullRequests["stats"]>[0] = [];
     for (const ref of refs) {
       const vmId = this.hub.routeOrNull({ projectId: ref.projectId });
-      if (vmId && this.hub.fleet.backend(vmId)) byVm.set(vmId, [...(byVm.get(vmId) ?? []), ref]);
+      if (vmId && this.hub.fleet.backend(vmId)) {
+        byVm.set(vmId, [...(byVm.get(vmId) ?? []), ref]);
+        continue;
+      }
+      // Like T3, reads no other repository through a project than its own.
+      const repository = this.repositoryOnGitHub(ref.projectId);
+      const own = repository && folded(ref.repository) === folded(repository) && (ref.host === undefined || folded(ref.host) === "github.com");
+      if (vmId && own && Number.isSafeInteger(ref.number)) asleep.push({ projectId: String(ref.projectId), repository, number: Number(ref.number) });
     }
-    const answers = await this.awakeAnswers<{ stats?: Wire[] }>(call.tag, (vmId) => {
-      const owned = byVm.get(vmId);
-      return owned ? { refs: owned } : null;
-    });
-    this.reply(call, { stats: answers.flatMap(({ value }) => value?.stats ?? []) });
+    const [answers, counted] = await Promise.all([
+      this.awakeAnswers<{ stats?: Wire[] }>(call.tag, (vmId) => {
+        const owned = byVm.get(vmId);
+        return owned ? { refs: owned } : null;
+      }),
+      this.sleepingPullRequests.stats(asleep),
+    ]);
+    this.reply(call, { stats: [...answers.flatMap(({ value }) => value?.stats ?? []), ...counted] });
   }
 
   /**

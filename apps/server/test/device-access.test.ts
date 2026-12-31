@@ -92,6 +92,7 @@ async function setup() {
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => (awake.has(id) ? backends[id] : undefined),
     connected: () => [...awake],
+    githubToken: async () => undefined,
     ensure: async (id: string) => {
       if (!awake.has(id)) woken.push(id);
       return backends[id];
@@ -324,6 +325,20 @@ describe("requests on a socket", () => {
     expect((await waiting).refused).toBe(true);
     // What the VM says wins over what the device said.
     expect((await t.ask("fullA", "orchestration.subscribeThread", { threadId: "fresh" })).refused).toBe(true);
+  });
+
+  test("a sleeping VM's pull requests are read from GitHub for the device's own projects only", async () => {
+    const read: string[] = [];
+    t.hub.fleet.githubToken = async (repository) => (read.push(repository), undefined);
+    t.awake.delete("vm1");
+    try {
+      const { value } = await t.ask("viewA", "pullRequests.list", { state: "open", projectIds: ["a", "b"] });
+      expect((value.errors as Wire[]).map((error) => error.projectId)).toEqual(["a"]);
+      expect(read).toEqual(["acme/a"]);
+      expect(t.woken).toEqual([]);
+    } finally {
+      t.awake.add("vm1");
+    }
   });
 
   test("lists and streams leave out other projects", async () => {
