@@ -1102,10 +1102,13 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     return new Map(rows.flatMap(({ provider, count }) => (provider ? [[provider, count]] : [])));
   }
 
-  /** Thread commands applied while their VM was away, waiting to be replayed on it. Oldest first. */
+  /**
+   * Thread commands applied while their VM was away, waiting to be replayed on it, in the order they were held. That is
+   * not always the order of `createdAt`, when each was sent: a message can wait for others before it is held.
+   */
   heldCommands(vmId: string) {
     return this.db.all<{ id: string; payload: string; createdAt: number }>(
-      "SELECT id, payload, created_at AS createdAt FROM held_commands WHERE vm_id = ? ORDER BY created_at, rowid",
+      "SELECT id, payload, created_at AS createdAt FROM held_commands WHERE vm_id = ? ORDER BY rowid",
       vmId,
     )
       .map((row) => ({ id: row.id, payload: JSON.parse(row.payload) as Record<string, unknown>, createdAt: row.createdAt }));

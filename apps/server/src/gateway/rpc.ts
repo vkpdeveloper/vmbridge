@@ -2105,7 +2105,7 @@ export class Rpc {
           if (threadId && (this.hub.waitsBehindHeld(vmId, threadId) || this.hub.antigravity.mustHold(outgoing, vmId, backend))) {
             routed.claim?.();
             detach();
-            const sequence = this.hub.holdCommand(outgoing, "antigravity", true);
+            const sequence = this.hub.holdCommand(outgoing, "antigravity", true, sentAt);
             void this.hub.replayHeld(vmId);
             release();
             return this.reply(call, { sequence });

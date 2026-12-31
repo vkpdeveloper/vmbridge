@@ -740,9 +740,9 @@ export class Hub extends EventEmitter<HubEvents> {
   /**
    * Applies a thread command VM Bridge holds (see `isHeldCommand` and `Rpc.detachesAway`) to the merged shell at once
    * and saves it for the thread's VM, which gets it in the background: now when it is connected, when it next connects
-   * otherwise. Returns the shell sequence to answer with.
+   * otherwise. Returns the shell sequence to answer with. `sentAt` is when the user sent it, if it waited before.
    */
-  holdCommand(payload: Wire, reason: "wake" | "antigravity" = "wake", native = false): number {
+  holdCommand(payload: Wire, reason: "wake" | "antigravity" = "wake", native = false, sentAt = Date.now()): number {
     const normalized = normalizeAntigravityPayload(payload);
     const threadId = str(normalized.threadId);
     const vmId = threadId ? this.store.threadVm(threadId) : null;
@@ -755,18 +755,18 @@ export class Hub extends EventEmitter<HubEvents> {
     const commandId = str(normalized.commandId) ?? crypto.randomUUID();
     if (normalized.type === "thread.delete" && threadId) {
       this.antigravity.clearPendingForThread(threadId);
-      this.store.dropRefusedMessages(threadId, Date.now());
       this.firstLaunches.delete(threadId);
       for (const existing of this.store.heldCommands(vm.id)) {
         if (existing.payload.type === "message.dispatch" && str(existing.payload.threadId) === threadId) {
           this.store.dropHeldCommand(existing.id);
         }
       }
+      if (this.store.dropRefusedMessages(threadId, Date.now())) this.overlayChanged(threadId);
     }
     if (normalized.type === "message.dispatch" && !native) this.attachments.checkQueuedUploads(normalized, vm.id);
     const agInstance = normalized.type === "message.dispatch" ? this.antigravity.targetInstance(normalized, vm.id) : null;
     const stored = agInstance ? this.antigravity.withEffectiveSelection(normalized, vm.id, agInstance) : normalized;
-    this.store.holdCommand(commandId, vm.id, native ? { ...stored } : this.into({ ...stored }, vm.id), Date.now());
+    this.store.holdCommand(commandId, vm.id, native ? { ...stored } : this.into({ ...stored }, vm.id), sentAt);
     this.overlay(vm.id);
     this.bump();
     this.emit("shell");

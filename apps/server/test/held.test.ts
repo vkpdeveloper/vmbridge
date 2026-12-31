@@ -360,11 +360,11 @@ describe("opening, renaming, pickers and deleting", () => {
   describe("a held message the VM refuses", () => {
     const send = (commandId: string, text: string) => ({ type: "message.dispatch", commandId, threadId: "t1", messageId: `${commandId}-message`, text, attachments: [], creationSource: "mobile" });
     /** Holds a message for the sleeping VM, which then refuses it, with the thread open on a device throughout. */
-    async function refuse() {
+    async function refuse(message: Wire = {}) {
       const context = setup();
       context.store.saveProjection("t1", "vm1", null, null, { thread: { id: "t1" }, turnItems: [], visibleTurnItems: [] });
       const shown = await context.open();
-      await context.dispatch(send("m1", "Fix the login page"));
+      await context.dispatch({ ...send("m1", "Fix the login page"), ...message });
       const vm = await connect(context);
       while (!vm.dispatched.length) await Bun.sleep(0);
       vm.dispatched[0]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1", "The model is not available."));
@@ -427,13 +427,31 @@ describe("opening, renaming, pickers and deleting", () => {
       expect(shown()).toEqual([]);
     });
 
-    test("goes when its thread is deleted", async () => {
-      const { dispatch, vm, open } = await refuse();
+    test("goes when its thread is deleted, also where the thread is open", async () => {
+      const { dispatch, vm, open, shown } = await refuse();
       await dispatch({ type: "thread.delete", threadId: "t1" });
       // Refused as well, so the thread is back.
       vm.dispatched[1]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1"));
       await Bun.sleep(0);
       expect((await open())()).toEqual([]);
+      expect(shown()).toEqual([]);
+    });
+
+    test("shows nothing T3 clients cannot read, which may be why T3 refused it", async () => {
+      const { shown } = await refuse({ messageId: " ", createdBy: "robot", creationSource: "fax", context: { version: 2, records: [] }, attachments: "notes.txt" });
+      const [message] = shown() as Wire[];
+      expect(message).toMatchObject({ messageId: "m1:message", text: "Fix the login page", createdBy: "user", creationSource: "web", attachments: [] });
+      expect(message).not.toHaveProperty("context");
+    });
+
+    test("names its files to attach again, as the VM keeps them only for a message it accepts", async () => {
+      const context = { version: 1, records: [{ version: 1, contextId: "file_f1", kind: "file", label: "notes.txt" }] };
+      const file = { type: "file", id: "f1", name: "notes.txt", mimeType: "text/plain", sizeBytes: 3 };
+      const { shown } = await refuse({ text: "", context, attachments: [file, { ...file, id: "f2", name: "shot.png" }] });
+      expect(shown()).toMatchObject([
+        { text: "notes.txt, shot.png", attachments: [], context },
+        { type: "error", failure: { message: "The model is not available.\nAttach again: notes.txt, shot.png" } },
+      ]);
     });
   });
 

@@ -681,6 +681,30 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
     h.close();
   });
 
+  test("a message that waited for a sign-in does not clear one refused after it was sent", async () => {
+    const refusal = Promise.withResolvers<never>();
+    const vm1 = fakeVm({
+      providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")],
+      onRequest: (tag, payload) => (tag === "orchestration.dispatchCommand" && payload.commandId === "refused" ? refusal.promise : undefined),
+    });
+    const h = setupHarness({ vm1: { backend: vm1.backend, providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")] } });
+    h.store.setThreadVm("t-wait", "vm1");
+    h.hub.holdCommand(validMessage({ commandId: "refused", threadId: "t-wait", modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" } }));
+    // Sent while the first is on its way, then held for the sign-in once that one is refused.
+    const sending = h.makeClient("device-1").call("orchestration.dispatchCommand", validMessage({ commandId: "waits", threadId: "t-wait", modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" } }));
+    await Bun.sleep(5);
+    refusal.reject(new T3Rejected("orchestration.dispatchCommand", "vm1", "The model is not available."));
+    await sending;
+    expect(h.store.heldCommands("vm1").map((held) => held.id)).toEqual(["waits"]);
+
+    await Bun.sleep(5);
+    h.hub.mergeVmProviders("vm1", [agProvider("authenticated", "2026-12-31T00:05:00.000Z", realModels)]);
+    await Bun.sleep(25);
+    expect(vm1.requests.some(({ tag, payload }) => tag === "orchestration.dispatchCommand" && payload.commandId === "waits")).toBe(true);
+    expect(h.store.refusedMessages("t-wait").map((message) => message.id)).toEqual(["refused"]);
+    h.close();
+  });
+
   test("cold start does not mask genuine installation or error failures, and server.updateSettings normalizes the placeholder", async () => {
     const broken = agProvider("unauthenticated", "2026-12-31T00:00:00.000Z", [], {
       installed: false,

@@ -231,28 +231,48 @@ export function withItems(projection: Projection, threadId: string, added: (Wire
   return { ...projection, turnItems, visibleTurnItems: visible };
 }
 
-/** The longest reason T3 clients take. With a longer one they could not read the thread at all. */
+/** The longest reason T3 clients take. */
 const longestReason = 4_096;
+/** What T3 takes as a message's `createdBy` and `creationSource`. */
+const actors = ["user", "agent", "system"];
+const sources = ["web", "mobile", "mcp", "provider", "server"];
+
+/** A message's context, if T3 clients can read it. They skip a record they cannot read, but not a wrong list of them. */
+function readableContext(value: unknown) {
+  const { version, records } = (value ?? {}) as Wire;
+  if (version !== 1 || !Array.isArray(records) || records.length > 200 || JSON.stringify(records).length > 16_000_000) return undefined;
+  const ids = new Set(records.map((record: Wire | null) => str(record?.contextId)?.trim()));
+  return ids.size === records.length ? { version, records } : undefined;
+}
 
 /**
  * A message its VM refused, as T3 clients show it: the message, then a failed error with the reason. Neither has a run,
  * as none started. The message keeps its ID, so the client that sent it shows it once.
+ *
+ * T3 may have refused it for a field it could not read, and one such field here would make the whole thread unreadable
+ * in T3 clients, so only values they take are passed on. Its files are only named: T3 keeps them for a message it
+ * accepts, and they have to be attached again to send it.
  */
 export function refusedItems({ id, payload, createdAt, reason, refusedAt }: ReturnType<Store["refusedMessages"]>[number]) {
   const sent = new Date(createdAt).toISOString();
   const refused = new Date(refusedAt).toISOString();
+  const attachments = Array.isArray(payload.attachments) ? (payload.attachments as (Wire | null)[]) : [];
+  const files = attachments.flatMap((attachment) => str(attachment?.name)?.trim() || []).join(", ");
+  const text = str(payload.text) ?? "";
+  const context = readableContext(payload.context);
+  const why = reason?.trim() || "The VM refused it without saying why.";
   return [
     {
       id: `${id}:message`,
       type: "user_message",
       status: "completed",
-      messageId: str(payload.messageId) ?? id,
+      messageId: str(payload.messageId)?.trim() || `${id}:message`,
       inputIntent: "turn_start",
-      text: str(payload.text) ?? "",
-      attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
-      ...(payload.context !== undefined && { context: payload.context }),
-      createdBy: str(payload.createdBy) ?? "user",
-      creationSource: str(payload.creationSource) ?? "web",
+      text: text.trim() ? text : files,
+      attachments: [],
+      ...(context && { context }),
+      createdBy: actors.find((actor) => actor === payload.createdBy) ?? "user",
+      creationSource: sources.find((source) => source === payload.creationSource) ?? "web",
       startedAt: sent,
       completedAt: sent,
       updatedAt: sent,
@@ -262,7 +282,7 @@ export function refusedItems({ id, payload, createdAt, reason, refusedAt }: Retu
       type: "error",
       status: "failed",
       title: "Message not sent",
-      failure: { class: "unknown", message: reason?.trim().slice(0, longestReason).trim() || "The VM refused it without saying why.", code: null, retryable: null },
+      failure: { class: "unknown", message: (files ? `${why}\nAttach again: ${files}` : why).slice(0, longestReason).trim(), code: null, retryable: null },
       startedAt: refused,
       completedAt: refused,
       updatedAt: refused,
