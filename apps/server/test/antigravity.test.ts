@@ -1,0 +1,938 @@
+import { EventEmitter } from "node:events";
+import { describe, expect, test } from "bun:test";
+import { Clients } from "../src/auth/clients.ts";
+import { openDatabase } from "../src/bun/sqlite.ts";
+import type { Fleet } from "../src/fleet.ts";
+import {
+  ANTIGRAVITY_NATIVE_DEFAULT,
+  ANTIGRAVITY_PLACEHOLDER_SLUG,
+  ANTIGRAVITY_SERVER,
+} from "../src/gateway/antigravity.ts";
+import { T3Gateway } from "../src/gateway/http.ts";
+import { Hub } from "../src/gateway/hub.ts";
+import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
+import type { Projection, ProviderEntry, Wire } from "../src/gateway/types.ts";
+import { Settings } from "../src/settings.ts";
+import { Store } from "../src/store.ts";
+import type { Traffic } from "../src/traffic.ts";
+import { T3Rejected, type Backend, type Frame } from "../src/vm/backend.ts";
+import { testEncryption } from "./key.ts";
+
+const unmeasured = { get: () => null, lastDisk: () => null };
+
+function agProvider(
+  status: "authenticated" | "unauthenticated" | "unknown",
+  checkedAt: string,
+  models: Wire[] = [],
+  overrides: Partial<ProviderEntry> = {},
+): ProviderEntry {
+  return {
+    instanceId: "antigravity",
+    driver: "antigravity",
+    enabled: true,
+    installed: true,
+    version: "1.2.3",
+    status: status === "authenticated" ? "ready" : "warning",
+    auth: status === "authenticated" ? { status, type: "oauth-personal", email: "user@example.com", label: "Google" } : { status },
+    checkedAt,
+    availability: "available",
+    models,
+    setup: { canAuthenticate: true, canInstall: true },
+    ...overrides,
+  };
+}
+
+const realModels: Wire[] = [
+  { slug: "gemini-4-neon", name: "Gemini 4 Neon", isDefault: true },
+  { slug: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+];
+
+function baseProjection(threadId: string, providerInstanceId = "antigravity"): Projection {
+  return {
+    thread: { id: threadId, title: `Thread ${threadId}`, providerInstanceId },
+    turnItems: [],
+    visibleTurnItems: [],
+    updatedAt: "2026-12-31T00:00:00.000Z",
+  };
+}
+
+/** Strict upstream T3 `message.dispatch` schema check (`packages/contracts/src/orchestrationV2.ts:4047-4094`). */
+function assertValidT3MessageDispatch(payload: Wire) {
+  if (payload.type !== "message.dispatch") return;
+  const missing: string[] = [];
+  if (typeof payload.commandId !== "string" || !payload.commandId) missing.push("commandId");
+  if (typeof payload.threadId !== "string" || !payload.threadId) missing.push("threadId");
+  if (typeof payload.messageId !== "string" || !payload.messageId) missing.push("messageId");
+  if (typeof payload.text !== "string") missing.push("text");
+  if (!Array.isArray(payload.attachments)) missing.push("attachments");
+  if (!["user", "agent", "system"].includes(String(payload.createdBy))) missing.push("createdBy");
+  if (!["web", "mobile", "mcp", "provider", "server"].includes(String(payload.creationSource))) missing.push("creationSource");
+  const mode = payload.dispatchMode as Wire | undefined;
+  if (!mode || !["defer_start", "steer_active", "restart_active", "queue_after_active", "start_immediately"].includes(String(mode.type))) {
+    missing.push("dispatchMode");
+  }
+  if (missing.length) throw new T3Rejected(`Invalid message.dispatch payload: missing ${missing.join(", ")}`, "fake-vm");
+}
+
+interface FakeVmControls {
+  backend: Backend;
+  requests: { tag: string; payload: Wire }[];
+  emitAuth: (state: Wire) => void;
+  setLastAuthSnapshot: (state: Wire | null) => void;
+  setProviders: (providers: ProviderEntry[]) => void;
+}
+
+/**
+ * Upstream-accurate fake T3 VM:
+ * - Validates `message.dispatch` against T3's required fields
+ * - Returns `{ providers: [] }` for `server.refreshProviders` when `modelCatalogOnly: true` (matching upstream `ws.ts:2561`)
+ * - Returns refreshed providers only when `refreshModels: true` (or standard full refresh)
+ * - Immediately emits `lastAuthSnapshot` upon `provider.auth.subscribe` (matching upstream `SubscriptionRef.changes`)
+ */
+function fakeVm(options: {
+  providers: ProviderEntry[];
+  initialAuthSnapshot?: Wire | null;
+  onRequest?: (tag: string, payload: Wire, controls: FakeVmControls) => unknown;
+  projection?: (threadId: string) => Projection;
+}): FakeVmControls {
+  const requests: { tag: string; payload: Wire }[] = [];
+  const authListeners = new Set<(frame: Frame) => void>();
+  let currentProviders = options.providers;
+  let lastAuthSnapshot: Wire | null = options.initialAuthSnapshot ?? null;
+
+  const controls: FakeVmControls = {
+    requests,
+    emitAuth: (state) => {
+      lastAuthSnapshot = state;
+      for (const listener of [...authListeners]) {
+        listener({ _tag: "Chunk", requestId: "sub", values: [state] });
+      }
+    },
+    setLastAuthSnapshot: (state) => {
+      lastAuthSnapshot = state;
+    },
+    setProviders: (next) => {
+      currentProviders = next;
+    },
+    backend: null as unknown as Backend,
+  };
+
+  const handleAnswer = (tag: string, payload: Wire) => {
+    if (tag === "orchestration.dispatchCommand") assertValidT3MessageDispatch(payload);
+    if (options.onRequest) {
+      const custom = options.onRequest(tag, payload, controls);
+      if (custom !== undefined) return custom;
+    }
+    if (tag === "server.refreshProviders") {
+      // Upstream T3 `ws.ts:2561-2564`: `modelCatalogOnly: true` returns `{ providers: [] }`.
+      if (payload.modelCatalogOnly === true) return { providers: [] };
+      return { providers: currentProviders };
+    }
+    if (tag === "orchestration.getThreadProjection") {
+      return options.projection?.(String(payload.threadId)) ?? baseProjection(String(payload.threadId));
+    }
+    if (tag === "orchestration.launchThread") {
+      const threadId = String(payload.threadId ?? "launched-thread");
+      return {
+        threadId,
+        projection: options.projection?.(threadId) ?? baseProjection(threadId),
+        resumed: false,
+        sequence: 1,
+      };
+    }
+    if (tag === "orchestration.dispatchCommand") return { sequence: 2 };
+    if (tag === "provider.auth.cancel") return { instanceId: payload.instanceId, phase: "cancelled", flowId: payload.flowId, authorizationUrl: null, expiresAt: null, message: "Cancelled" };
+    return {};
+  };
+
+  controls.backend = {
+    request: (tag: string, payload: Wire, handler: (frame: Frame) => void) => {
+      requests.push({ tag, payload });
+      if (tag === "provider.auth.subscribe") {
+        authListeners.add(handler);
+        const snap = lastAuthSnapshot;
+        if (snap) {
+          queueMicrotask(() => {
+            if (authListeners.has(handler)) handler({ _tag: "Chunk", requestId: "sub", values: [snap] });
+          });
+        }
+        return () => authListeners.delete(handler);
+      }
+      if (tag === "orchestration.subscribeThread") {
+        const threadId = String(payload.threadId);
+        queueMicrotask(() =>
+          handler({
+            _tag: "Chunk",
+            requestId: "sub",
+            values: [{ kind: "snapshot", snapshotSequence: 5, projection: options.projection?.(threadId) ?? baseProjection(threadId) }],
+          }),
+        );
+        return () => {};
+      }
+      queueMicrotask(() => {
+        try {
+          const val = handleAnswer(tag, payload);
+          handler({ _tag: "Exit", requestId: "req", exit: { _tag: "Success", value: val } });
+        } catch (error) {
+          handler({
+            _tag: "Exit",
+            requestId: "req",
+            exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: error instanceof Error ? error.message : String(error) }] },
+          });
+        }
+      });
+      return () => {};
+    },
+    call: async (tag: string, payload: Wire) => {
+      requests.push({ tag, payload });
+      return handleAnswer(tag, payload);
+    },
+    json: async (path: string) => {
+      const match = /^\/api\/orchestration\/threads\/([^/?]+)/.exec(path);
+      if (match) {
+        const threadId = decodeURIComponent(match[1]!);
+        return { projection: options.projection?.(threadId) ?? baseProjection(threadId), snapshotSequence: 5 };
+      }
+      return {};
+    },
+    http: async (path: string) => {
+      const match = /^\/api\/orchestration\/threads\/([^/?]+)/.exec(path);
+      if (match) {
+        const threadId = decodeURIComponent(match[1]!);
+        return Response.json({
+          projection: options.projection?.(threadId) ?? baseProjection(threadId),
+          snapshotSequence: 5,
+          historyCursor: null,
+          hasMoreHistory: false,
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  } as unknown as Backend;
+
+  return controls;
+}
+
+function setupHarness(vmDefs: Record<string, { backend?: Backend; providers: ProviderEntry[]; state?: "ready" | "sleeping"; shell?: Wire }>) {
+  const store = new Store(openDatabase(":memory:"), testEncryption);
+  const backends: Record<string, Backend | undefined> = {};
+  let index = 0;
+  for (const [id, def] of Object.entries(vmDefs)) {
+    store.insertVm({ id, provider: "instabox", name: id, size: "4x8", state: def.state ?? "ready", createdAt: ++index * 1000 });
+    store.saveSnapshot(id, "config", {
+      environment: { environmentId: `env-${id}`, orchestrationProtocolVersion: 2, capabilities: {} },
+      providers: def.providers,
+      settings: { defaultModelSelection: null },
+    });
+    if (def.shell) store.saveSnapshot(id, "shell", def.shell);
+    backends[id] = def.backend;
+  }
+
+  let leases = 0;
+  const woken: string[] = [];
+  const fleet = Object.assign(new EventEmitter(), {
+    backend: (id: string) => backends[id],
+    connected: () => Object.keys(backends).filter((id) => backends[id]),
+    any: async () => Object.keys(vmDefs)[0]!,
+    join: () => undefined,
+    ensure: async (id: string) => {
+      woken.push(id);
+      return backends[id];
+    },
+    lease: () => {
+      leases++;
+      let done = false;
+      return () => {
+        if (!done) leases--;
+        done = true;
+      };
+    },
+    machineAway: () => false,
+    refusal: () => null,
+    touch: () => {},
+    fetchRef: async () => {},
+  }) as unknown as Fleet;
+
+  const recorded: Wire[] = [];
+  const traffic = { record: (entry: Wire) => recorded.push(entry), refused: () => {} } as unknown as Traffic;
+  const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
+  const clones = { requireReady: () => {} } as never;
+  const rpc = new Rpc(hub, clones, {} as never, traffic, () => false);
+  const clients = new Clients(store.db);
+  const gateway = new T3Gateway(hub, rpc, clients);
+
+  let reqId = 0;
+  const makeClient = (clientId: string, access?: RpcClient["access"]) => {
+    const frames: Wire[] = [];
+    const client: RpcClient = {
+      clientId,
+      access,
+      cancels: new Map(),
+      send: (frame) => frames.push(frame),
+      open: () => true,
+    };
+    const send = (tag: string, payload: Wire) => {
+      const id = ++reqId;
+      return { id, promise: rpc.handle(client, { _tag: "Request", id, tag, payload }) };
+    };
+    const call = async (tag: string, payload: Wire) => {
+      const { id, promise } = send(tag, payload);
+      await promise;
+      for (let i = 0; i < 40 && !frames.some((f) => f._tag === "Exit" && f.requestId === id); i++) await Bun.sleep(5);
+      return frames.find((f) => f._tag === "Exit" && f.requestId === id)!.exit as Wire;
+    };
+    const chunksOf = (id: number) => frames.filter((f) => f._tag === "Chunk" && f.requestId === id).flatMap((f) => (f.values ?? []) as Wire[]);
+    return { client, frames, send, call, chunksOf };
+  };
+
+  const close = () => {
+    gateway.close();
+    hub.close();
+  };
+
+  return { store, hub, rpc, clients, gateway, fleet, backends, recorded, woken, leases: () => leases, makeClient, close };
+}
+
+const okValue = (exit: Wire) => (exit as { value: Wire }).value;
+const errOf = (exit: Wire) => (exit as { cause: { error: Wire }[] }).cause[0]!.error;
+
+function validMessage(overrides: Wire): Wire {
+  return {
+    type: "message.dispatch",
+    commandId: `cmd-${crypto.randomUUID()}`,
+    threadId: "t1",
+    messageId: `msg-${crypto.randomUUID()}`,
+    text: "hello",
+    attachments: [],
+    createdBy: "user",
+    creationSource: "web",
+    dispatchMode: { type: "start_immediately" },
+    ...overrides,
+  };
+}
+
+describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
+  test("cold start exposes temporary picker option, normalizes placeholder to antigravity-default, signs in via card with valid T3 message.dispatch schema, publishes real catalog, and handles second send & stale draft", async () => {
+    const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=cold-state-1";
+    const callbackUrl = "https://antigravity.google/oauth-callback?state=cold-state-1&code=cold-secret-code";
+    const dispatched: Wire[] = [];
+    const vm1 = fakeVm({
+      providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")],
+      onRequest: (tag, payload, ctrl) => {
+        if (tag === "orchestration.dispatchCommand") {
+          dispatched.push(payload);
+          return { sequence: 10 + dispatched.length };
+        }
+        if (tag === "provider.auth.start") {
+          const state = {
+            instanceId: "antigravity",
+            phase: "waiting",
+            flowId: "flow-cold-1",
+            authorizationUrl: authUrl,
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+            message: "Open link",
+          };
+          queueMicrotask(() => ctrl.emitAuth(state));
+          return state;
+        }
+        if (tag === "provider.auth.respond") {
+          expect(payload).toEqual({
+            instanceId: "antigravity",
+            flowId: "flow-cold-1",
+            interactionId: "flow-cold-1",
+            response: { type: "credentials", values: { code: callbackUrl } },
+          });
+          setTimeout(() => {
+            ctrl.setProviders([agProvider("authenticated", "2026-12-31T00:02:00.000Z", realModels)]);
+            ctrl.emitAuth({ instanceId: "antigravity", phase: "succeeded", flowId: "flow-cold-1", authorizationUrl: null, expiresAt: null, message: "Signed in" });
+          }, 20);
+          return { instanceId: "antigravity", phase: "verifying", flowId: "flow-cold-1", authorizationUrl: null, expiresAt: null, message: "Verifying" };
+        }
+      },
+    });
+    const h = setupHarness({ vm1: { backend: vm1.backend, providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")] } });
+    h.store.insertProject({ id: "p1", url: "https://github.com/acme/repo.git", title: "Repo", branch: "main", createdAt: 1 });
+    h.store.addProjectVm("p1", "vm1");
+    h.store.setCheckout("p1", "vm1", "/workspace/repo");
+    (h.fleet as unknown as Wire).placeThread = async (_projectId: string, opts: { placed: (id: string) => void }) => {
+      opts.placed("vm1");
+      return { vmId: "vm1", notice: null };
+    };
+    const c1 = h.makeClient("device-1");
+
+    // 1. Cold start: zero signed-in VMs -> single temporary option with status ready, auth.status unknown, available.
+    const coldCfg = okValue(await c1.call("server.getConfig", {}));
+    const coldAg = (coldCfg.providers as Wire[]).find((p) => p.instanceId === "antigravity")!;
+    expect(coldAg).toMatchObject({
+      instanceId: "antigravity",
+      driver: "antigravity",
+      status: "ready",
+      availability: "available",
+      auth: { status: "unknown" },
+      setup: { canAuthenticate: false, canInstall: false },
+    });
+    expect(coldAg.models).toEqual([
+      {
+        slug: ANTIGRAVITY_PLACEHOLDER_SLUG,
+        name: "Default (sign in to continue)",
+        isCustom: false,
+        isDefault: true,
+        aliases: [ANTIGRAVITY_NATIVE_DEFAULT],
+      },
+    ]);
+
+    // 2. First message sent directly using temporary slug (omitting optional messageId) -> normalized BEFORE launch/hold.
+    const launchExit = await c1.call("orchestration.launchThread", {
+      commandId: "cold-launch-1",
+      projectId: "p1",
+      threadId: "t-cold",
+      title: "First thread",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      modelSelection: { instanceId: "antigravity", provider: "antigravity", model: ANTIGRAVITY_PLACEHOLDER_SLUG, options: { effort: "medium" } },
+      initialMessage: {
+        text: "First ever Antigravity prompt",
+        attachments: [{ id: "att-1", type: "file", name: "spec.md", mimeType: "text/markdown", sizeBytes: 42 }],
+        context: { files: ["README.md"] },
+      },
+    });
+    const launchVal = okValue(launchExit);
+    const launchReq = vm1.requests.find((r) => r.tag === "orchestration.launchThread")!;
+    expect(launchReq.payload.initialMessage).toBeUndefined();
+    expect(launchReq.payload.modelSelection).toEqual({
+      instanceId: "antigravity",
+      provider: "antigravity",
+      model: ANTIGRAVITY_NATIVE_DEFAULT,
+      options: { effort: "medium" },
+    });
+    expect(dispatched).toHaveLength(0);
+
+    // Held command in SQLite has valid T3 schema + normalized model + T3's `${launchCommandId}:initial-message` ID.
+    const heldRows = h.store.heldCommands("vm1");
+    expect(heldRows).toHaveLength(1);
+    expect(JSON.stringify(heldRows)).not.toContain(ANTIGRAVITY_PLACEHOLDER_SLUG);
+    assertValidT3MessageDispatch(heldRows[0]!.payload);
+    expect(heldRows[0]!.id).toBe("cold-launch-1:initial-message");
+
+    // Subscribe live and verify sawLive resume tracking is preserved even when overlay is attached.
+    const sub = c1.send("orchestration.subscribeThread", { threadId: "t-cold" });
+    await sub.promise;
+    await Bun.sleep(15);
+    expect(h.hub.resumable("device-1", "vm1", "t-cold", 5)).toBe(5);
+
+    // 3. Complete login via the thread-scoped MCP sign-in card.
+    const notice = ((launchVal.projection as Projection).turnItems ?? [])[0]!;
+    const providerThreadId = String(notice.providerThreadId);
+    const startRes = okValue(await c1.call("provider.mcpSignIn.start", { threadId: "t-cold", providerThreadId, server: ANTIGRAVITY_SERVER }));
+    expect(startRes).toEqual({ authorizationUrl: authUrl, signedInAt: null });
+
+    const completeRes = okValue(
+      await c1.call("provider.mcpSignIn.complete", { threadId: "t-cold", providerThreadId, server: ANTIGRAVITY_SERVER, callbackUrl }),
+    );
+    expect(typeof completeRes.signedInAt).toBe("string");
+    await Bun.sleep(25);
+
+    // Verify refresh used `refreshModels: true`, NOT `modelCatalogOnly: true`.
+    expect(vm1.requests.some((r) => r.tag === "server.refreshProviders" && r.payload.refreshModels === true)).toBe(true);
+    expect(vm1.requests.some((r) => r.tag === "server.refreshProviders" && r.payload.modelCatalogOnly === true)).toBe(false);
+
+    // Resume cursor was invalidated on overlay removal so reconnecting clients won't miss card removal.
+    expect(h.hub.resumable("device-1", "vm1", "t-cold", 5)).toBeUndefined();
+
+    // 4. Real catalog replaces temporary entry (without leaking personal email); original message delivered ONCE.
+    const warmCfg = okValue(await c1.call("server.getConfig", {}));
+    const warmAg = (warmCfg.providers as Wire[]).find((p) => p.instanceId === "antigravity")!;
+    expect(warmAg.auth).toEqual({ status: "authenticated", type: "oauth-personal", label: "Google" });
+    expect(warmAg.models).toEqual(realModels);
+    expect(JSON.stringify(warmAg.models)).not.toContain(ANTIGRAVITY_PLACEHOLDER_SLUG);
+
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toMatchObject({
+      type: "message.dispatch",
+      commandId: "cold-launch-1:initial-message",
+      threadId: "t-cold",
+      text: "First ever Antigravity prompt",
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+      attachments: [{ id: "att-1", type: "file", name: "spec.md", mimeType: "text/markdown", sizeBytes: 42 }],
+      context: { files: ["README.md"] },
+      modelSelection: { instanceId: "antigravity", provider: "antigravity", model: ANTIGRAVITY_NATIVE_DEFAULT, options: { effort: "medium" } },
+    });
+
+    // 5. Second send (even from a stale draft still holding the placeholder) normalizes to antigravity-default and succeeds.
+    await c1.call("orchestration.dispatchCommand", {
+      type: "thread.model-selection.set",
+      commandId: "set-model-stale",
+      threadId: "t-cold",
+      modelSelection: { instanceId: "antigravity", provider: "antigravity", model: ANTIGRAVITY_PLACEHOLDER_SLUG },
+    });
+    await c1.call(
+      "orchestration.dispatchCommand",
+      validMessage({
+        commandId: "msg-second-1",
+        threadId: "t-cold",
+        modelSelection: { instanceId: "antigravity", provider: "antigravity", model: ANTIGRAVITY_PLACEHOLDER_SLUG },
+        text: "Second message from stale draft",
+      }),
+    );
+    await Bun.sleep(15);
+    expect(JSON.stringify(vm1.requests)).not.toContain(ANTIGRAVITY_PLACEHOLDER_SLUG);
+    expect(dispatched.some((cmd) => cmd.commandId === "msg-second-1" && (cmd.modelSelection as Wire).model === ANTIGRAVITY_NATIVE_DEFAULT)).toBe(true);
+    expect(h.leases()).toBe(0);
+    h.close();
+  });
+
+  test("stale failed/succeeded auth snapshots on retry do not terminate a new sign-in, and bare login codes are accepted", async () => {
+    const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=retry-state-2";
+    const vm1 = fakeVm({
+      providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")],
+      // Upstream `SubscriptionRef.changes` immediately replays the previous failed flow's snapshot!
+      initialAuthSnapshot: {
+        instanceId: "antigravity",
+        phase: "failed",
+        flowId: "old-failed-flow",
+        authorizationUrl: null,
+        expiresAt: null,
+        message: "Previous sign-in failed.",
+      },
+      onRequest: (tag, payload, ctrl) => {
+        if (tag === "provider.auth.start") {
+          const state = {
+            instanceId: "antigravity",
+            phase: "waiting",
+            flowId: "new-retry-flow",
+            authorizationUrl: authUrl,
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+            message: "Open link",
+          };
+          setTimeout(() => ctrl.emitAuth(state), 10);
+          return { instanceId: "antigravity", phase: "starting", flowId: "new-retry-flow", authorizationUrl: null, expiresAt: null, message: "Starting" };
+        }
+        if (tag === "provider.auth.respond") {
+          expect(payload).toEqual({
+            instanceId: "antigravity",
+            flowId: "new-retry-flow",
+            interactionId: "new-retry-flow",
+            response: { type: "credentials", values: { code: "4/0AbCdEf_bare-login-code" } },
+          });
+          setTimeout(() => {
+            ctrl.setProviders([agProvider("authenticated", "2026-12-31T00:02:00.000Z", realModels)]);
+            ctrl.emitAuth({ instanceId: "antigravity", phase: "succeeded", flowId: "new-retry-flow", authorizationUrl: null, expiresAt: null, message: "Done" });
+          }, 15);
+          return { instanceId: "antigravity", phase: "verifying", flowId: "new-retry-flow", authorizationUrl: null, expiresAt: null, message: "Verifying" };
+        }
+      },
+    });
+    const h = setupHarness({ vm1: { backend: vm1.backend, providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")] } });
+    h.store.setThreadVm("t-retry", "vm1");
+    const pending = h.hub.antigravity.ensurePendingThread("t-retry", "vm1", "antigravity");
+    const c1 = h.makeClient("device-1");
+
+    const started = okValue(
+      await c1.call("provider.mcpSignIn.start", { threadId: "t-retry", providerThreadId: pending.providerThreadId, server: ANTIGRAVITY_SERVER }),
+    );
+    expect(started).toEqual({ authorizationUrl: authUrl, signedInAt: null });
+
+    // Bare code from Antigravity page is accepted and verified cleanly.
+    const completed = okValue(
+      await c1.call("provider.mcpSignIn.complete", {
+        threadId: "t-retry",
+        providerThreadId: pending.providerThreadId,
+        server: ANTIGRAVITY_SERVER,
+        callbackUrl: "4/0AbCdEf_bare-login-code",
+      }),
+    );
+    expect(typeof completed.signedInAt).toBe("string");
+    expect(h.hub.antigravity.pendingForThread("t-retry", "vm1")).toBeUndefined();
+    expect(h.leases()).toBe(0);
+    h.close();
+  });
+
+  test("retrying a launch whose first turn T3 already accepted before auth expired does not replay the prompt", async () => {
+    const dispatched: Wire[] = [];
+    const vm1 = fakeVm({
+      providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")],
+      onRequest: (tag, payload) => {
+        if (tag === "orchestration.launchThread") {
+          // Simulate T3 returning an already-resumed thread whose initial turn was already created earlier.
+          return {
+            threadId: String(payload.threadId),
+            resumed: true,
+            projection: {
+              ...baseProjection(String(payload.threadId)),
+              runs: [{ id: "run-already-accepted" }],
+              messages: [{ id: "m-already-accepted", text: "Original prompt" }],
+            },
+          };
+        }
+        if (tag === "orchestration.dispatchCommand") {
+          dispatched.push(payload);
+          return { sequence: 2 };
+        }
+      },
+    });
+    const h = setupHarness({ vm1: { backend: vm1.backend, providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")] } });
+    h.store.insertProject({ id: "p1", url: "https://github.com/acme/repo.git", title: "Repo", branch: "main", createdAt: 1 });
+    h.store.addProjectVm("p1", "vm1");
+    h.store.setCheckout("p1", "vm1", "/workspace/repo");
+    (h.fleet as unknown as Wire).placeThread = async (_projectId: string, opts: { placed: (id: string) => void }) => {
+      opts.placed("vm1");
+      return { vmId: "vm1", notice: null };
+    };
+    const c1 = h.makeClient("device-1");
+
+    await c1.call("orchestration.launchThread", {
+      commandId: "launch-already-accepted",
+      projectId: "p1",
+      threadId: "t-accepted",
+      title: "Accepted",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+      initialMessage: { text: "Original prompt", attachments: [] },
+    });
+
+    // Neither a held command nor a synthetic sign-in card remains.
+    expect(h.store.heldCommands("vm1")).toHaveLength(0);
+    expect(h.hub.antigravity.pendingForThread("t-accepted", "vm1")).toBeUndefined();
+    expect(dispatched).toHaveLength(0);
+    h.close();
+  });
+
+  test("switching a thread's model while an Antigravity prompt is held preserves ordering and prevents running the held prompt on Codex", async () => {
+    const dispatched: Wire[] = [];
+    const vm1 = fakeVm({
+      providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")],
+      onRequest: (tag, payload) => {
+        if (tag === "orchestration.dispatchCommand") {
+          dispatched.push(payload);
+          return { sequence: 10 + dispatched.length };
+        }
+      },
+    });
+    const h = setupHarness({
+      vm1: {
+        backend: vm1.backend,
+        providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")],
+        shell: {
+          threads: [{ id: "t-order", providerInstanceId: "antigravity", modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" } }],
+          archivedThreads: [],
+        },
+      },
+    });
+    h.store.setThreadVm("t-order", "vm1");
+    const c1 = h.makeClient("device-1");
+
+    // 1. Send Antigravity message without explicit modelSelection -> captured from thread row and held.
+    await c1.call("orchestration.dispatchCommand", validMessage({ commandId: "m-ag-1", threadId: "t-order", text: "first on ag" }));
+    expect(dispatched).toHaveLength(0);
+    expect((h.store.heldCommands("vm1")[0]!.payload.modelSelection as Wire).model).toBe("gemini-4-neon");
+
+    // 2. Switch thread to Codex and send a follow-up message -> stays queued behind held Antigravity message, never bypasses it!
+    await c1.call("orchestration.dispatchCommand", {
+      type: "thread.model-selection.set",
+      commandId: "switch-codex",
+      threadId: "t-order",
+      modelSelection: { instanceId: "codex", provider: "codex", model: "gpt-6.3-astra" },
+    });
+    await c1.call(
+      "orchestration.dispatchCommand",
+      validMessage({ commandId: "m-codex-2", threadId: "t-order", modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" }, text: "second on codex" }),
+    );
+    await h.hub.replayHeld("vm1");
+    expect(dispatched).toHaveLength(0);
+
+    // 3. When VM1 later reports Antigravity signed in via provider update, all three replay in exact FIFO order!
+    vm1.setProviders([agProvider("authenticated", "2026-12-31T00:05:00.000Z", realModels)]);
+    h.hub.mergeVmProviders("vm1", [agProvider("authenticated", "2026-12-31T00:05:00.000Z", realModels)]);
+    await Bun.sleep(25);
+    expect(dispatched.map((cmd) => cmd.commandId)).toEqual(["m-ag-1", "switch-codex", "m-codex-2"]);
+    expect((dispatched[0]!.modelSelection as Wire).instanceId).toBe("antigravity");
+    h.close();
+  });
+
+  test("cold start does not mask genuine installation or error failures, and server.updateSettings normalizes the placeholder", async () => {
+    const broken = agProvider("unauthenticated", "2026-12-31T00:00:00.000Z", [], {
+      installed: false,
+      status: "error",
+      message: "Antigravity CLI is not installed.",
+    });
+    const vm1 = fakeVm({ providers: [broken] });
+    const h = setupHarness({ vm1: { backend: vm1.backend, providers: [broken] } });
+    const c1 = h.makeClient("device-1");
+
+    const cfg = okValue(await c1.call("server.getConfig", {}));
+    const ag = (cfg.providers as Wire[]).find((p) => p.instanceId === "antigravity")!;
+    expect(ag.installed).toBe(false);
+    expect(ag.status).toBe("error");
+    expect(ag.models).toEqual([]);
+    expect(ag.message).toBe("Antigravity CLI is not installed.");
+
+    // Updating fleet settings with placeholder slug normalizes to antigravity-default.
+    await c1.call("server.updateSettings", {
+      patch: { defaultModelSelection: { instanceId: "antigravity", provider: "antigravity", model: ANTIGRAVITY_PLACEHOLDER_SLUG } },
+    });
+    expect(JSON.stringify(h.hub.settings.get("t3Settings"))).not.toContain(ANTIGRAVITY_PLACEHOLDER_SLUG);
+    h.close();
+  });
+
+  test("passive unknown auth after boot runs live refreshModels check before requesting login, and sleeping unknown VM shows no false sign-in card", async () => {
+    const vm1 = fakeVm({
+      providers: [agProvider("authenticated", "2026-12-31T00:05:00.000Z", realModels)],
+    });
+    const h = setupHarness({ vm1: { backend: undefined, state: "sleeping", providers: [agProvider("unknown", "2026-12-31T00:00:00.000Z")] } });
+    h.store.setThreadVm("t-unknown", "vm1");
+    h.store.saveProjection("t-unknown", "vm1", "2026-12-31T00:00:00.000Z", null, baseProjection("t-unknown"));
+    const c1 = h.makeClient("device-1");
+
+    // Send message while sleeping with passive `unknown` status -> held for wake, NO false sign-in card yet!
+    await c1.call(
+      "orchestration.dispatchCommand",
+      validMessage({ commandId: "cmd-live-check", threadId: "t-unknown", modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" } }),
+    );
+    const sleeping = h.hub.sleepingProjection("t-unknown", "vm1")!;
+    expect(sleeping.turnItems!.some((item) => (item as Wire).mcpSignIn !== undefined)).toBe(false);
+
+    // Wake VM1 -> replayHeld runs live `refreshModels: true`, confirms signed-in, dispatches directly, no card ever created.
+    h.backends.vm1 = vm1.backend;
+    h.store.updateVm("vm1", { state: "ready" });
+    await h.hub.replayHeld("vm1");
+    expect(vm1.requests.some((r) => r.tag === "server.refreshProviders" && r.payload.refreshModels === true)).toBe(true);
+    expect(vm1.requests.some((r) => r.tag === "orchestration.dispatchCommand")).toBe(true);
+    expect(h.hub.antigravity.pendingForThread("t-unknown", "vm1")).toBeUndefined();
+    h.close();
+  });
+
+  test("two simultaneous VMs keep ready real catalog over temporary entry, isolate split-view overlays, and preserve explicit real model + options on a later signed-out VM", async () => {
+    const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=vm2-state-7";
+    const callbackUrl = "https://antigravity.google/oauth-callback?state=vm2-state-7&code=vm2-secret-code";
+    const vm2Dispatched: Wire[] = [];
+    const vm1 = fakeVm({ providers: [agProvider("authenticated", "2026-12-31T00:00:00.000Z", realModels)] });
+    const vm2 = fakeVm({
+      providers: [agProvider("unauthenticated", "2026-12-31T01:00:00.000Z")],
+      onRequest: (tag, payload, ctrl) => {
+        if (tag === "orchestration.dispatchCommand") {
+          vm2Dispatched.push(payload);
+          return { sequence: 12 };
+        }
+        if (tag === "provider.auth.start") {
+          const state = { instanceId: "antigravity", phase: "waiting", flowId: "flow-vm2", authorizationUrl: authUrl, expiresAt: null, message: null };
+          queueMicrotask(() => ctrl.emitAuth(state));
+          return state;
+        }
+        if (tag === "provider.auth.respond") {
+          setTimeout(() => {
+            ctrl.setProviders([agProvider("authenticated", "2026-12-31T01:05:00.000Z", realModels)]);
+            ctrl.emitAuth({ instanceId: "antigravity", phase: "succeeded", flowId: "flow-vm2", authorizationUrl: null, expiresAt: null, message: "Signed in" });
+          }, 15);
+          return { instanceId: "antigravity", phase: "verifying", flowId: "flow-vm2", authorizationUrl: null, expiresAt: null, message: "Verifying" };
+        }
+      },
+    });
+    const h = setupHarness({
+      vm1: { backend: vm1.backend, providers: [agProvider("authenticated", "2026-12-31T00:00:00.000Z", realModels)] },
+      vm2: { backend: vm2.backend, providers: [agProvider("unauthenticated", "2026-12-31T01:00:00.000Z")] },
+    });
+    h.store.setThreadVm("t-vm1", "vm1");
+    h.store.setThreadVm("t-vm2", "vm2");
+    const c1 = h.makeClient("device-1");
+
+    const cfg = okValue(await c1.call("server.getConfig", {}));
+    const ag = (cfg.providers as Wire[]).find((p) => p.instanceId === "antigravity")!;
+    expect(ag.auth).toMatchObject({ status: "authenticated" });
+    expect(ag.models).toEqual(realModels);
+    expect(JSON.stringify(ag.models)).not.toContain(ANTIGRAVITY_PLACEHOLDER_SLUG);
+
+    await c1.call(
+      "orchestration.dispatchCommand",
+      validMessage({
+        commandId: "cmd-vm2-explicit",
+        threadId: "t-vm2",
+        modelSelection: { instanceId: "antigravity", provider: "antigravity", model: "gemini-4-carbon", options: { reasoningEffort: "high" } },
+        text: "run explicit model on vm2",
+        attachments: [{ id: "att-2", type: "file", name: "data.json", mimeType: "application/json", sizeBytes: 12 }],
+      }),
+    );
+    expect(vm2Dispatched).toHaveLength(0);
+
+    const proj1 = okValue(await c1.call("orchestration.getThreadProjection", { threadId: "t-vm1" })) as unknown as Projection;
+    const proj2 = okValue(await c1.call("orchestration.getThreadProjection", { threadId: "t-vm2" })) as unknown as Projection;
+    expect(proj1.turnItems).toEqual([]);
+    expect(proj2.turnItems).toHaveLength(1);
+    const providerThreadId = String(proj2.turnItems![0]!.providerThreadId);
+
+    const token = h.clients.exchange(h.clients.createLink("device", false).token)!;
+    const httpRes = await h.gateway.fetch(
+      new Request("http://bridge/api/orchestration/threads/t-vm2", { headers: { authorization: `Bearer ${token}` } }),
+      () => null,
+      () => null,
+    );
+    const httpBody = (await httpRes!.json()) as { projection: Projection };
+    expect(httpBody.projection.turnItems).toHaveLength(1);
+
+    await c1.call(
+      "orchestration.dispatchCommand",
+      validMessage({ commandId: "cmd-vm1-1", threadId: "t-vm1", modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" }, text: "run on vm1" }),
+    );
+    expect(vm1.requests.some((r) => r.tag === "orchestration.dispatchCommand")).toBe(true);
+
+    const startRes = okValue(await c1.call("provider.mcpSignIn.start", { threadId: "t-vm2", providerThreadId, server: ANTIGRAVITY_SERVER }));
+    expect(startRes.authorizationUrl).toBe(authUrl);
+    await c1.call("provider.mcpSignIn.complete", { threadId: "t-vm2", providerThreadId, server: ANTIGRAVITY_SERVER, callbackUrl });
+    await Bun.sleep(25);
+
+    expect(vm2Dispatched).toHaveLength(1);
+    expect(vm2Dispatched[0]).toMatchObject({
+      type: "message.dispatch",
+      commandId: "cmd-vm2-explicit",
+      threadId: "t-vm2",
+      modelSelection: { instanceId: "antigravity", provider: "antigravity", model: "gemini-4-carbon", options: { reasoningEffort: "high" } },
+      attachments: [{ id: "att-2", type: "file", name: "data.json", mimeType: "application/json", sizeBytes: 12 }],
+    });
+    expect(JSON.stringify(h.recorded)).not.toContain("vm2-secret-code");
+    expect(h.leases()).toBe(0);
+    h.close();
+  });
+
+  test("wake replay normalizes placeholder, does not dispatch held Antigravity prompt early, and rejects stale, unauthorized, or reconnected callbacks", async () => {
+    const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=good-state";
+    const dispatched: Wire[] = [];
+    const vm1 = fakeVm({
+      providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")],
+      onRequest: (tag, payload, ctrl) => {
+        if (tag === "orchestration.dispatchCommand") {
+          dispatched.push(payload);
+          return { sequence: 3 };
+        }
+        if (tag === "provider.auth.start") {
+          const state = { instanceId: "antigravity", phase: "waiting", flowId: "flow-sec-1", authorizationUrl: authUrl, expiresAt: null, message: null };
+          queueMicrotask(() => ctrl.emitAuth(state));
+          return state;
+        }
+      },
+    });
+    const h = setupHarness({ vm1: { backend: undefined, state: "sleeping", providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")] } });
+    h.store.setThreadVm("t-sleep", "vm1");
+    const c1 = h.makeClient("device-1");
+    const limited = h.makeClient("device-limited", { level: "view", projects: null });
+    const c2 = h.makeClient("device-2");
+
+    await c1.call(
+      "orchestration.dispatchCommand",
+      validMessage({ commandId: "cmd-sleep-1", threadId: "t-sleep", modelSelection: { instanceId: "antigravity", model: ANTIGRAVITY_PLACEHOLDER_SLUG }, text: "wake up" }),
+    );
+    expect((h.store.heldCommands("vm1")[0]!.payload.modelSelection as Wire).model).toBe(ANTIGRAVITY_NATIVE_DEFAULT);
+
+    h.backends.vm1 = vm1.backend;
+    h.store.updateVm("vm1", { state: "ready" });
+    await h.hub.replayHeld("vm1");
+    expect(dispatched).toHaveLength(0);
+
+    const pending = h.hub.antigravity.pendingForThread("t-sleep", "vm1")!;
+    expect(pending).toBeDefined();
+
+    const denied = await limited.call("provider.mcpSignIn.start", {
+      threadId: "t-sleep",
+      providerThreadId: pending.providerThreadId,
+      server: ANTIGRAVITY_SERVER,
+    });
+    expect(errOf(denied)).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+
+    const started = okValue(
+      await c1.call("provider.mcpSignIn.start", { threadId: "t-sleep", providerThreadId: pending.providerThreadId, server: ANTIGRAVITY_SERVER }),
+    );
+    expect(started.authorizationUrl).toBe(authUrl);
+
+    const stale = await c1.call("provider.mcpSignIn.complete", {
+      threadId: "t-sleep",
+      providerThreadId: pending.providerThreadId,
+      server: ANTIGRAVITY_SERVER,
+      callbackUrl: "https://antigravity.google/oauth-callback?state=wrong-state&code=xyz",
+    });
+    expect(errOf(stale)).toMatchObject({ _tag: "ProviderMcpSignInError", server: ANTIGRAVITY_SERVER });
+
+    const wrongDev = await c2.call("provider.mcpSignIn.complete", {
+      threadId: "t-sleep",
+      providerThreadId: pending.providerThreadId,
+      server: ANTIGRAVITY_SERVER,
+      callbackUrl: "https://antigravity.google/oauth-callback?state=good-state&code=xyz",
+    });
+    expect(errOf(wrongDev)).toMatchObject({ _tag: "ProviderMcpSignInError", server: ANTIGRAVITY_SERVER });
+
+    const vm1Reconnected = fakeVm({ providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")] });
+    h.backends.vm1 = vm1Reconnected.backend;
+    const afterReconnect = await c1.call("provider.mcpSignIn.complete", {
+      threadId: "t-sleep",
+      providerThreadId: pending.providerThreadId,
+      server: ANTIGRAVITY_SERVER,
+      callbackUrl: "https://antigravity.google/oauth-callback?state=good-state&code=xyz",
+    });
+    expect(errOf(afterReconnect)).toMatchObject({ _tag: "ProviderMcpSignInError", server: ANTIGRAVITY_SERVER });
+    expect(h.leases()).toBe(0);
+    h.close();
+  });
+
+  test("concurrent sign-in attempts share one auth operation, active Antigravity turns block sign-in, and ordinary MCP sign-ins pass through untouched", async () => {
+    const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=shared-state";
+    let authStarts = 0;
+    const vm1 = fakeVm({
+      providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")],
+      onRequest: (tag, payload, ctrl) => {
+        if (tag === "provider.auth.start") {
+          authStarts++;
+          const state = { instanceId: "antigravity", phase: "waiting", flowId: "flow-shared", authorizationUrl: authUrl, expiresAt: null, message: null };
+          setTimeout(() => ctrl.emitAuth(state), 10);
+          return { instanceId: "antigravity", phase: "starting", flowId: "flow-shared", authorizationUrl: null, expiresAt: null, message: null };
+        }
+        if (tag === "provider.mcpSignIn.start") {
+          return { authorizationUrl: "https://linear.app/oauth?state=linear-state", signedInAt: null };
+        }
+      },
+    });
+    const h = setupHarness({ vm1: { backend: vm1.backend, providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")] } });
+    h.store.setThreadVm("t1", "vm1");
+    h.store.setThreadVm("t2", "vm1");
+    const c1 = h.makeClient("device-1");
+
+    const p1 = h.hub.antigravity.ensurePendingThread("t1", "vm1", "antigravity");
+    const p2 = h.hub.antigravity.ensurePendingThread("t2", "vm1", "antigravity");
+
+    const [r1, r2] = await Promise.all([
+      c1.call("provider.mcpSignIn.start", { threadId: "t1", providerThreadId: p1.providerThreadId, server: ANTIGRAVITY_SERVER }),
+      c1.call("provider.mcpSignIn.start", { threadId: "t2", providerThreadId: p2.providerThreadId, server: ANTIGRAVITY_SERVER }),
+    ]);
+    expect(okValue(r1)).toEqual({ authorizationUrl: authUrl, signedInAt: null });
+    expect(okValue(r2)).toEqual({ authorizationUrl: authUrl, signedInAt: null });
+    expect(authStarts).toBe(1);
+
+    const mcpStart = okValue(
+      await c1.call("provider.mcpSignIn.start", { threadId: "t1", providerThreadId: "native-provider-thread-1", server: "linear" }),
+    );
+    expect(mcpStart.authorizationUrl).toBe("https://linear.app/oauth?state=linear-state");
+    expect(vm1.requests.some((r) => r.tag === "provider.mcpSignIn.start" && r.payload.server === "linear")).toBe(true);
+
+    const h2 = setupHarness({ vm1: { backend: vm1.backend, providers: [agProvider("unauthenticated", "2026-12-31T00:00:00.000Z")] } });
+    h2.store.setThreadVm("t-wait", "vm1");
+    h2.store.saveSnapshot("vm1", "shell", {
+      threads: [{ id: "t-busy", providerInstanceId: "antigravity", activeRunId: "run-1" }],
+      archivedThreads: [],
+    });
+    const hubBusy = new Hub(h2.store, new Settings(h2.store.db), h2.fleet, { record: () => {}, refused: () => {} } as unknown as Traffic, unmeasured);
+    const rpcBusy = new Rpc(hubBusy, { requireReady: () => {} } as never, {} as never, { record: () => {}, refused: () => {} } as unknown as Traffic, () => false);
+    const busyPending = hubBusy.antigravity.ensurePendingThread("t-wait", "vm1", "antigravity");
+    const frames: Wire[] = [];
+    const client: RpcClient = { clientId: "d1", cancels: new Map(), send: (f) => frames.push(f), open: () => true };
+    await rpcBusy.handle(client, {
+      _tag: "Request",
+      id: 1,
+      tag: "provider.mcpSignIn.start",
+      payload: { threadId: "t-wait", providerThreadId: busyPending.providerThreadId, server: ANTIGRAVITY_SERVER },
+    });
+    const busyExit = frames.find((f) => f._tag === "Exit")!.exit as Wire;
+    expect(errOf(busyExit)).toMatchObject({ _tag: "ProviderMcpSignInError", server: ANTIGRAVITY_SERVER });
+    hubBusy.close();
+    h2.close();
+    h.close();
+  });
+});

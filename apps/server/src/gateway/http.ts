@@ -800,6 +800,9 @@ export class T3Gateway {
     if (upstream.ok && !view && !value.hasMoreHistory && value.projection) this.hub.cacheProjection(threadId, vmId, value.projection);
     // A snapshot the client loads, then resumes its stream from (see `Hub.sawLive`).
     if (upstream.ok && (!view || view === "bounded")) this.hub.sawLive(clientId, vmId, threadId, value.snapshotSequence);
+    if (upstream.ok && view !== "transcript" && value.projection) {
+      value.projection = this.hub.antigravity.overlayProjection(threadId, vmId, value.projection as Projection);
+    }
     return json(this.hub.out(value, vmId), upstream.status);
   }
 

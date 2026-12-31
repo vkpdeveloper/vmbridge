@@ -242,7 +242,7 @@ export interface Turn {
 }
 
 /** JSON caches of what each VM's T3 server last reported, kept so sleeping VMs still render. */
-type SnapshotKind = "shell" | "config" | "scheduled_tasks" | "opencode_due" | "unfinished_checkpoint" | "agent_wakes";
+type SnapshotKind = "shell" | "config" | "scheduled_tasks" | "opencode_due" | "unfinished_checkpoint" | "agent_wakes" | "antigravity_pending";
 
 /** Under Durable Object SQL's 2 MB value limit: a UTF-16 unit takes at most 3 bytes of UTF-8, and sealing adds a third. */
 const projectionPartChars = 480_000;

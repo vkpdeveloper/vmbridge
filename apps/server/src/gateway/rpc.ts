@@ -6,6 +6,7 @@ import { ThreadHandoffs } from "./handoff.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import { PeerLinks, type PeerRoutes } from "./peer-links.ts";
 import { McpGateway } from "./mcp-gateway.ts";
+import { normalizeAntigravityPayload } from "./antigravity.ts";
 import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
@@ -1017,6 +1018,9 @@ export class Rpc {
     // Where the client holds the thread up to, as the VM sent it: the VM sends only what came after, rather than the
     // whole thread. Unset while the client holds the saved copy, which the VM's sequence does not describe.
     let after = this.hub.resumable(clientId, vmId, threadId, call.payload.afterSequence);
+    let lastRawProjection: Projection | undefined;
+    let lastSnapshotSequence: number | undefined;
+    let overlayGeneration = 0;
     const attach = () => {
       const backend = this.hub.fleet.backend(vmId);
       if (!backend || closed) return;
@@ -1030,15 +1034,33 @@ export class Rpc {
       end = backend.request(call.tag, input, (frame) => {
         // The VM going to sleep ends the native stream; keep the client's stream open on the cache.
         if (frame._tag === "Exit" && this.hub.store.vm(vmId)?.state !== "ready") return;
-        for (const item of (frame.values ?? []) as Wire[]) {
-          if (item.kind === "snapshot" && whole) this.hub.cacheProjection(threadId, vmId, item.projection);
-          else if (item.kind === "event" && call.client.access?.level !== "view") this.hub.refreshProjectionSoon(vmId, threadId);
-          const sequence = item.kind === "snapshot" ? item.snapshotSequence : item.kind === "event" ? item.sequence : undefined;
-          if (typeof sequence !== "number") continue;
-          after = Math.max(after ?? sequence, sequence);
-          this.hub.sawLive(clientId, vmId, threadId, sequence);
+        let outgoingFrame: Wire = frame;
+        if (frame._tag === "Chunk" && Array.isArray(frame.values)) {
+          let overlaid = false;
+          const values = (frame.values as Wire[]).map((item) => {
+            overlayGeneration++;
+            const sequence = item.kind === "snapshot" ? item.snapshotSequence : item.kind === "event" ? item.sequence : undefined;
+            if (typeof sequence === "number") {
+              after = Math.max(after ?? sequence, sequence);
+              this.hub.sawLive(clientId, vmId, threadId, sequence);
+            }
+            if (item.kind === "snapshot" && item.projection) {
+              if (whole) this.hub.cacheProjection(threadId, vmId, item.projection);
+              lastRawProjection = item.projection as Projection;
+              if (typeof item.snapshotSequence === "number") lastSnapshotSequence = item.snapshotSequence;
+              const projected = this.hub.antigravity.overlayProjection(threadId, vmId, item.projection as Projection);
+              if (projected !== item.projection) {
+                overlaid = true;
+                return { ...item, projection: projected };
+              }
+            } else if (item.kind === "event" && call.client.access?.level !== "view") {
+              this.hub.refreshProjectionSoon(vmId, threadId);
+            }
+            return item;
+          });
+          if (overlaid) outgoingFrame = { ...frame, values };
         }
-        call.client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
+        call.client.send({ ...(this.hub.out(outgoingFrame, vmId) as Wire), requestId: call.id });
       });
     };
     const sleepingSnapshot = () => {
@@ -1051,11 +1073,47 @@ export class Rpc {
     };
     const onAwake = (id: string) => id === vmId && attach();
     const onWake = (id: string) => id === vmId && !this.hub.fleet.backend(vmId) && sleepingSnapshot();
+    const stopOverlay = this.hub.antigravity.onOverlay((id) => {
+      if (id !== threadId || closed || !call.client.open()) return;
+      const backend = this.hub.fleet.backend(vmId);
+      if (!backend) {
+        sleepingSnapshot();
+        return;
+      }
+      const gen = ++overlayGeneration;
+      const sendSnapshot = (raw: Projection, seq: number) => {
+        if (closed || !call.client.open() || gen !== overlayGeneration) return;
+        if (after !== undefined && seq < after) return;
+        const projection = this.hub.antigravity.overlayProjection(threadId, vmId, raw);
+        this.chunk(call, { kind: "snapshot", snapshotSequence: seq, projection: this.hub.out(projection, vmId) });
+      };
+      if (typeof backend.json === "function") {
+        const suffix = call.payload.acceptBoundedSnapshot === true ? "/bounded" : "";
+        void backend
+          .json<{ projection?: Projection; snapshotSequence?: number }>(`/api/orchestration/threads/${encodeURIComponent(threadId)}${suffix}`)
+          .then((fresh) => {
+            if (gen !== overlayGeneration) return;
+            if (fresh?.projection) {
+              lastRawProjection = fresh.projection;
+              if (typeof fresh.snapshotSequence === "number") lastSnapshotSequence = fresh.snapshotSequence;
+              sendSnapshot(fresh.projection, lastSnapshotSequence ?? after ?? this.hub.shellSequence(vmId));
+            } else if (lastRawProjection) {
+              sendSnapshot(lastRawProjection, lastSnapshotSequence ?? after ?? this.hub.shellSequence(vmId));
+            }
+          })
+          .catch(() => {
+            if (lastRawProjection) sendSnapshot(lastRawProjection, lastSnapshotSequence ?? after ?? this.hub.shellSequence(vmId));
+          });
+      } else if (lastRawProjection) {
+        sendSnapshot(lastRawProjection, lastSnapshotSequence ?? after ?? this.hub.shellSequence(vmId));
+      }
+    });
     this.hub.on("awake", onAwake);
     this.hub.on("wake", onWake);
     const cancel = () => {
       closed = true;
       end?.();
+      stopOverlay();
       this.hub.off("awake", onAwake);
       this.hub.off("wake", onWake);
     };
@@ -1838,6 +1896,7 @@ export class Rpc {
    * Any other project is its VM's own.
    */
   private async mutateProject(call: Call) {
+    call.payload = normalizeAntigravityPayload(call.payload);
     const { payload } = call;
     const project = this.hub.store.project(str(payload.projectId) ?? "");
     try {
@@ -1853,6 +1912,7 @@ export class Rpc {
 
   /** Routes a request to its VM, waking the VM only for requests that change something. */
   private async forward(call: Call) {
+    call.payload = normalizeAntigravityPayload(call.payload);
     const { tag, payload, client } = call;
     const scheduled = scheduleMutations.has(tag) || webhookLog.has(tag);
     if (
@@ -1952,8 +2012,8 @@ export class Rpc {
       }
       // The composer's @ file search: a message to this VM is likely next.
       if (tag === "projects.searchEntries" && client.access?.level !== "view") this.hub.prewake(vmId, "@ file search");
-      const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection(String(payload.threadId), vmId) : null;
-      if (cached) return this.reply(call, this.hub.out(cached, vmId));
+      const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection<Projection>(String(payload.threadId), vmId) : null;
+      if (cached) return this.reply(call, this.hub.out(this.hub.antigravity.overlayProjection(String(payload.threadId), vmId, cached), vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
       check();
       if (found) return this.reply(call, found);
@@ -1977,6 +2037,7 @@ export class Rpc {
       if (refused) throw new Error(refused);
       progress("Preparing the workspace");
       let outgoing = routed.payload;
+      let heldInitialMessage: { instanceId: string; commandId: string; threadId: string; messageCommand: Wire } | undefined;
       if (mutating) {
         await this.hub.fetchBase(vmId, tag, payload);
         check();
@@ -1984,14 +2045,121 @@ export class Rpc {
         check();
         await this.hub.afterHeld(vmId, payload, signal);
         check();
+        if (tag === "orchestration.launchThread" && outgoing.initialMessage !== undefined) {
+          const agInstance = this.hub.antigravity.targetInstance(outgoing, vmId);
+          if (agInstance) {
+            const auth = await this.hub.antigravity.verifyVmAuth(vmId, backend, agInstance, signal);
+            check();
+            if (auth === "signed-out") {
+              const { initialMessage, ...withoutMessage } = outgoing;
+              const launchCommandId = str(payload.commandId) ?? crypto.randomUUID();
+              const msgCommandId = `${launchCommandId}:initial-message`;
+              const threadId = str(withoutMessage.threadId) ?? crypto.randomUUID();
+              withoutMessage.threadId = threadId;
+              const init = initialMessage as Wire;
+              const messageCommand: Wire = {
+                type: "message.dispatch",
+                commandId: msgCommandId,
+                threadId,
+                messageId: str(init.messageId) ?? crypto.randomUUID(),
+                text: typeof init.text === "string" ? init.text : "",
+                attachments: Array.isArray(init.attachments) ? init.attachments : [],
+                ...(init.context !== undefined ? { context: init.context } : {}),
+                modelSelection: outgoing.modelSelection,
+                createdBy: str(outgoing.createdBy) ?? "user",
+                creationSource: str(outgoing.creationSource) ?? "web",
+                dispatchMode: { type: "start_immediately" },
+              };
+              outgoing = withoutMessage;
+              heldInitialMessage = { instanceId: agInstance, commandId: msgCommandId, threadId, messageCommand };
+            }
+          }
+        } else if (tag === "orchestration.dispatchCommand" && outgoing.type === "message.dispatch") {
+          const threadId = str(outgoing.threadId);
+          // If an earlier prompt for this thread is waiting for Antigravity sign-in, queue later messages behind it in order.
+          if (threadId && this.hub.antigravity.pendingForThread(threadId, vmId)) {
+            routed.claim?.();
+            detach();
+            const sequence = this.hub.holdCommand(outgoing, "antigravity", true);
+            release();
+            return this.reply(call, { sequence });
+          }
+          const agInstance = this.hub.antigravity.targetInstance(outgoing, vmId);
+          if (agInstance) {
+            const auth = await this.hub.antigravity.verifyVmAuth(vmId, backend, agInstance, signal);
+            check();
+            if (auth === "signed-out") {
+              routed.claim?.();
+              detach();
+              const sequence = this.hub.holdCommand(outgoing, "antigravity", true);
+              if (threadId) this.hub.antigravity.ensurePendingThread(threadId, vmId, agInstance, str(outgoing.commandId));
+              release();
+              return this.reply(call, { sequence });
+            }
+          }
+        }
       }
       routed.claim?.();
+      // Persist the held initial message and pending card BEFORE dispatching the stripped launchThread so a
+      // client disconnect or bridge restart mid-launch never loses the first prompt. Dropped below if launch fails or already ran.
+      if (heldInitialMessage) {
+        this.hub.store.setThreadVm(heldInitialMessage.threadId, vmId);
+        this.hub.holdCommand(heldInitialMessage.messageCommand, "antigravity", true);
+        this.hub.antigravity.ensurePendingThread(
+          heldInitialMessage.threadId,
+          vmId,
+          heldInitialMessage.instanceId,
+          heldInitialMessage.commandId,
+        );
+      }
       detach();
       const started = performance.now();
       stop = backend.request(tag, outgoing, (frame) => {
+        if (frame._tag === "Exit" && heldInitialMessage) {
+          const exit = frame.exit as Wire | undefined;
+          const value = (exit?._tag === "Success" ? (exit.value ?? {}) : {}) as Wire;
+          const proj = value.projection as Wire | undefined;
+          const alreadyAccepted =
+            value.resumed === true &&
+            ((Array.isArray(proj?.runs) && proj.runs.length > 0) ||
+              (Array.isArray(proj?.messages) && proj.messages.length > 0) ||
+              (Array.isArray(proj?.turnItems) && proj.turnItems.length > 0));
+          if (exit?._tag !== "Success" || alreadyAccepted) {
+            // Launch failed, or a prior launch attempt had already accepted the first turn before auth expired.
+            this.hub.store.dropHeldCommand(heldInitialMessage.commandId);
+            this.hub.antigravity.clearPendingForThread(heldInitialMessage.threadId);
+          } else {
+            const threadId = str(value.threadId) ?? heldInitialMessage.threadId;
+            if (threadId !== heldInitialMessage.threadId) {
+              this.hub.store.dropHeldCommand(heldInitialMessage.commandId);
+              this.hub.antigravity.clearPendingForThread(heldInitialMessage.threadId);
+              this.hub.store.setThreadVm(threadId, vmId);
+              this.hub.holdCommand({ ...heldInitialMessage.messageCommand, threadId }, "antigravity", true);
+              this.hub.antigravity.ensurePendingThread(threadId, vmId, heldInitialMessage.instanceId, heldInitialMessage.commandId);
+            }
+          }
+        }
         if (done) return;
         const allowed = canRead();
-        if (allowed) client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
+        let outgoingFrame: Frame = frame;
+        if (frame._tag === "Exit") {
+          const exit = frame.exit as Wire | undefined;
+          if (exit?._tag === "Success" && heldInitialMessage) {
+            const value = (exit.value ?? {}) as Wire;
+            const threadId = str(value.threadId) ?? heldInitialMessage.threadId;
+            if (value.projection) {
+              const overlaid = this.hub.antigravity.overlayProjection(threadId, vmId, value.projection as Projection);
+              outgoingFrame = { ...frame, exit: { ...exit, value: { ...value, projection: overlaid } } };
+            }
+          } else if (exit?._tag === "Success" && tag === "orchestration.getThreadProjection" && exit.value) {
+            const threadId = str(payload.threadId);
+            if (threadId) {
+              const overlaid = this.hub.antigravity.overlayProjection(threadId, vmId, exit.value as Projection);
+              if (overlaid !== exit.value) outgoingFrame = { ...frame, exit: { ...exit, value: overlaid } };
+            }
+          }
+        }
+        if (allowed) client.send({ ...(this.hub.out(outgoingFrame, vmId) as Wire), requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
         release();

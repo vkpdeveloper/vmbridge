@@ -27,7 +27,7 @@ export const listenHost = `"$([ -e ${root}/${claimFile} ] && echo 127.0.0.1 || e
  * PATH on every VM, for its env file. `~/.local/bin` is where installers put tools without root, and most add it only to
  * shells' own files, which T3 and its agents never read. Last, so nothing there hides a tool the VM has.
  */
-export const vmPath = `${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH:$HOME/.local/bin`;
+export const vmPath = `${root}/node/bin:${root}/npm/bin:${root}/gh/bin:${root}/antigravity/bin:$PATH:$HOME/.local/bin`;
 
 /** `value` as one word for any POSIX shell, whatever it holds. A shell word cannot hold a NUL byte. */
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
@@ -528,6 +528,36 @@ const agentPackage = (name: keyof typeof agents.dependencies) => `${name}@${agen
 const npmCache = `${root}/npm-cache`;
 
 /**
+ * Installs the official unmodified Antigravity CLI on supported Linux VMs (x86_64 / arm64, glibc or musl),
+ * validating the download host and SHA-512 checksum from Google's official manifest. Optional and bounded.
+ */
+const installAntigravityFn = `install_antigravity() {
+  local agyarch agymusl agytarget agymanifest agyurl agysha agyfile
+  [ "$(uname -s)" = Linux ] || return 0
+  case "$(uname -m)" in x86_64) agyarch=amd64 ;; aarch64|arm64) agyarch=arm64 ;; *) return 0 ;; esac
+  agymusl=
+  if [ "$agyarch" = arm64 ] && [ -e /lib/libc.musl-aarch64.so.1 ]; then agymusl=_musl
+  elif [ "$agyarch" = amd64 ] && [ -e /lib/libc.musl-x86_64.so.1 ]; then agymusl=_musl; fi
+  agytarget="linux_\${agyarch}\${agymusl}"
+  agymanifest="$(if command -v curl >/dev/null; then curl -fsSL --connect-timeout 10 --max-time 30 "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/\${agytarget}.json"; else timeout 30 wget -qO- "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/\${agytarget}.json"; fi)" || return 1
+  agyurl="$(printf '%s' "$agymanifest" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)"
+  agysha="$(printf '%s' "$agymanifest" | sed -n 's/.*"sha512"[[:space:]]*:[[:space:]]*"\\([0-9a-fA-F]\\{128\\}\\)".*/\\1/p' | head -n 1 | tr 'A-F' 'a-f')"
+  case "$agyurl" in https://storage.googleapis.com/antigravity-public/antigravity-cli/*.tar.gz) ;; *) return 1 ;; esac
+  [ -n "$agysha" ] || return 1
+  agynew="$(mktemp -d "${root}/antigravity.XXXXXX")" || return 1
+  agyfile="$agynew/antigravity.tar.gz"
+  { if command -v curl >/dev/null; then curl -fsSL --connect-timeout 10 --speed-limit 50000 --speed-time 15 --max-time 120 -o "$agyfile" "$agyurl"; else timeout 120 wget -q -T 15 -t 1 -O "$agyfile" "$agyurl"; fi; } &&
+    printf '%s  %s\\n' "$agysha" "$agyfile" | sha512sum -c - >/dev/null &&
+    mkdir -p "$agynew/bin" &&
+    tar -xzf "$agyfile" -C "$agynew/bin" &&
+    rm -f "$agyfile" &&
+    [ -x "$agynew/bin/antigravity" ] &&
+    ln -sf antigravity "$agynew/bin/agy" &&
+    rm -rf "${root}/antigravity" &&
+    mv "$agynew" "${root}/antigravity"
+}`;
+
+/**
  * Idempotent: installs Node when missing, the exact `t3` version, the agent CLIs, gh, and Git access. Connecting skips
  * it while the VM's stamp matches, so changing this text makes every VM run it once more.
  */
@@ -559,6 +589,13 @@ if ! "$root/gh/bin/gh" --version 2>/dev/null | grep -Fq "version $ghversion "; t
   gh_pid=$!
 fi
 mkdir -p "$root/gh-config"
+
+# The official unmodified Antigravity CLI, for T3's built-in Antigravity driver. Optional: setup goes on without it.
+${installAntigravityFn}
+if ! command -v agy >/dev/null 2>&1 && ! command -v antigravity >/dev/null 2>&1; then
+  { install_antigravity || { rm -rf "\${agynew:-}"; echo "Could not install the Antigravity CLI. Setup goes on without it." >&2; }; } &
+  agy_pid=$!
+fi
 
 # t3 needs Node 20.11 or later (import.meta.dirname). E2B's base image has 20.9.
 node_ok() {
@@ -624,6 +661,7 @@ mkdir -p "$root/codex" "$root/claude"
 rm -rf ${npmCache}
 wait "$t3_pid"
 [ -z "\${gh_pid:-}" ] || wait "$gh_pid"
+[ -z "\${agy_pid:-}" ] || wait "$agy_pid"
 
 # Appended, as \`git config\` replaces the file, which fails where it is a mount of its own (CodeSandbox).
 git config --global --get-all include.path | grep -Fxq "$root/gitconfig" || printf '\\n[include]\\n\\tpath = %s\\n' "$root/gitconfig" >> "\${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}"
@@ -779,6 +817,32 @@ const t3Report = [
 
 /** T3's settings file, which it reloads whenever the file changes. */
 const t3SettingsPath = `${t3DataDir}/userdata/settings.json`;
+
+/**
+ * Switches on T3's built-in Antigravity instance (oauth-personal), which T3 ships switched off. Leaves the file alone
+ * when it already says whether Antigravity is on, so a user who switched it off on the VM keeps it off, and when it is
+ * not a settings object.
+ */
+const enableAntigravityScript = `const fs = require("fs");
+const path = process.argv[1];
+let settings = {};
+try {
+  settings = JSON.parse(fs.readFileSync(path, "utf8"));
+} catch (error) {
+  if (error.code !== "ENOENT") process.exit(0);
+}
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+if (!isObject(settings)) process.exit(0);
+const instances = settings.providerInstances ?? {};
+if (!isObject(instances)) process.exit(0);
+const antigravity = instances.antigravity;
+if (antigravity !== undefined && !isObject(antigravity)) process.exit(0);
+if (typeof antigravity?.enabled === "boolean" || typeof antigravity?.config?.enabled === "boolean") process.exit(0);
+settings.providerInstances = { ...instances, antigravity: { driver: "antigravity", ...antigravity, enabled: true } };
+fs.mkdirSync(require("path").dirname(path), { recursive: true });
+const temp = path + ".vmbridge-" + require("crypto").randomUUID();
+fs.writeFileSync(temp, JSON.stringify(settings, null, 2) + "\\n");
+fs.renameSync(temp, path);`;
 
 /**
  * Switches on T3's OpenCode instance, which T3 ships switched off. Leaves the file alone when it already says whether
@@ -1030,12 +1094,13 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     `unset ${[...providerVars, ...Object.keys(credentials.env ?? {}).filter((name) => !envNameProblem(name))].join(" ")}`,
     toolPath,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
-    `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
+    `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; elif ! command -v agy >/dev/null 2>&1 && ! command -v antigravity >/dev/null 2>&1; then ${installAntigravityFn}; install_antigravity >&2 || rm -rf "\${agynew:-}"; fi`,
     // Outside setup, as it follows the sign-ins rather than the image. Only with a sign-in: without one the CLI is not
     // installed, and T3 would list OpenCode as broken.
     ...(credentials.opencodeApiKey ? [installOpenCode] : []),
     writes(files),
     `. ${root}/env`,
+    `if command -v agy >/dev/null 2>&1 || command -v antigravity >/dev/null 2>&1; then node -e ${quote(enableAntigravityScript)} ${t3SettingsPath}; fi`,
     ...(credentials.opencodeApiKey ? [`node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`] : []),
   ];
   const codexLines: string[] = [];

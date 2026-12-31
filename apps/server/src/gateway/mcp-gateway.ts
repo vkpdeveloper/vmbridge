@@ -131,6 +131,10 @@ export class McpGateway {
 
   async change(call: ToolCall) {
     const { client, payload, tag } = call;
+    if (tag === "provider.mcpSignIn.start" || tag === "provider.mcpSignIn.complete") {
+      const pending = this.hub.antigravity.matchPendingCard(payload);
+      if (pending) return this.hub.antigravity.handleCardSignIn(call, pending);
+    }
     const settings = tag === "server.updateSettings";
     const thread = tag.startsWith("provider.");
     const server = str(payload.server) ?? "";

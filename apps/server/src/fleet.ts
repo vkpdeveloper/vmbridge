@@ -3205,13 +3205,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
     options: PlacementOptions & {
       /** Only these VMs, as when the thread starts from a branch only they have, unless none of them can take it. */
       only?: ReadonlySet<string>;
+      /** Prefer these VMs when placement rules, isolation and capacity allow (e.g. already signed in to Antigravity). */
+      prefer?: ReadonlySet<string>;
       /** The thread's first message, which can ask for a machine. Read here only, never kept. */
       message?: string;
       placed: (vmId: string) => void;
       progress: (detail: string) => void;
     },
   ): Promise<ThreadPlacement> {
-    const { only, message: text, placed, progress, forOpenCode, signal, leaving } = options;
+    const { only, prefer, message: text, placed, progress, forOpenCode, signal, leaving } = options;
     return this.exclusive(`project:${projectId}`, async () => {
       let moved: string | null = null;
       const onMoved = (notice: string) => void (moved = notice);
@@ -3234,7 +3236,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         leaving?.throwIfAborted();
         const project = this.project(projectId);
         const wished = wish && (await this.plan(project, wish).catch(() => null));
-        const choice = this.threadChoice(project, failed, only, forOpenCode, wished);
+        const choice = this.threadChoice(project, failed, only, forOpenCode, wished, prefer);
         if (wish && (!wished || !choice)) {
           wish = null;
           unmet = unmetWish;
@@ -3289,15 +3291,25 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * the repository may not go on now, as once it is kept separate, never do. With `wished`, the thread asked for a machine,
    * and only VMs that are one count, whatever the rule names.
    */
-  private threadChoice(project: ProjectRow, failed: ReadonlySet<string>, only?: ReadonlySet<string>, forOpenCode = false, wished?: Plan | null): (Choice & { thread: boolean }) | null {
+  private threadChoice(
+    project: ProjectRow,
+    failed: ReadonlySet<string>,
+    only?: ReadonlySet<string>,
+    forOpenCode = false,
+    wished?: Plan | null,
+    prefer?: ReadonlySet<string>,
+  ): (Choice & { thread: boolean }) | null {
     const all = project.vms.flatMap(({ vmId }) => {
       const vm = this.store.vm(vmId);
       return vm && vm.state !== "gone" && vm.distrustedAt === null && this.mayHold(project.url, vm) ? [vm] : [];
     });
     const usable = (vms: VmRow[]) => vms.filter((vm) => !failed.has(vm.id));
     const holders = only ? usable(all).filter((vm) => only.has(vm.id)) : [];
-    // A new VM would not have the branch either.
-    if (holders.length) return chosen(choose(holders.map(this.load), false), false);
+    // A new VM would not have the branch either. Prefer an already signed-in holder when capacity allows.
+    if (holders.length) {
+      const preferredHolder = prefer?.size ? roomiest(holders.filter((vm) => this.safe(vm) && prefer.has(vm.id)).map(this.load)) : undefined;
+      return chosen(preferredHolder ? { kind: "use", load: preferredHolder, room: true } : choose(holders.map(this.load), false), false);
+    }
     if (only && project.vms.some(({ vmId }) => only.has(vmId)) && !all.some((vm) => only.has(vm.id))) {
       throw new Error("This branch is only on a VM this repository no longer uses for new threads. Push it there first.");
     }
@@ -3315,7 +3327,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const canCreate = !thread && mayAdd && (wished ? shared : suited).length < maxVmsPerProject;
     const candidates = usable(suited);
     const choices = candidates.length || canCreate || wished ? candidates : usable(shared);
-    const safest = roomiest(choices.filter(this.safe).map(this.load));
+    const safeChoices = choices.filter(this.safe);
+    const preferredSafe = prefer?.size ? roomiest(safeChoices.filter((vm) => prefer.has(vm.id)).map(this.load)) : undefined;
+    const safest = preferredSafe ?? roomiest(safeChoices.map(this.load));
     return chosen(safest ? { kind: "use", load: safest, room: true } : choose(choices.map(this.load), canCreate), thread);
   }
 
