@@ -29,6 +29,9 @@ const BARE_CODE_RE = /^[\w./~-]{1,2048}$/;
 /** `unverified`: the VM did not answer the check, so nothing is known yet and it is worth asking again. */
 export type AntigravityAuthStatus = "signed-in" | "signed-out" | "unavailable" | "error" | "unverified";
 
+/** Whether a message stays held and its thread shows the sign-in card, which asks again when the VM did not answer. */
+export const holdsForSignIn = (auth: AntigravityAuthStatus) => auth === "signed-out" || auth === "unverified";
+
 export interface PendingThreadSignIn {
   readonly requestId: string;
   readonly noticeId: string;
@@ -623,10 +626,6 @@ export class AntigravityAuthManager {
         }
         return reply(call, { authorizationUrl: null, signedInAt: new Date().toISOString() });
       }
-      if (op.authorizationUrl) {
-        return reply(call, { authorizationUrl: op.authorizationUrl, signedInAt: null });
-      }
-
       const outcome = await this.waitForAuthorizationUrl(op, controller.signal);
       if (controller.signal.aborted || !client.open()) return;
       if (outcome.kind === "url") return reply(call, { authorizationUrl: outcome.url, signedInAt: null });
@@ -872,19 +871,20 @@ export class AntigravityAuthManager {
     signal: AbortSignal,
   ): Promise<{ kind: "url"; url: string } | { kind: "succeeded" } | { kind: "failed"; detail: string }> {
     if (op.phase === "succeeded") return Promise.resolve({ kind: "succeeded" });
-    if (op.authorizationUrl) return Promise.resolve({ kind: "url", url: op.authorizationUrl });
+    // Before the link: a sign-in that already ended still has the one it started with, which no longer works.
     if (op.done || op.phase === "failed" || op.phase === "cancelled") {
       return Promise.resolve({ kind: "failed", detail: op.message ?? "Antigravity sign-in did not produce a sign-in link." });
     }
+    if (op.authorizationUrl) return Promise.resolve({ kind: "url", url: op.authorizationUrl });
     return new Promise((resolve) => {
       const waiter: AuthWaiter = {
         onState: () => {
           if (op.phase === "succeeded") {
             done({ kind: "succeeded" });
-          } else if (op.authorizationUrl) {
-            done({ kind: "url", url: op.authorizationUrl });
           } else if (op.phase === "failed" || op.phase === "cancelled") {
             done({ kind: "failed", detail: op.message ?? "Antigravity sign-in failed." });
+          } else if (op.authorizationUrl) {
+            done({ kind: "url", url: op.authorizationUrl });
           }
         },
         onError: (detail) => done({ kind: "failed", detail }),

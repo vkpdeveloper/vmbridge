@@ -1030,8 +1030,8 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
     }
 
     /** `oneVm` with a repository, so threads can be launched on it. */
-    function launching(answer: (tag: string, payload: Wire) => unknown) {
-      const h = oneVm(signedOut, answer);
+    function launching(answer: (tag: string, payload: Wire) => unknown, reported = signedOut) {
+      const h = oneVm(reported, answer);
       h.store.insertProject({ id: "p1", url: "https://github.com/acme/repo.git", title: "Repo", branch: "main", createdAt: 1 });
       h.store.addProjectVm("p1", "vm1");
       h.store.setCheckout("p1", "vm1", "/workspace/repo");
@@ -1107,6 +1107,28 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
       expect(okValue(await start()).signedInAt).toBeString();
       await Bun.sleep(10);
       expect(h.sent).toEqual(["ag-1"]);
+      h.close();
+    });
+
+    test("a message or launch is held too when the VM does not answer the check, and goes out once it does", async () => {
+      let up = false;
+      const h = launching((tag) => {
+        if (tag !== "server.refreshProviders") return undefined;
+        if (!up) throw new Error("timed out");
+        return { providers: [signedIn] };
+      }, unknown);
+      h.store.setThreadVm("t-ag", "vm1");
+      await h.device.call("orchestration.dispatchCommand", validMessage({ commandId: "ag-1", threadId: "t-ag", modelSelection: onAntigravity }));
+      expect((await h.launch())._tag).toBe("Success");
+      await Bun.sleep(10);
+      expect(h.sent).toEqual([]);
+      expect(h.vm.requests.find((r) => r.tag === "orchestration.launchThread")!.payload.initialMessage).toBeUndefined();
+      for (const threadId of ["t-ag", "t-new"]) expect(h.hub.antigravity.pendingForThread(threadId, "vm1")).toBeDefined();
+
+      up = true;
+      await h.hub.replayHeld("vm1");
+      await Bun.sleep(10);
+      expect(h.sent).toEqual(["ag-1", "launch-1:initial-message"]);
       h.close();
     });
 
@@ -1211,6 +1233,27 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
       await Bun.sleep(400);
       expect(cards()).toEqual([1, 0]);
       expect(copies).toEqual([]);
+
+      // One the VM sent before that copy would take the thread back.
+      h.vm.emitThread({ kind: "snapshot", snapshotSequence: 5, projection: baseProjection("t-ag") });
+      expect(cards()).toEqual([1, 0]);
+      h.vm.emitThread({ kind: "snapshot", snapshotSequence: 7, projection: baseProjection("t-ag") });
+      expect(cards()).toEqual([1, 0, 0]);
+      h.close();
+    });
+
+    test("a sign-in that fails as it starts gives no link", async () => {
+      const state = { instanceId: "antigravity", phase: "waiting", flowId: "flow-1", authorizationUrl: "https://accounts.google.com/o/oauth2/auth?state=s1", expiresAt: null, message: null };
+      const h = oneVm(signedOut, (tag) => {
+        if (tag !== "provider.auth.start") return undefined;
+        h.vm.emitAuth({ ...state, phase: "failed", message: "Antigravity stopped." });
+        return state;
+      });
+      h.store.setThreadVm("t-ag", "vm1");
+      const card = h.hub.antigravity.ensurePendingThread("t-ag", "vm1", "antigravity");
+      const started = await h.device.call("provider.mcpSignIn.start", { threadId: "t-ag", providerThreadId: card.providerThreadId, server: ANTIGRAVITY_SERVER });
+      expect(errOf(started).detail).toBe("Antigravity stopped.");
+      expect(h.leases()).toBe(0);
       h.close();
     });
 

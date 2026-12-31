@@ -7,7 +7,7 @@ import { sleep } from "../runtime.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import { PeerLinks, type PeerRoutes } from "./peer-links.ts";
 import { McpGateway } from "./mcp-gateway.ts";
-import { firstMessageSuffix, normalizeAntigravityPayload } from "./antigravity.ts";
+import { firstMessageSuffix, holdsForSignIn, normalizeAntigravityPayload } from "./antigravity.ts";
 import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
@@ -1025,10 +1025,13 @@ export class Rpc {
     let lastRawProjection: Projection | undefined;
     let lastSnapshotSequence: number | undefined;
     let overlayGeneration = 0;
+    // What `sendOverlay` last sent on this connection. A snapshot from before it can still be on its way from the VM.
+    let overlaySequence: number | undefined;
     const attach = () => {
       const backend = this.hub.fleet.backend(vmId);
       if (!backend || closed) return;
       end?.();
+      overlaySequence = undefined;
       // The client's own forms but for those VM Bridge cannot rewrite paths in: compact IDs, turn items and bodies.
       const input: Wire = { ...call.payload, acceptCompactIds: false, acceptCompactTurnItems: false, acceptDedupedBodies: false };
       if (after === undefined) delete input.afterSequence;
@@ -1040,9 +1043,13 @@ export class Rpc {
         if (frame._tag === "Exit" && this.hub.store.vm(vmId)?.state !== "ready") return;
         let outgoingFrame: Wire = frame;
         if (frame._tag === "Chunk" && Array.isArray(frame.values)) {
-          let overlaid = false;
-          const values = (frame.values as Wire[]).map((item) => {
+          let changed = false;
+          const values = (frame.values as Wire[]).flatMap((item) => {
             const sequence = item.kind === "snapshot" ? item.snapshotSequence : item.kind === "event" ? item.sequence : undefined;
+            if (item.kind === "snapshot" && typeof sequence === "number" && overlaySequence !== undefined && sequence < overlaySequence) {
+              changed = true;
+              return [];
+            }
             if (typeof sequence === "number") {
               after = Math.max(after ?? sequence, sequence);
               this.hub.sawLive(clientId, vmId, threadId, sequence);
@@ -1055,7 +1062,7 @@ export class Rpc {
               if (typeof item.snapshotSequence === "number") lastSnapshotSequence = item.snapshotSequence;
               const projected = this.hub.antigravity.overlayProjection(threadId, vmId, item.projection as Projection);
               if (projected !== item.projection) {
-                overlaid = true;
+                changed = true;
                 return { ...item, projection: projected };
               }
             } else if (item.kind === "event" && call.client.access?.level !== "view") {
@@ -1063,7 +1070,8 @@ export class Rpc {
             }
             return item;
           });
-          if (overlaid) outgoingFrame = { ...frame, values };
+          if (!values.length) return;
+          if (changed) outgoingFrame = { ...frame, values };
         }
         call.client.send({ ...(this.hub.out(outgoingFrame, vmId) as Wire), requestId: call.id });
       });
@@ -1072,6 +1080,7 @@ export class Rpc {
       const projection = this.hub.sleepingProjection(threadId, vmId);
       if (!projection) return false;
       after = undefined;
+      overlaySequence = undefined;
       this.hub.sawSaved(clientId, threadId);
       this.chunk(call, { kind: "snapshot", snapshotSequence: this.hub.shellSequence(vmId), projection: this.hub.out(projection, vmId) });
       return true;
@@ -1092,6 +1101,7 @@ export class Rpc {
         const sequence = lastSnapshotSequence ?? after ?? this.hub.shellSequence(vmId);
         if (lastRawProjection && (after === undefined || sequence >= after)) {
           const projection = this.hub.antigravity.overlayProjection(threadId, vmId, lastRawProjection);
+          overlaySequence = lastSnapshotSequence;
           return this.chunk(call, { kind: "snapshot", snapshotSequence: sequence, projection: this.hub.out(projection, vmId) });
         }
         // The client already has a later event than this copy, which would take it back.
@@ -2051,7 +2061,7 @@ export class Rpc {
             check();
             // Kept by an earlier try whose end nobody saw. T3 may have that launch, which this message would not join.
             const kept = this.hub.firstMessages(vmId, str(outgoing.threadId) ?? "").length > 0;
-            if (auth === "signed-out" || kept) {
+            if (holdsForSignIn(auth) || kept) {
               const { initialMessage, ...withoutMessage } = outgoing;
               const launchCommandId = str(payload.commandId) ?? crypto.randomUUID();
               const msgCommandId = `${launchCommandId}${firstMessageSuffix}`;
@@ -2072,7 +2082,7 @@ export class Rpc {
                 dispatchMode: { type: "start_immediately" },
               };
               outgoing = withoutMessage;
-              first = { threadId, command: messageCommand, signInTo: auth === "signed-out" ? agInstance : undefined, kept };
+              first = { threadId, command: messageCommand, signInTo: holdsForSignIn(auth) ? agInstance : undefined, kept };
             }
           } else {
             // Launched again with another agent, which gets the message now.
@@ -2093,7 +2103,7 @@ export class Rpc {
           if (agInstance) {
             const auth = await this.hub.antigravity.verifyVmAuth(vmId, backend, agInstance, signal);
             check();
-            if (auth === "signed-out") {
+            if (holdsForSignIn(auth)) {
               routed.claim?.();
               detach();
               const sequence = this.hub.holdCommand(outgoing, "antigravity", true);

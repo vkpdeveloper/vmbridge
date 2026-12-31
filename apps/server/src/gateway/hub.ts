@@ -18,7 +18,7 @@ import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import { needMemoryPath } from "../vm/memory-skill.ts";
 import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
-import { AntigravityAuthManager, firstMessageSuffix, isAntigravityProvider, isAntigravitySignedIn, normalizeAntigravityPayload } from "./antigravity.ts";
+import { AntigravityAuthManager, firstMessageSuffix, holdsForSignIn, isAntigravityProvider, isAntigravitySignedIn, normalizeAntigravityPayload } from "./antigravity.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
 import { codexApprovals, revokeApprovals, sendRevokes } from "./codex-approvals.ts";
@@ -874,7 +874,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (auth === "unverified") {
       this.traffic.record({ kind: "system", operation: "check Antigravity sign-in", vmId, status: "error", reason: "no answer from the VM, so its message stays held" });
     }
-    if (auth === "signed-out" || auth === "unverified") this.antigravity.ensurePendingThread(threadId, vmId, instanceId, heldId);
+    if (holdsForSignIn(auth)) this.antigravity.ensurePendingThread(threadId, vmId, instanceId, heldId);
     else void this.replayHeld(vmId);
   }
 
