@@ -25,6 +25,7 @@ const providerColors = {
   freestyle: "#d55181",
   instabox: "#0ca30c",
   microsandbox: "#bf84fe",
+  quietrobot: "#5fbf94",
   railway: "#9085e9",
   ssh: "#8b98a5",
   superserve: "#e66767",

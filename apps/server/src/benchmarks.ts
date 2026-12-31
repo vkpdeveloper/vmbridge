@@ -6,7 +6,8 @@
 /**
  * Seconds a provider takes in ComputeSDK's weekly build test, which clones, installs and type-checks a real repository:
  * the median of the runs of 11 and 18 December 2026. Null: most of its runs failed. bead and Instabox failed the only
- * run they were in, which says too little, and boxd, Cubicle, Vast.ai and AWS are not tested.
+ * run they were in, which says too little, and boxd, Cubicle, Quiet Robot, Vast.ai
+ * and AWS are not tested.
  */
 export const buildSeconds: Record<string, number | null> = {
   agent37: 164,
@@ -56,6 +57,7 @@ export const wakeSeconds: Record<"direct" | "computesdk", Record<string, number>
     freestyle: 8,
     instabox: 11,
     microsandbox: 35,
+    quietrobot: 4.5,
     railway: 56,
     superserve: 16,
     vast: 56,

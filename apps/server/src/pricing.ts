@@ -165,6 +165,17 @@ const published: Record<ProviderId, Published> = {
     plans: "Builder is $20 a month and Teams $200, fully applied to usage. The free trial allows 1 GB of memory, too little for the smallest size here.",
     caveat: "Table shows Shared compute. Performance compute (dedicated CPU), picked in microsandbox settings, costs $0.048/vCPU-hour and $0.003/GiB-hour; usage and budget estimates use each VM's compute tier.",
   },
+  quietrobot: {
+    source: "https://www.quietrobot.ai/pricing",
+    asOf: "2026-12-26",
+    running: { vcpuHour: 0.025, gibHour: 0.01 },
+    asleep: { diskGibHour: 0.2 / hoursPerMonth },
+    storageGibMonth: null,
+    sleeping: "The disk, at $0.20 a GB each month: $1.60 for a VM's 8 GB. Paused memory is not billed.",
+    snapshots: "None are made. A new VM is set up from Quiet Robot's base image.",
+    plans: "Free has $1 of usage once. Pro is $20 a month with $20 of usage included, and 30% off these prices.",
+    caveat: "Free runs one VM at a time, up to 2 hours a day, and only reaches a list of sites.",
+  },
   railway: {
     source: "https://railway.com/pricing",
     asOf: "2026-12-24",

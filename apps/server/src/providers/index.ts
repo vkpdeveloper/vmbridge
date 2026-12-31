@@ -19,6 +19,7 @@ import { daytonaProvider } from "./daytona.ts";
 import { dockerProvider } from "./docker.ts";
 import { e2bProvider } from "./e2b.ts";
 import { microsandboxProvider } from "./microsandbox.ts";
+import { quietRobotProvider } from "./quietrobot.ts";
 import { sshProvider } from "./ssh-machine.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
@@ -469,6 +470,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   freestyle: freestyleProvider,
   instabox: instaboxProvider,
   microsandbox: microsandboxProvider,
+  quietrobot: quietRobotProvider,
   railway: railwayProvider,
   ssh: sshProvider,
   superserve: superserveProvider,

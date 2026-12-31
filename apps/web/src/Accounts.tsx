@@ -40,6 +40,8 @@ import { Private } from "./Private.tsx";
 import { sendEach } from "./Vms.tsx";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
+/** Keeps its memory, but not its disk for good (Quiet Robot): a long sleep ends with the saved files only. */
+const pausesForATime = "Pauses: memory and disk kept for a time, then only files";
 
 /**
  * Listed first, in this order, each with a badge and a link through VM Bridge's referral. "Cheapest cloud" is by hourly
@@ -687,7 +689,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderListi
         }}
       >
         <div className="flex flex-wrap gap-1.5">
-          <Badge variant="secondary">{provider.id === "ssh" ? "Stops T3 and OpenCode: the machine stays on" : provider.features.keepsDisk ? sleepModes[provider.features.sleep] : "Saves files, new sandbox on wake"}</Badge>
+          <Badge variant="secondary">{provider.id === "ssh" ? "Stops T3 and OpenCode: the machine stays on" : provider.features.keepsDisk ? sleepModes[provider.features.sleep] : provider.features.keepsMemory ? pausesForATime : "Saves files, new sandbox on wake"}</Badge>
         </div>
         {featured && !provider.added && (
           <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">

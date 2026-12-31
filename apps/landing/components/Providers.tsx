@@ -19,11 +19,11 @@ const seats = (radii: number[]) =>
   });
 
 const ring = seats([43]);
-/** Fifteen names do not fit side by side on a phone, so every second seat moves in. */
+/** Sixteen names do not fit side by side on a phone, so every second seat moves in. */
 const staggered = seats([42, 25]);
 
 /**
- * The fifteen providers on a ring around the bridge mark: the ring is the whole demo.
+ * The sixteen providers on a ring around the bridge mark: the ring is the whole demo.
  * Title and body sit in the left column at xl; the ring fills the right and stays
  * visible, centred, at every width. Nodes are sized so neighbours never overlap.
  */

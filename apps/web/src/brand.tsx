@@ -17,6 +17,7 @@ import e2b from "./assets/providers/e2b.png";
 import freestyle from "./assets/providers/freestyle.png";
 import instabox from "./assets/providers/instabox.svg";
 import microsandbox from "./assets/providers/microsandbox.svg";
+import quietrobot from "./assets/providers/quietrobot.svg";
 import railway from "./assets/providers/railway.svg";
 import ssh from "./assets/providers/ssh.svg";
 import superserve from "./assets/providers/superserve.svg";
@@ -47,6 +48,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   computesdk: { src: computesdk, tile: "bg-black", inset: "" },
   cubicle: { src: cubicle, tile: "bg-black", inset: "p-[8%]" },
   microsandbox: { src: microsandbox, tile: "bg-[#111113]", inset: "p-[12%]" },
+  quietrobot: { src: quietrobot, tile: "bg-[#0e2c22]", inset: "p-[18%]" },
   railway: { src: railway, tile: "bg-[#13111c]", inset: "p-[20%]" },
   daytona: { src: daytona, tile: "bg-black", inset: "" },
   docker: { src: docker, tile: "bg-[#1d63ed]", inset: "p-[14%]" },

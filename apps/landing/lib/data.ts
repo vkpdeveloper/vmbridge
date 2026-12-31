@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk" | "aws";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "quietrobot" | "bead" | "computesdk" | "aws";
 
 export interface Provider {
   id: ProviderId;
@@ -223,6 +223,21 @@ export const providers: Provider[] = [
     defaultSize: "4 vCPU, 8 GB",
     reach: "Private preview with a token header",
     safetyNet: "Pauses after 60 min without activity",
+  },
+  {
+    id: "quietrobot",
+    name: "Quiet Robot",
+    logo: "/providers/quietrobot.svg",
+    tile: "#0e2c22",
+    inset: "18%",
+    color: "#5fbf94",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Private preview with a token header",
+    safetyNet: "Pauses 60 min after start, pushed back while agents work",
+    measured: { ready: "21 to 31 s", wakeSeconds: [3, 5], browseMs: 225 },
   },
   {
     id: "bead",

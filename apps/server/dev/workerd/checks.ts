@@ -17,6 +17,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   freestyle: { apiKey: "fs_fake" },
   instabox: { apiKey: "ib_fake" },
   microsandbox: { apiKey: "msb_fake" },
+  quietrobot: { apiKey: "qr_live_fake" },
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },
   ssh: { machines: "fake@192.0.2.1" },
   superserve: { apiKey: "ss_live_fake" },

@@ -13,6 +13,7 @@ const testRuns: Partial<Record<ProviderId, number>> = {
   freestyle: 8.3,
   instabox: 10.5,
   microsandbox: 35.1,
+  quietrobot: 4.5,
   railway: 56,
   superserve: 15.7,
   vast: 56,
