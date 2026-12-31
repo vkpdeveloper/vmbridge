@@ -404,6 +404,7 @@ export class Hub extends EventEmitter<HubEvents> {
       this.settings.set("fallbackConfig", null);
     }
     this.configs.set(vmId, config);
+    this.antigravity.markVmChecked(vmId);
     this.followToolCallDeletion();
     this.learnModels(config.providers);
     this.store.saveSnapshot(vmId, "config", config);
@@ -688,6 +689,7 @@ export class Hub extends EventEmitter<HubEvents> {
    * stays until another VM connects: T3 clients need one, and without it VM Bridge would start a VM to read one.
    */
   private forget(vmId: string) {
+    this.antigravity.forgetVm(vmId);
     this.previewProfiles.forget(vmId);
     this.settings.set("approvalRevokes", this.settings.get("approvalRevokes").filter((entry) => entry.vmId !== vmId));
     const projects = this.reported.get(vmId)?.projects ?? [];
@@ -1491,6 +1493,27 @@ export class Hub extends EventEmitter<HubEvents> {
     }
     for (const driver of defaultAgents) if (!byId.has(driver)) byId.set(driver, { vmId: null, entry: pendingAgent(driver) });
     const preferences = this.settings.get("agentPreferences");
+    // If every VM in the fleet is an old sleeping VM that has not yet woken to install `agy`,
+    // expose the selectable cold-start placeholder without waking any VM, unless disabled or errored.
+    const existingAg = byId.get("antigravity");
+    const agReadyOrInstalled = existingAg && existingAg.entry.enabled === true && existingAg.entry.installed === true;
+    const agErrored = existingAg?.entry.status === "error";
+    if (!agReadyOrInstalled && !agErrored && preferences.antigravity?.enabled !== false && this.antigravity.hasPreUpgradeSleepingVm()) {
+      byId.set("antigravity", {
+        vmId: null,
+        entry: {
+          instanceId: "antigravity",
+          driver: "antigravity",
+          enabled: true,
+          installed: true,
+          status: "warning",
+          auth: { status: "unknown" },
+          models: [],
+          version: null,
+          checkedAt: new Date().toISOString(),
+        },
+      });
+    }
     const added = this.settings.get("providers");
     const badge = added.length === 1 ? providers[added[0]!].label : "VM Bridge";
     return [...byId.values()].map(({ vmId, entry }) => {

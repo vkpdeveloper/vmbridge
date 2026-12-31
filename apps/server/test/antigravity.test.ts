@@ -935,4 +935,54 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
     h2.close();
     h.close();
   });
+
+  test("old pre-upgrade sleeping VMs expose the cold-start option without waking, and stop masking once checked in", async () => {
+    // Old sleeping VM whose cached config predates Antigravity (`antigravity` absent or disabled) and has never checked in.
+    const oldDisabledAg = agProvider("unauthenticated", "2026-12-30T00:00:00.000Z", [], {
+      enabled: false,
+      installed: false,
+      status: "disabled",
+    });
+    const h = setupHarness({
+      vm1: { backend: undefined, state: "sleeping", providers: [oldDisabledAg] },
+    });
+    const c1 = h.makeClient("device-1");
+
+    // 1. Pre-upgrade sleeper exposes cold-start placeholder WITHOUT waking the VM.
+    const coldCfg = okValue(await c1.call("server.getConfig", {}));
+    const ag = (coldCfg.providers as Wire[]).find((p) => p.instanceId === "antigravity")!;
+    expect(ag).toMatchObject({
+      instanceId: "antigravity",
+      status: "ready",
+      availability: "available",
+      auth: { status: "unknown" },
+    });
+    expect(ag.models).toEqual([
+      {
+        slug: ANTIGRAVITY_PLACEHOLDER_SLUG,
+        name: "Default (sign in to continue)",
+        isCustom: false,
+        isDefault: true,
+        aliases: [ANTIGRAVITY_NATIVE_DEFAULT],
+      },
+    ]);
+    expect(h.woken).toEqual([]);
+
+    // 2. Respect explicit user preference disabling Antigravity.
+    h.hub.settings.set("agentPreferences", { antigravity: { enabled: false } });
+    const disabledCfg = okValue(await c1.call("server.getConfig", {}));
+    const agDisabled = (disabledCfg.providers as Wire[]).find((p) => p.instanceId === "antigravity")!;
+    expect(agDisabled.enabled).toBe(false);
+    expect(agDisabled.models).toEqual([]);
+    h.hub.settings.set("agentPreferences", {});
+
+    // 3. Once the VM connects under this release (markVmChecked) and genuinely lacks agy, the fallback stops and never masks the real state.
+    h.hub.antigravity.markVmChecked("vm1");
+    const afterCheckCfg = okValue(await c1.call("server.getConfig", {}));
+    const agAfter = (afterCheckCfg.providers as Wire[]).find((p) => p.instanceId === "antigravity")!;
+    expect(agAfter.enabled).toBe(false);
+    expect(agAfter.installed).toBe(false);
+    expect(agAfter.models).toEqual([]);
+    h.close();
+  });
 });

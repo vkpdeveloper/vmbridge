@@ -215,6 +215,8 @@ function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 export class AntigravityAuthManager {
   /** Active per-thread synthetic sign-in cards, by threadId (persisted per VM in store snapshots). */
   private readonly pendingThreads = new Map<string, PendingThreadSignIn>();
+  /** VMs that have already connected under an Antigravity-aware VM Bridge release. */
+  private readonly checkedVms = new Set<string>();
   /** Shared per-(vmId, instanceId) auth operations. */
   private readonly operations = new Map<string, AuthOperation>();
   /** In-flight live model-refresh checks for inconclusive `unknown` auth after boot. */
@@ -226,7 +228,9 @@ export class AntigravityAuthManager {
 
   constructor(private readonly hub: Hub) {
     for (const [vmId, saved] of hub.store.snapshots<PendingThreadSignIn[]>(PENDING_SNAPSHOT_KEY)) {
-      if (!Array.isArray(saved) || hub.store.vmState(vmId) === "gone") continue;
+      if (hub.store.vmState(vmId) === "gone") continue;
+      this.checkedVms.add(vmId);
+      if (!Array.isArray(saved)) continue;
       for (const entry of saved) {
         if (entry && typeof entry.threadId === "string" && entry.vmId === vmId) {
           this.pendingThreads.set(entry.threadId, entry);
@@ -234,6 +238,37 @@ export class AntigravityAuthManager {
       }
     }
     hub.on("offline", (vmId) => this.handleVmOffline(vmId));
+  }
+
+  /** Marks `vmId` as having connected under this Antigravity-aware release (persisted across restarts). */
+  markVmChecked(vmId: string) {
+    if (this.checkedVms.has(vmId)) return;
+    this.checkedVms.add(vmId);
+    this.persistPending(vmId);
+  }
+
+  /**
+   * True when at least one eligible sleeping VM has not yet connected under this release to install
+   * `agy` and enable Antigravity, so the picker can offer the cold-start option without waking it.
+   */
+  hasPreUpgradeSleepingVm(): boolean {
+    for (const vm of this.hub.store.vms()) {
+      if (vm.state !== "sleeping" || vm.distrustedAt !== null || vm.own?.separate) continue;
+      if (vm.arch !== "x86_64" && vm.arch !== "arm64") continue;
+      if (this.checkedVms.has(vm.id)) continue;
+      const entry = this.hub.nativeConfig(vm.id)?.providers?.find((p) => p.driver === ANTIGRAVITY_DRIVER);
+      if (entry?.status === "error") continue;
+      return true;
+    }
+    return false;
+  }
+
+  /** Drops in-memory tracking for a removed VM. */
+  forgetVm(vmId: string) {
+    this.checkedVms.delete(vmId);
+    for (const [threadId, pending] of [...this.pendingThreads]) {
+      if (pending.vmId === vmId) this.pendingThreads.delete(threadId);
+    }
   }
 
   onOverlay(listener: (threadId: string) => void): () => void {

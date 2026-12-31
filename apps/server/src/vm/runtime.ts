@@ -929,8 +929,8 @@ export async function check(box: Box, command: string, what: string, timeoutMs =
  */
 export function credentialsFingerprint(credentials: VmCredentials, encryption: Encryption) {
   const { codexAuthJson: _refreshes, githubTokens: _renews, ...rest } = credentials;
-  // Older agents need one idle restart to inherit the permanent gh wrapper on PATH.
-  return encryption.fingerprint(JSON.stringify({ ghWrapper: 1, ...rest }));
+  // Older agents need one idle restart to inherit the permanent gh wrapper and Antigravity CLI on PATH.
+  return encryption.fingerprint(JSON.stringify({ ghWrapper: 1, antigravityBin: 1, ...rest }));
 }
 
 /** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
