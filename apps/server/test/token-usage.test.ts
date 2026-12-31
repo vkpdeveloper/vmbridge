@@ -181,6 +181,22 @@ function setup(vms: Record<string, ReturnType<typeof fakeT3>>) {
   };
 }
 
+test("without a VM the page gets an answer T3 can read", async () => {
+  const { usage, hub } = setup({});
+  expect(await usage(page(7))).toMatchObject({ contractVersion: 6, buckets: [], sources: [] });
+  hub.close();
+});
+
+test("a sleeping VM's hours are filed under the days of the time zone asked for", async () => {
+  const uses = Array.from({ length: 23 }, (_, index): Use => ({ ago: (index + 0.5) * hourMs, session: `s${index}` }));
+  const { usage, sleep, hub } = setup({ vm1: fakeT3(uses) });
+  await sleep("vm1");
+  const { buckets } = await usage({ ...lastDay(), ...page(2, "Asia/Kolkata"), resolution: "hour" });
+  expect(buckets.length).toBeGreaterThan(20);
+  for (const { day, hourStart } of buckets) expect(day).toBe(dayOf(Date.parse(hourStart!), "Asia/Kolkata"));
+  hub.close();
+});
+
 test("VMs that look like one machine count once each, and an account they share counts once", async () => {
   const shared: Use = { ago: hourMs, session: "cursor", tokens: 1_000, provider: "cursor" };
   const vm1 = fakeT3([{ ago: hourMs, session: "a", tokens: 10 }, { ago: dayMs, session: "a", tokens: 20 }, shared]);

@@ -135,8 +135,11 @@ function fromCopy(copy: UsageCopy, input: Input): { summary: Summary; savedAt: n
   const [since, until] = [Date.parse(input.sinceTime ?? ""), Date.parse(input.untilTime ?? "")];
   const at = (bucket: Bucket) => Date.parse(bucket.hourStart ?? "");
   const summary = cut(saved, (bucket) => at(bucket) >= since && at(bucket) < until);
-  // T3 counts hours from the start of the window, so the saved ones move onto the hours of this one.
-  const buckets = summary.buckets.map((bucket) => ({ ...bucket, hourStart: new Date(since + Math.floor((at(bucket) - since) / hourMs) * hourMs).toISOString() }));
+  // T3 counts hours from the start of the window, so the saved ones move onto the hours, and days, of this one.
+  const buckets = summary.buckets.map((bucket) => {
+    const hour = since + Math.floor((at(bucket) - since) / hourMs) * hourMs;
+    return { ...bucket, day: dayIn(input.timeZone, hour), hourStart: new Date(hour).toISOString() };
+  });
   const start = savedAt - dayMs;
   // Nothing says when in its hour usage was, so an hour the window starts within is left out whole.
   const split = since < start || saved.buckets.some((bucket) => at(bucket) < since && at(bucket) + hourMs > since);
@@ -240,7 +243,7 @@ export class TokenUsage {
     }
     const parts = await Promise.all(this.vms().map((vm) => this.part(vm, input)));
 
-    const version = Math.max(...parts.map(({ summary }) => summary?.contractVersion ?? 0)) || versions.newest;
+    const version = Math.max(0, ...parts.map(({ summary }) => summary?.contractVersion ?? 0)) || versions.newest;
     for (const part of parts) {
       const own = part.summary?.contractVersion ?? version;
       if (own === version || (version <= versions.newest && own >= versions.oldest)) continue;
