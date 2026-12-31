@@ -65,7 +65,8 @@ interface Summary extends Wire {
 export interface UsageCopy {
   savedAt: number;
   days: Summary[];
-  hours?: Summary;
+  /** With a time of their own: when T3 answers for the days only, the hours from the sleep before stay. */
+  hours?: { savedAt: number; summary: Summary };
 }
 
 /** What one VM adds to the answer. */
@@ -97,6 +98,13 @@ const bucketKey = (bucket: Bucket) => `${bucket.provider}\n${bucket.sourcePath}`
 
 const newestPricing = (all: Pricing[]) => all.toSorted((a, b) => (b.fetchedAt ?? "").localeCompare(a.fetchedAt ?? ""))[0];
 
+/** A summary without some kinds of usage. */
+const without = (summary: Summary, hidden: Set<string>): Summary => ({
+  ...summary,
+  buckets: summary.buckets.filter(({ provider }) => !hidden.has(provider)),
+  sources: summary.sources.filter(({ fingerprint }) => !hidden.has(fingerprint.provider)),
+});
+
 /** The buckets `wanted` keeps, and each source's sessions in them. */
 function cut(summary: Summary, wanted: (bucket: Bucket) => boolean): Summary {
   const sources = summary.sources.map((source) => {
@@ -110,21 +118,29 @@ function cut(summary: Summary, wanted: (bucket: Bucket) => boolean): Summary {
   return { ...summary, sources, buckets: summary.buckets.filter(wanted) };
 }
 
-/** A saved copy's answer for a window. Null when it has none, and `short` when it starts after the window does. */
-function fromCopy(copy: UsageCopy, input: Input): { summary: Summary; short: boolean } | null {
+/** A saved copy's answer for a window, when that was saved, and what of the window it lacks. Null when it has none. */
+function fromCopy(copy: UsageCopy, input: Input): { summary: Summary; savedAt: number; gaps: string[] } | null {
+  const startsOn = ({ sinceDay }: Summary) => `Its saved usage starts on ${sinceDay}.`;
   if (input.resolution !== "hour") {
     // The narrowest that covers the window has the fewest days to cut, so its count of sessions is the closest.
     const covering = copy.days.findLast(({ sinceDay }) => sinceDay <= input.sinceDay);
     const summary = covering ?? copy.days[0];
-    return summary ? { summary: cut(summary, ({ day }) => day >= input.sinceDay && day <= input.untilDay), short: !covering } : null;
+    if (!summary) return null;
+    const gaps = [...(covering ? [] : [startsOn(summary)]), ...(summary.timeZone === input.timeZone ? [] : [`Its saved days follow the clock in ${summary.timeZone}.`])];
+    return { summary: cut(summary, ({ day }) => day >= input.sinceDay && day <= input.untilDay), savedAt: copy.savedAt, gaps };
   }
   if (!copy.hours) return null;
+  const { savedAt, summary: saved } = copy.hours;
   const [since, until] = [Date.parse(input.sinceTime ?? ""), Date.parse(input.untilTime ?? "")];
   const at = (bucket: Bucket) => Date.parse(bucket.hourStart ?? "");
-  const summary = cut(copy.hours, (bucket) => at(bucket) >= since && at(bucket) < until);
+  const summary = cut(saved, (bucket) => at(bucket) >= since && at(bucket) < until);
   // T3 counts hours from the start of the window, so the saved ones move onto the hours of this one.
   const buckets = summary.buckets.map((bucket) => ({ ...bucket, hourStart: new Date(since + Math.floor((at(bucket) - since) / hourMs) * hourMs).toISOString() }));
-  return { summary: { ...summary, buckets }, short: since < copy.savedAt - dayMs - hourMs };
+  const start = savedAt - dayMs;
+  // Nothing says when in its hour usage was, so an hour the window starts within is left out whole.
+  const split = since < start || saved.buckets.some((bucket) => at(bucket) < since && at(bucket) + hourMs > since);
+  const gaps = since < start - hourMs ? [startsOn(saved)] : split ? ["What it used near the start of these hours may be missing."] : [];
+  return { summary: { ...summary, buckets }, savedAt, gaps };
 }
 
 /**
@@ -159,7 +175,7 @@ export class TokenUsage {
   /** Saves the usage of a VM about to sleep, for while it is away. Without an answer in time, the last copy stays. */
   async keep(vmId: string, backend: Backend, budgetMs: number) {
     const deadline = Date.now() + budgetMs;
-    await this.sendAccess(vmId, backend, budgetMs);
+    await this.sendAccess(vmId, backend, deadline);
     const timeZone = this.hub.settings.get("usageTimeZone");
     const savedAt = Date.now();
     const untilDay = dayIn(timeZone, savedAt);
@@ -173,7 +189,31 @@ export class TokenUsage {
       days.push(summary);
       hours ??= await ask({ sinceDay: dayIn(timeZone, savedAt - dayMs), resolution: "hour", sinceTime: new Date(savedAt - dayMs).toISOString(), untilTime: new Date(savedAt).toISOString() });
     }
-    if (days.length && this.hub.store.vm(vmId)) this.hub.store.saveTokenUsage(vmId, { savedAt, days, ...(hours && { hours }) });
+    const { store } = this.hub;
+    if (!days.length || !store.vm(vmId)) return;
+    const last = hours ? { savedAt, summary: hours } : store.tokenUsage(vmId)?.hours;
+    const kept = (summary: Summary) => this.allowedOnly(vmId, summary);
+    store.saveTokenUsage(vmId, { savedAt, days: days.map(kept), ...(last && { hours: { ...last, summary: kept(last.summary) } }) });
+  }
+
+  /** The kinds of usage the user denied for every agent they are of. */
+  private denied() {
+    const preferences = this.hub.settings.get("agentPreferences");
+    const agents = this.hub.agents().map(({ instanceId, driver }) => ({ kind: kindOf(driver), denied: preferences[instanceId]?.usageAccess === "denied" }));
+    const allowed = new Set(agents.filter(({ denied }) => !denied).map(({ kind }) => kind));
+    return new Set(agents.map(({ kind }) => kind).filter((kind) => !allowed.has(kind)));
+  }
+
+  /**
+   * A VM's summary to save, without what the user denied: a T3 that could not be told still reads it. Those agents are
+   * listed as not read, so that `shown` names them as missing should the user allow them while the VM sleeps.
+   */
+  private allowedOnly(vmId: string, summary: Summary): Summary {
+    const preferences = this.hub.settings.get("agentPreferences");
+    const agents = (this.hub.nativeConfig(vmId)?.providers ?? []).filter(({ instanceId, enabled }) => enabled && preferences[instanceId]?.usageAccess === "denied");
+    const unread = agents.map(({ instanceId, driver }) => ({ instanceId, driver, provider: kindOf(driver), paths: [] })).filter(({ provider }) => kinds.has(provider));
+    const others = (summary.accessRequests ?? []).filter((request) => !unread.some(({ instanceId }) => instanceId === request.instanceId));
+    return { ...without(summary, this.denied()), accessRequests: [...others, ...unread] };
   }
 
   /** The VMs that count. One a move left behind, or is still filling, has the transcripts of another. */
@@ -232,10 +272,10 @@ export class TokenUsage {
   /** What one VM used: as its T3 says now, or as it said when the VM last went to sleep. */
   private async part(vm: VmRow, input: Input): Promise<Part> {
     const backend = this.hub.fleet.backend(vm.id);
-    const limitMs = input.awaitRefresh ? this.finalMs : this.answerMs;
     if (backend) {
-      await this.sendAccess(vm.id, backend, limitMs);
-      const summary = await backend.call<Summary>(summaryTag, input, limitMs).catch(() => null);
+      const deadline = Date.now() + (input.awaitRefresh ? this.finalMs : this.answerMs);
+      await this.sendAccess(vm.id, backend, deadline);
+      const summary = await backend.call<Summary>(summaryTag, input, Math.max(deadline - Date.now(), 1)).catch(() => null);
       if (summary) return this.shown(vm, summary, `${vm.name} could not read what`, "used.");
     }
     const why = `${vm.name} ${backend ? "did not answer" : vm.state === "sleeping" ? "is asleep" : "is not connected"}`;
@@ -247,11 +287,7 @@ export class TokenUsage {
     if (copy && input.modelFilter) return { vm, summary: null, notes: [note("failed", `${why}, and its saved usage cannot be counted for some models only.`)] };
     const saved = copy && fromCopy(copy, input);
     if (!saved) return backend ? { vm, summary: null, notes: [note("failed", `${why}, and none of its usage is saved yet.`)] } : { vm, summary: null, notes: [], unsaved: true };
-    const limits = [
-      ...(backend || (vm.lastActivityAt ?? 0) > copy.savedAt ? ["What it used most recently may be missing."] : []),
-      ...(saved.short ? [`Its saved usage starts on ${saved.summary.sinceDay}.`] : []),
-      ...(input.resolution !== "hour" && saved.summary.timeZone !== input.timeZone ? [`Its saved days follow the clock in ${saved.summary.timeZone}.`] : []),
-    ];
+    const limits = [...(backend || (vm.lastActivityAt ?? 0) > saved.savedAt ? ["What it used most recently may be missing."] : []), ...saved.gaps];
     const part = this.shown(vm, saved.summary, `${why}, and what`, "used there was never read. It counts once the VM is back.");
     if (pending && part.summary) part.summary.sources = part.summary.sources.map((source) => ({ ...source, refreshing: true }));
     return { ...part, notes: [...part.notes, ...(limits.length ? [note("partial", [`${why}.`, ...limits].join(" "))] : [])] };
@@ -262,26 +298,20 @@ export class TokenUsage {
    * them for one machine and count one, so each VM's folders get its ID for a host. It keeps that in a move.
    */
   private shown(vm: VmRow, native: Summary, before: string, after: string): Part {
-    const summary = this.hub.out(native, vm.id) as Summary;
+    // Saved before the user said no to an agent, or by a VM that was not told yet.
+    const summary = without(this.hub.out(native, vm.id) as Summary, this.denied());
     const preferences = this.hub.settings.get("agentPreferences");
     const requests = summary.accessRequests ?? [];
     const answerTo = ({ instanceId }: AccessRequest) => preferences[instanceId]?.usageAccess;
-    // Saved before the user said no, or by a VM that was not told yet.
-    const agents = this.hub.agents().map(({ instanceId, driver }) => ({ kind: kindOf(driver), access: preferences[instanceId]?.usageAccess }));
-    const hidden = new Set(agents.filter(({ access }) => access === "denied").map(({ kind }) => kind));
-    for (const { kind, access } of agents) if (access !== "denied") hidden.delete(kind);
     return {
       vm,
       summary: {
         ...summary,
-        buckets: summary.buckets.filter(({ provider }) => !hidden.has(provider)),
-        sources: summary.sources
-          .filter(({ fingerprint }) => !hidden.has(fingerprint.provider))
-          .map((source) => {
-            if (!isFolder(source)) return source;
-            const { physicalSourceId: _, ...fingerprint } = source.fingerprint;
-            return { ...source, fingerprint: { ...fingerprint, hostId: vm.id } };
-          }),
+        sources: summary.sources.map((source) => {
+          if (!isFolder(source)) return source;
+          const { physicalSourceId: _, ...fingerprint } = source.fingerprint;
+          return { ...source, fingerprint: { ...fingerprint, hostId: vm.id } };
+        }),
         accessRequests: requests.filter((request) => !answerTo(request)),
       },
       notes: requests
@@ -302,16 +332,18 @@ export class TokenUsage {
   }
 
   /** Tells a VM's T3 which agents' usage the user let it read, or not. It reads none that it was not told of. */
-  private async sendAccess(vmId: string, backend: Backend, limitMs: number) {
+  private async sendAccess(vmId: string, backend: Backend, deadline: number) {
     const config = this.hub.nativeConfig(vmId);
     const instances = (config?.settings?.providerInstances ?? {}) as Record<string, Wire>;
     for (const [instanceId, { usageAccess }] of Object.entries(this.hub.settings.get("agentPreferences"))) {
       const current = instances[instanceId];
       const driver = current?.driver ?? config?.providers?.find((agent) => agent.instanceId === instanceId)?.driver;
       if (!usageAccess || !driver || current?.usageAccess === usageAccess) continue;
+      const leftMs = deadline - Date.now();
+      if (leftMs <= 0) return;
       const providerInstanceMutation = { operation: "upsert", instanceId, instance: { driver, ...current, usageAccess } };
       // Not told, it reports the agent as one to ask about, which `shown` then names.
-      this.hub.noteSettings(vmId, await backend.call("server.updateSettings", { patch: {}, providerInstanceMutation }, limitMs).catch(() => null));
+      this.hub.noteSettings(vmId, await backend.call("server.updateSettings", { patch: {}, providerInstanceMutation }, leftMs).catch(() => null));
     }
   }
 

@@ -66,7 +66,8 @@ function fakeT3(uses: Use[], { version = 6, access = { claudeAgent: "allowed" } 
     providers: [{ instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true }],
     settings: { providerInstances: instances },
   };
-  const vm = { failing: false, slow: undefined as Promise<void> | undefined, pricing: { status: "fresh", source: "LiteLLM", fetchedAt: "2026-12-20T00:00:00.000Z", knownModels: 9 } as Wire };
+  /** `silent` picks requests it never answers, `refuses` is a request it answers with an error. */
+  const vm = { failing: false, silent: (_tag: string, _payload: Wire): boolean => false, refuses: "", slow: undefined as Promise<void> | undefined, pricing: { status: "fresh", source: "LiteLLM", fetchedAt: "2026-12-20T00:00:00.000Z", knownModels: 9 } as Wire };
   const summary = (input: Wire): Wire => {
     const zone = String(input.timeZone);
     const since = Date.parse(String(input.sinceTime));
@@ -97,6 +98,7 @@ function fakeT3(uses: Use[], { version = 6, access = { claudeAgent: "allowed" } 
     };
   };
   const answer = async (tag: string, payload: Wire) => {
+    if (tag === vm.refuses) throw new Error("refused");
     if (tag === "server.getConfig") return config;
     if (tag === "server.updateSettings") {
       const { instanceId, instance } = payload.providerInstanceMutation as { instanceId: string; instance: Wire };
@@ -110,6 +112,11 @@ function fakeT3(uses: Use[], { version = 6, access = { claudeAgent: "allowed" } 
   const backend = {
     call: (tag: string, payload: Wire, timeoutMs = 60_000) => {
       asked.push({ tag, payload });
+      if (vm.silent(tag, payload)) {
+        // The clock stands still in these tests, so the wait is added to it.
+        setSystemTime(new Date(Date.now() + timeoutMs));
+        return Promise.reject(new Error("timed out"));
+      }
       return Promise.race([answer(tag, payload), Bun.sleep(timeoutMs).then(() => Promise.reject(new Error("timed out")))]);
     },
   } as unknown as Backend;
@@ -167,6 +174,10 @@ function setup(vms: Record<string, ReturnType<typeof fakeT3>>) {
       await hub.saveBeforeSleep(vmId);
       fallAsleep(vmId);
     },
+    wake: (vmId: string) => {
+      awake.add(vmId);
+      store.updateVm(vmId, { state: "ready", lastActivityAt: Date.now() });
+    },
   };
 }
 
@@ -215,6 +226,46 @@ test("a sleeping VM counts from what it said as it went to sleep, cut to the win
 
   expect(woken).toEqual([]);
   expect(JSON.stringify(store.db.all("SELECT * FROM token_usage_copies"))).not.toContain("sonnet");
+  hub.close();
+});
+
+test("a sleeping VM's last 24 hours say what they lack, and outlast a save that got only the days", async () => {
+  // The last one is an hour after the first sleep.
+  const vm1 = fakeT3([{ ago: 23.25 * hourMs, session: "a", tokens: 7 }, { ago: 2 * hourMs, session: "a", tokens: 1 }, { ago: -hourMs, session: "a", tokens: 100 }]);
+  const { usage, hub, sleep, wake } = setup({ vm1 });
+  const shows = async (window: Wire) => {
+    const summary = await usage(window);
+    return [tokensOf(summary), messagesOf(summary)];
+  };
+  await sleep("vm1");
+  expect(await shows(lastDay())).toEqual([8, []]);
+  // The window now starts within the first saved hour, which holds usage from both sides of that moment.
+  setSystemTime(new Date(now + hourMs / 2));
+  expect(await shows(lastDay())).toEqual([1, ["partial: vm1 is asleep. What it used near the start of these hours may be missing."]]);
+  setSystemTime(new Date(now + hourMs));
+  expect(await shows(lastDay())).toEqual([1, []]);
+
+  wake("vm1");
+  setSystemTime(new Date(now + hourMs + 60_000));
+  vm1.vm.silent = (_tag, { resolution }) => resolution === "hour";
+  await sleep("vm1");
+  expect(await shows(page(7))).toEqual([108, []]);
+  expect(await shows(lastDay())).toEqual([1, ["partial: vm1 is asleep. What it used most recently may be missing."]]);
+  hub.close();
+});
+
+test("a VM that takes no settings is waited for no longer than any other that does not answer", async () => {
+  const vm1 = fakeT3([], { access: { claudeAgent: "denied", codex: "denied", opencode: "denied" } });
+  const { usage, hub } = setup({ vm1 });
+  hub.settings.set("agentPreferences", { claudeAgent: { usageAccess: "allowed" }, codex: { usageAccess: "allowed" }, opencode: { usageAccess: "allowed" } });
+  vm1.vm.silent = () => true;
+  const took = async (work: () => Promise<unknown>) => {
+    const started = Date.now();
+    await work();
+    return Date.now() - started;
+  };
+  expect(await took(() => hub.tokenUsage.keep("vm1", vm1.backend, 15_000))).toBeLessThan(15_100);
+  expect(await took(() => usage(page(7)))).toBeLessThan(hub.tokenUsage.answerMs + 100);
   hub.close();
 });
 
@@ -280,6 +331,23 @@ test("allowing an agent's usage in T3 reaches every VM, and denying it hides wha
   expect(tokensOf(await usage(page(7)))).toBe(7);
   await answer("denied");
   expect(await usage(page(7))).toMatchObject({ buckets: [], sources: [], accessRequests: [] });
+  hub.close();
+});
+
+test("a denied agent's usage is not saved, also by a VM that was not told, and is named as missing once allowed again", async () => {
+  const uses = [{ ago: hourMs, session: "a", tokens: 7 }];
+  const [told, untold] = [fakeT3(uses), fakeT3(uses)];
+  const { usage, hub, store, sleep } = setup({ told, untold });
+  hub.settings.set("agentPreferences", { claudeAgent: { usageAccess: "denied" } });
+  untold.vm.refuses = "server.updateSettings";
+  await sleep("told");
+  await sleep("untold");
+  expect(JSON.stringify(store.tokenUsage("untold"))).not.toContain("sonnet");
+  expect(await usage(page(7))).toMatchObject({ buckets: [], sources: [], accessRequests: [] });
+
+  hub.settings.set("agentPreferences", { claudeAgent: { usageAccess: "allowed" } });
+  const missing = (name: string) => `failed: ${name} is asleep, and what Claude used there was never read. It counts once the VM is back.`;
+  expect(messagesOf(await usage(page(7)))).toEqual([missing("told"), missing("untold")]);
   hub.close();
 });
 
