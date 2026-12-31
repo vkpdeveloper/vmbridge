@@ -33,7 +33,17 @@ function trackerVm(capabilities: Wire = withTrackers) {
   const bindings: Record<string, Wire> = {};
   const asked: { tag: string; payload: Wire }[] = [];
   let made = 0;
-  const vm = { linearDown: false, projects: [] as string[] };
+  const vm = {
+    linearDown: false,
+    projects: [] as string[],
+    /** Its projects have a GitHub issue each too. */
+    github: false,
+    refusesTeams: false,
+    /** T3 takes the next key, but its answer never arrives. */
+    losesAnswer: false,
+    /** What checking a key waits for. */
+    checking: undefined as Promise<void> | undefined,
+  };
   const serial = Math.random().toString(36).slice(2, 8);
 
   const refuse = (reason: string, detail: string) => {
@@ -71,9 +81,14 @@ function trackerVm(capabilities: Wire = withTrackers) {
       const target = addAccount === true ? `${serial}-${++made}` : id;
       if ([...keys].some(([other, key]) => other !== target && key === token)) refuse("failed", "This credential is already connected as another account.");
       keys.set(target, String(token));
+      if (vm.losesAnswer) {
+        vm.losesAnswer = false;
+        throw new Error("The VM disconnected.");
+      }
       return connection(target);
     },
     "issueTrackers.bindProject": ({ projectId, binding, accountId }) => {
+      if (vm.refusesTeams) refuse("failed", "The project binding could not be saved.");
       const current = bindings[String(projectId)];
       if (binding) bindings[String(projectId)] = binding as Wire;
       else if (current && current.accountId === accountId) delete bindings[String(projectId)];
@@ -82,8 +97,11 @@ function trackerVm(capabilities: Wire = withTrackers) {
     "issues.list": (payload) => {
       const entries: Wire[] = [];
       const nextCursors: Record<string, string> = {};
+      const scopes: Wire[] = [];
       const read = vm.projects.filter((id) => !((payload.excludeProjectIds ?? []) as string[]).includes(id));
       for (const projectId of read) {
+        const at = "2026-11-01T00:00:00Z";
+        if (vm.github) entries.push({ tracker: "github", host: "github.com", scope: `acme/${projectId}`, key: "1", title: "on GitHub", projectId, updatedAt: at, createdAt: at });
         const binding = bindings[projectId];
         const who = linear.get(keys.get((binding?.accountId as string | undefined) ?? null) ?? "");
         if (!binding || !who) continue;
@@ -91,9 +109,10 @@ function trackerVm(capabilities: Wire = withTrackers) {
         if (payload.cursors && !(cursor in (payload.cursors as Wire))) continue;
         const key = `${binding.scope}-${payload.cursors ? 1 : 2}`;
         entries.push({ tracker: "linear", host: "linear.app", scope: binding.scope, key, title: `${who.workspace} ${key}`, projectId, updatedAt: "2026-12-01T00:00:00Z", createdAt: "2026-12-01T00:00:00Z" });
+        scopes.push({ projectId, tracker: "linear", host: "linear.app", scope: binding.scope });
         if (!payload.cursors) nextCursors[cursor] = "next";
       }
-      return { viewers: {}, trackers: [], entries, errors: [], nextCursors, scopes: [] };
+      return { viewers: {}, trackers: [], entries, errors: [], nextCursors, scopes };
     },
   };
   const backend = {
@@ -103,7 +122,8 @@ function trackerVm(capabilities: Wire = withTrackers) {
     request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
       if (/subscribe/i.test(tag)) return () => {};
       asked.push({ tag, payload: structuredClone(payload) });
-      queueMicrotask(() => {
+      queueMicrotask(async () => {
+        if (tag === "issueTrackers.connect" && payload.token !== null) await vm.checking;
         try {
           handler({ _tag: "Exit", exit: { _tag: "Success", value: structuredClone(answers[tag]?.(payload) ?? null) } });
         } catch (error) {
@@ -255,6 +275,34 @@ describe("one sign-in to an issue tracker for every VM", () => {
     expect((await ask("issueTrackers.connect", { tracker: "linear", token: "key-acme", addAccount: true })).error).toMatchObject({ detail: "This credential is already connected as another account." });
   });
 
+  test("a key still being checked as its account is disconnected does not bring the account back", async () => {
+    const vms = { vm1: trackerVm() };
+    const { wake, connect, bind, list, ask } = setup(vms);
+    await wake("vm1");
+    await connect("key-acme");
+    await bind("p1", "ENG");
+    let checked = () => {};
+    vms.vm1.vm.checking = new Promise((resolve) => (checked = resolve));
+    const replacing = ask("issueTrackers.connect", { tracker: "linear", token: "key-acme-2" });
+    await settle();
+    await connect(null);
+    checked();
+    expect((await replacing).error).toMatchObject({ detail: "This account was changed or disconnected while its key was checked." });
+    expect(await list()).toMatchObject({ trackers: [{ connected: false }], bindings: {} });
+    expect(vms.vm1.holds()).toEqual({ keys: [], teams: {} });
+  });
+
+  test("a VM that may have taken a key without saying so goes back to the saved one", async () => {
+    const vms = { vm1: trackerVm() };
+    const { wake, connect, ask, list } = setup(vms);
+    await wake("vm1");
+    await connect("key-acme");
+    vms.vm1.vm.losesAnswer = true;
+    expect((await ask("issueTrackers.connect", { tracker: "linear", token: "key-other" })).error).toBeTruthy();
+    expect((await list()).trackers).toMatchObject([{ account: "Robin", workspace: "acme" }]);
+    expect(vms.vm1.holds().keys).toEqual(["key-acme"]);
+  });
+
   test("the key is encrypted at rest, never sent back, and still there after a restart", async () => {
     const vms = { vm1: trackerVm(), vm2: trackerVm() };
     const first = setup(vms);
@@ -316,9 +364,70 @@ describe("tracker issues in the merged list", () => {
     await bind("p2", "ENG", { accountId });
     expect(await titles()).toEqual(["acme ENG-2", "other ENG-2"]);
     // Each VM's T3 has an ID of its own for the account, which it also puts in the cursors.
-    const { nextCursors } = (await ask("issues.list", { state: "open" })).value;
+    const { nextCursors, scopes } = (await ask("issues.list", { state: "open" })).value;
+    expect(scopes).toMatchObject([{ projectId: "p1", scope: "ENG" }, { projectId: "p2", scope: "ENG" }]);
     expect(Object.keys(nextCursors as Wire)).toEqual(["linear.app eng", `linear.app ${accountId}/eng`]);
     expect(await titles({ cursors: { [`linear.app ${accountId}/eng`]: "next" } })).toEqual(["other ENG-1"]);
+  });
+});
+
+describe("a VM that still has a project's earlier team", () => {
+  const viewP1: DeviceAccess = { level: "view", projects: ["p1"] };
+  const refused = "The project binding could not be saved.";
+
+  test("shows and files nothing with it, and the list says why, until the VM has the new one", async () => {
+    const vms = { vm1: trackerVm() };
+    const { hub, wake, connect, bind, ask } = setup(vms);
+    const { vm } = vms.vm1;
+    vm.github = true;
+    await wake("vm1");
+    await connect("key-acme");
+    const accountId = (await connect("key-other", { addAccount: true })).accountId;
+    await bind("p1", "ENG");
+    const listed = async (access?: DeviceAccess) => {
+      const { entries, errors, scopes } = (await ask("issues.list", { state: "open", projectId: "p1" }, access)).value as Record<string, Wire[]>;
+      return { titles: entries!.map(({ title }) => title), errors: errors!.map(({ message }) => message), scopes: scopes!.length };
+    };
+    const right = { titles: ["acme ENG-2", "on GitHub"], errors: [], scopes: 1 };
+    expect(await listed(viewP1)).toEqual(right);
+
+    vm.refusesTeams = true;
+    // Another team, then the team of the same name in another workspace, whose issues look alike.
+    for (const change of [() => bind("p1", "OPS"), () => bind("p1", "ENG", { accountId })]) {
+      await change();
+      for (const access of [undefined, viewP1]) expect(await listed(access)).toEqual({ titles: ["on GitHub"], errors: [refused], scopes: 0 });
+    }
+    const issue = { projectId: "p1", tracker: "linear", scope: "ENG" };
+    expect((await ask("issues.detail", { ...issue, key: "ENG-2" }, viewP1)).error).toMatchObject({ detail: refused });
+    expect((await ask("issues.create", { ...issue, title: "New" })).error).toMatchObject({ _tag: "IssueOperationError", detail: refused });
+    expect((await ask("issues.detail", { projectId: "p1", tracker: "github", scope: "acme/p1", key: "1" }, viewP1)).error).toBeUndefined();
+    expect(vms.vm1.asked.filter(({ tag }) => tag === "issues.create")).toEqual([]);
+    // One that is to have no team any more.
+    await ask("issueTrackers.bindProject", { projectId: "p1", binding: null, accountId });
+    expect((await listed(viewP1)).titles).toEqual(["on GitHub"]);
+
+    vm.refusesTeams = false;
+    hub.issueTrackers.retryMs = 0;
+    await bind("p1", "ENG", { accountId });
+    expect(await listed(viewP1)).toEqual({ ...right, titles: ["other ENG-2", "on GitHub"] });
+  });
+
+  test("shows nothing read with the earlier team when that changes meanwhile", async () => {
+    const vms = { vm1: trackerVm() };
+    const { wake, connect, bind, ask } = setup(vms);
+    await wake("vm1");
+    await connect("key-acme");
+    await bind("p1", "ENG");
+    const { backend } = vms.vm1;
+    const { call } = backend;
+    Object.assign(backend, {
+      call: async (tag: string, payload: Wire) => {
+        const value = await call.call(backend, tag, payload);
+        if (tag === "issues.list") await bind("p1", "OPS");
+        return value;
+      },
+    });
+    expect((await ask("issues.list", { state: "open" }, viewP1)).value.entries).toEqual([]);
   });
 });
 

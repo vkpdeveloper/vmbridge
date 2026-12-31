@@ -1778,6 +1778,7 @@ export class Rpc {
     const projectIds = (this.hub.shell().projects ?? []).map((project) => project.id);
     const { issueTrackers } = this.hub;
     await Promise.all([...byVm.keys()].map((vmId) => issueTrackers.ready(vmId)));
+    const reading = new Map([...byVm].flatMap(([vmId, projects]) => projects.map(({ id }) => [id, issueTrackers.reading(vmId, id)] as const)));
     const answers = await this.awakeAnswers<IssueList>(call.tag, (vmId) => {
       const read = byVm.get(vmId)?.map((project) => project.id);
       if (!read) return null;
@@ -1792,6 +1793,11 @@ export class Rpc {
     const scopes = new Map<string, Wire>();
     for (const { vmId, value } of answers) {
       const projects = byVm.get(vmId) ?? [];
+      // A VM that could not be told of a change still reads a project's earlier Linear team, which may be another workspace's.
+      const current = ({ tracker, projectId }: Wire) => {
+        const read = reading.get(String(projectId));
+        return !issueTrackers.shares(tracker) || (read !== undefined && read === issueTrackers.reading(vmId, String(projectId)));
+      };
       if (!value) {
         merged.errors.push(...projects.map((project) => unlisted(project, "Its issues could not be read.")));
         continue;
@@ -1803,12 +1809,12 @@ export class Rpc {
         const problem = issueTrackers.problem(vmId, project.id);
         if (problem) merged.errors.push(unlisted(project, problem));
       }
-      for (const entry of value.entries) {
+      for (const entry of value.entries.filter(current)) {
         const key = JSON.stringify([entry.tracker, entry.host, entry.scope, entry.key, issueTrackers.accountOf(entry.projectId, entry.tracker)]);
         if (!entries.has(key) && projects.some((project) => project.id === entry.projectId)) entries.set(key, entry);
       }
-      for (const scope of value.scopes ?? []) {
-        const key = JSON.stringify([scope.tracker, scope.host, scope.scope]);
+      for (const scope of (value.scopes ?? []).filter(current)) {
+        const key = JSON.stringify([scope.tracker, scope.host, scope.scope, issueTrackers.accountOf(String(scope.projectId), scope.tracker)]);
         if (!scopes.has(key)) scopes.set(key, scope);
       }
       for (const tracker of value.trackers) {
@@ -2115,6 +2121,8 @@ export class Rpc {
       if (tag.startsWith("issues.") || payload.type === "thread.issue.link") {
         await this.hub.issueTrackers.ready(vmId);
         check();
+        const problem = this.hub.issueTrackers.refusal(vmId, payload);
+        if (problem) throw new Error(problem);
       }
       progress("Preparing the workspace");
       let outgoing = routed.payload;

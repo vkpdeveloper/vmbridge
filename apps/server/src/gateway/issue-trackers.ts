@@ -118,6 +118,8 @@ export class IssueTrackers {
   private stored: string;
   /** One VM's changes run one at a time. */
   private readonly running = new Map<string, Promise<unknown>>();
+  /** The teams each VM's T3 has, by project and with its own IDs for the accounts, as it last said itself. */
+  private readonly teams = new Map<string, Map<string, Binding>>();
   /** VMs that lack something, and why. */
   private readonly failures = new Map<string, { at: number; detail: string }>();
   /** The least time between tries for a VM that lacks something, as T3 asks for linked issues again and again. */
@@ -201,6 +203,11 @@ export class IssueTrackers {
       return await this.queue(vmId, async () => {
         const wanted = { tracker: offered.tracker, id, version: crypto.randomUUID(), token, fields };
         const status = await this.signIn(vmId, backend, wanted, replaced);
+        if (replaced && !this.saved.accounts.includes(replaced)) {
+          // Takes the key off the VM again.
+          this.save();
+          throw new Error("This account was changed or disconnected while its key was checked.");
+        }
         // What T3 kept of the fields, which are the ones the tracker has.
         const account = { ...wanted, fields: status.fields ?? {}, status };
         const index = this.saved.accounts.findIndex((entry) => entry.tracker === tracker && entry.id === id);
@@ -237,6 +244,7 @@ export class IssueTrackers {
 
   forgetVm(vmId: string) {
     this.failures.delete(vmId);
+    this.teams.delete(vmId);
     if (!this.saved.given[vmId]) return;
     this.saved.given = without(this.saved.given, vmId);
     this.persist();
@@ -285,6 +293,7 @@ export class IssueTrackers {
 
     // First out with what is not wanted, a changed key included: T3 refuses a key that another of its accounts still has.
     const bound = new Map(Object.entries({ ...list.bindings, ...list.accountBindings }));
+    this.teams.set(vmId, bound);
     const kept: Given[] = [];
     for (const { accountId, ...status } of [...list.trackers, ...(list.accounts ?? [])]) {
       if (!status.connected) continue;
@@ -314,15 +323,16 @@ export class IssueTrackers {
     }
 
     for (const [projectId, binding] of Object.entries(bindings)) {
-      const given = this.givenFor(vmId, binding);
-      if (!given) continue;
-      const { accountId: _, ...team } = binding;
-      const wanted = { ...team, ...(given.id ? { accountId: given.id } : {}) };
-      if (!isDeepStrictEqual(bound.get(projectId), wanted)) await this.ask(backend, "issueTrackers.bindProject", { projectId, binding: wanted });
-      bound.delete(projectId);
+      const wanted = this.onVm(vmId, binding);
+      if (!wanted || isDeepStrictEqual(bound.get(projectId), wanted)) continue;
+      await this.ask(backend, "issueTrackers.bindProject", { projectId, binding: wanted });
+      bound.set(projectId, wanted);
     }
     for (const [projectId, { accountId }] of bound) {
+      const binding = bindings[projectId];
+      if (binding && this.onVm(vmId, binding)) continue;
       await this.ask(backend, "issueTrackers.bindProject", { projectId, binding: null, ...(accountId ? { accountId } : {}) });
+      bound.delete(projectId);
     }
     this.persist();
     if (failed.length) throw new Error(failed.join(" "));
@@ -331,9 +341,14 @@ export class IssueTrackers {
   /** Signs a VM's T3 in to an account. T3 asks the tracker first, and keeps the key it has when the tracker refuses the new one. */
   private async signIn(vmId: string, backend: Backend, { tracker, id, version, token, fields }: Omit<Account, "status">, replaced?: Account): Promise<Connection> {
     const given = this.saved.given[vmId] ?? [];
-    const before = given.find((entry) => entry.version === replaced?.version)?.id;
-    const target = id === null ? {} : before ? { accountId: before } : { addAccount: true };
-    const { accountId, ...status } = await this.ask<Connections["trackers"][number]>(backend, "issueTrackers.connect", { tracker, token, fields, ...target });
+    const before = given.find((entry) => entry.version === replaced?.version);
+    const target = id === null ? {} : before?.id ? { accountId: before.id } : { addAccount: true };
+    const asked = this.ask<Connections["trackers"][number]>(backend, "issueTrackers.connect", { tracker, token, fields, ...target });
+    const { accountId, ...status } = await asked.catch((error: unknown) => {
+      // T3 may have the new key without having said so. Unknown to VM Bridge, that sign-in is replaced by the next `send`.
+      if (!(error instanceof TrackerRefused)) this.saved.given = { ...this.saved.given, [vmId]: given.filter((entry) => entry !== before) };
+      throw error;
+    });
     const own = accountId ?? null;
     this.saved.given = { ...this.saved.given, [vmId]: [...given.filter((entry) => entry.tracker !== tracker || entry.id !== own), { tracker, id: own, version }] };
     this.persist();
@@ -364,13 +379,42 @@ export class IssueTrackers {
     return account && this.saved.given[vmId]?.find((given) => given.version === account.version);
   }
 
+  /** A binding as a VM's T3 has it. Undefined while it is not signed in to the account. */
+  private onVm(vmId: string, binding: Binding): Binding | undefined {
+    const given = this.givenFor(vmId, binding);
+    const { accountId: _, ...team } = binding;
+    return given && { ...team, ...(given.id ? { accountId: given.id } : {}) };
+  }
+
+  /** Whether a tracker is one that every VM shares a sign-in for, rather than a git host's own. */
+  shares(tracker: unknown) {
+    return this.saved.trackers.some((entry) => entry.tracker === tracker);
+  }
+
+  /**
+   * Says what a VM's T3 reads a project's team with, to tell whether that changed meanwhile. Undefined unless the VM
+   * has said it has the project's current team and account: one that could not be told still reads with the earlier ones.
+   */
+  reading(vmId: string, projectId: string): string | undefined {
+    const binding = this.saved.bindings[projectId];
+    const wanted = binding && this.onVm(vmId, binding);
+    const teams = this.teams.get(vmId);
+    if (!teams || (binding && !wanted) || !isDeepStrictEqual(teams.get(projectId), wanted)) return undefined;
+    return JSON.stringify([binding, binding && this.givenFor(vmId, binding)?.version]);
+  }
+
+  /** Why a VM must not get a request about an issue: it would answer it for a team or workspace that is not the project's now. */
+  refusal(vmId: string, { tracker, projectId }: Wire) {
+    return this.shares(tracker) ? this.problem(vmId, String(projectId)) : undefined;
+  }
+
   /** Why the VM that reads a project cannot read its team. The project's other issues list all the same. */
   problem(vmId: string, projectId: string): string | undefined {
     const binding = this.saved.bindings[projectId];
-    if (!binding || this.givenFor(vmId, binding)) return undefined;
+    if (!binding || this.reading(vmId, projectId) !== undefined) return undefined;
     const name = this.saved.trackers.find(({ tracker }) => tracker === binding.tracker)?.displayName ?? binding.tracker;
     if (this.hub.store.vmOwn(vmId)?.separate) return `This repository is kept separate, so its VM does not get your ${name} sign-in.`;
-    return this.failures.get(vmId)?.detail ?? `Its VM is not signed in to ${name}.`;
+    return this.failures.get(vmId)?.detail ?? (this.givenFor(vmId, binding) ? `Its VM does not have its ${name} team yet. Try again in a minute.` : `Its VM is not signed in to ${name}.`);
   }
 
   /** The account a project's issues in a tracker are read with. Two workspaces can both have a team ENG, with an ENG-1 each. */
