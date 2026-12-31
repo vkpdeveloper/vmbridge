@@ -587,11 +587,12 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
    */
   async function restoring(from: string, body: CreateRequest) {
     const { snapshot } = await json<{ snapshot: Snapshot }>("GET", snapshotPath(from));
-    const [first] = snapshot.paths ?? [];
+    const [first, home] = snapshot.paths ?? [];
     if (snapshot.status !== "ready" || !first) throw fail("The snapshot no longer exists", "not_found");
     return {
       body: { ...body, only: [snapshot.provider], ignore: [], minDiskGib: undefined, requirePause: undefined },
-      script: first === "/workspace" ? `${readyScript()}\n${restoreOpenCodeScript}` : readyScript(`${first}/${savedDir}`),
+      // With the home folder saved, what `savedOpenCode` holds is older: left by a save that failed before the VM moved here.
+      script: first === "/workspace" ? [readyScript(), ...(home ? [] : [restoreOpenCodeScript])].join("\n") : readyScript(`${first}/${savedDir}`),
     };
   }
 

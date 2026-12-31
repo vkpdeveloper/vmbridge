@@ -249,6 +249,12 @@ describe("ComputeSDK sleep", () => {
     expect(commands().join("\n")).toContain('cp -a /workspace/.vmbridge/opencode-home/. "$HOME/.local/share/opencode/"');
   });
 
+  test("a snapshot that has the home folder never gets an older copy of OpenCode's sessions laid over it", async () => {
+    const { driver, commands } = fake();
+    await driver.wake({ ...input, sandboxId: "box-1", checkpoint: "snap-1" });
+    expect(commands().join("\n")).not.toContain("opencode-home");
+  });
+
   test("OpenCode's sessions survive the copy out of one home folder and into the next, more than once", async () => {
     const machine = mkdtempSync(join(tmpdir(), "vmbridge-opencode-"));
     try {
