@@ -172,6 +172,30 @@ test("a thread whose message waits for a sign-in moves only once that message is
   expect(tags.filter((tag) => tag === "orchestration.dispatchCommand")).toHaveLength(1);
 });
 
+test("a message that would have to wait is refused while its thread moves, and held again after", async () => {
+  const t = setup();
+  t.hub.mergeVmProviders("source", [{ instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true, status: "warning", auth: { status: "unauthenticated" }, models: [], checkedAt: "2026-12-31T00:00:00.000Z" }]);
+  const send = () => t.call("orchestration.dispatchCommand", { type: "message.dispatch", commandId: crypto.randomUUID(), threadId: "original", modelSelection: { instanceId: "antigravity", model: "m" } });
+  const waiting = Promise.withResolvers<unknown>();
+  t.replies.set("threadHandoff.options", () => waiting.promise);
+  const moving = t.call("threads.moveWorkspace", move);
+  await Bun.sleep(5);
+  // `call` numbers requests by the replies so far, and the move has none yet.
+  t.sent.push({});
+  expect(JSON.stringify(await send())).toContain("moving to another VM");
+  expect(t.store.heldCommands("source")).toEqual([]);
+  waiting.resolve({ options: t.options });
+  await moving;
+  expect(t.requests.some((row) => row.tag === "threadHandoff.start")).toBe(true);
+
+  expect(await send()).toMatchObject({ _tag: "Success" });
+  expect(t.store.heldCommands("source")).toHaveLength(1);
+  // T3 can also go on with an import nobody waits for any more.
+  t.hub.vmThreads("source").find((row) => row.id === "original")!.handoff = { ...departed, state: "departing" };
+  expect(JSON.stringify(await send())).toContain("moving to another VM");
+  expect(t.store.heldCommands("source")).toHaveLength(1);
+});
+
 test("interrupt during preflight cannot start a transfer, send a late reply or leak either lease", async () => {
   const t = setup();
   const waiting = Promise.withResolvers<unknown>();

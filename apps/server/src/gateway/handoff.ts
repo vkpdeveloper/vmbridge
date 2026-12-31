@@ -31,6 +31,7 @@ export class ThreadHandoffs {
     const key = String(id);
     const release = this.hub.fleet.lease(source);
     let stop: (() => void) | undefined;
+    let endMove = () => {};
     const cancel = () => {
       controller.abort();
       stop?.();
@@ -48,6 +49,7 @@ export class ThreadHandoffs {
         if (this.hub.waitsBehindHeld(source, threadId)) {
           return failure(call, "A message in this thread is still waiting to be sent. If the thread asks you to sign in, do that first, then move it.");
         }
+        endMove = this.hub.startMove(threadId);
       }
       if (tag === "threadHandoff.start") {
         const route = this.hub.settings.get("peerRoutes").find((row) => row.source === source && row.environmentId === payload.environmentId && row.bearerHash);
@@ -94,6 +96,7 @@ export class ThreadHandoffs {
       if (connected()) failure(call, destination && error instanceof Error ? error.message : "The thread's VM could not complete the handoff.", "failed");
     } finally {
       if (client.cancels.get(key) === cancel) client.cancels.delete(key);
+      endMove();
       release();
     }
   }

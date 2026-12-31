@@ -199,6 +199,8 @@ export class Hub extends EventEmitter<HubEvents> {
    * launch nobody saw the end of, as after a dropped connection or a restart: only its VM's list then says it exists.
    */
   private readonly firstLaunches = new Map<string, "running" | "done">();
+  /** Moves of threads to another VM in progress (see `startMove`). */
+  private readonly moves = new Set<{ threadId: string }>();
   private readonly configs: Map<string, ServerConfig>;
   private readonly schedules: Map<string, ScheduledTasks>;
   private readonly scheduledStarts = new Map<string, { at: number; failures: number; running: boolean }>();
@@ -736,6 +738,9 @@ export class Hub extends EventEmitter<HubEvents> {
     const vm = vmId ? this.store.vm(vmId) : null;
     // No VM holds this thread any more (removed, or lost by the provider), so there is nothing left to change.
     if (!vm || vm.state === "gone") return this.sequence;
+    if (normalized.type === "message.dispatch" && threadId && this.isMoving(vm.id, threadId)) {
+      throw new Error("This thread is moving to another VM. Send the message there once it has moved.");
+    }
     const commandId = str(normalized.commandId) ?? crypto.randomUUID();
     if (normalized.type === "thread.delete" && threadId) {
       this.antigravity.clearPendingForThread(threadId);
@@ -847,6 +852,20 @@ export class Hub extends EventEmitter<HubEvents> {
     if (launch) return launch === "running";
     const reported = this.reported.get(vmId);
     return !reported || !threadsOf(reported).some((row) => row.id === threadId);
+  }
+
+  /** Until the returned function is called, no message is held for the thread, as it would stay behind on the old VM. */
+  startMove(threadId: string) {
+    const move = { threadId };
+    this.moves.add(move);
+    return () => void this.moves.delete(move);
+  }
+
+  /** T3 goes on with an import by itself, also once nobody waits for it, and its thread is `departing` until then. */
+  private isMoving(vmId: string, threadId: string) {
+    if ([...this.moves].some((move) => move.threadId === threadId)) return true;
+    const row = this.vmThreads(vmId).find((thread) => thread.id === threadId);
+    return (row?.handoff as Wire | undefined)?.state === "departing";
   }
 
   /** Whether a message to a thread has to wait behind one held for it, as for a sign-in, to reach T3 after it. */

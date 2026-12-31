@@ -362,6 +362,14 @@ export class AntigravityAuthManager {
     return !entry && this.missing.get(backend)?.has(instanceId) ? "unavailable" : reportedAuth(entry, false);
   }
 
+  /** Whether a message has to be held, as its VM is signed out, or must first be asked whether it is. */
+  mustHold(payload: Wire, vmId: string, backend: Backend) {
+    const instanceId = this.targetInstance(payload, vmId);
+    if (!instanceId) return false;
+    const auth = this.knownAuth(vmId, backend, instanceId);
+    return auth === undefined || auth === "signed-out";
+  }
+
   /**
    * Checks whether `vmId` is signed in for Antigravity `instanceId`.
    * A passive `unknown` status (or missing initial provider snapshot) after boot is inconclusive,

@@ -1072,6 +1072,27 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
       h.close();
     });
 
+    test("a message sent before another device switches the model keeps its model and its place", async () => {
+      const check = Promise.withResolvers<Wire>();
+      const h = oneVm(unknown, (tag) => (tag === "server.refreshProviders" ? check.promise : undefined));
+      h.store.setThreadVm("t-ag", "vm1");
+      const shell = h.hub as unknown as { applyShell(vmId: string, item: Wire): void };
+      shell.applyShell("vm1", { kind: "snapshot", snapshot: { projects: [], threads: [{ id: "t-ag", modelSelection: onAntigravity }], archivedThreads: [] } });
+      const other = h.makeClient("device-2");
+
+      const { modelSelection: _none, ...first } = validMessage({ commandId: "first", threadId: "t-ag", modelSelection: undefined });
+      expect((await h.device.call("orchestration.dispatchCommand", first))._tag).toBe("Success");
+      await other.call("orchestration.dispatchCommand", { type: "thread.model-selection.set", commandId: "switch", threadId: "t-ag", modelSelection: onCodex });
+      await other.call("orchestration.dispatchCommand", validMessage({ commandId: "second", threadId: "t-ag", modelSelection: onCodex }));
+      expect(h.sent).toEqual([]);
+
+      check.resolve({ providers: [signedIn] });
+      await Bun.sleep(10);
+      expect(h.sent).toEqual(["first", "switch", "second"]);
+      expect(h.vm.requests.find((r) => r.payload.commandId === "first")!.payload.modelSelection).toEqual(onAntigravity);
+      h.close();
+    });
+
     test("a message whose thread is deleted during the check is neither sent nor given a card", async () => {
       for (const answer of [signedIn, signedOut]) {
         const check = Promise.withResolvers<Wire>();

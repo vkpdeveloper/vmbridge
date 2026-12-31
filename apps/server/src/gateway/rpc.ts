@@ -2090,27 +2090,15 @@ export class Rpc {
           }
         } else if (tag === "orchestration.dispatchCommand" && outgoing.type === "message.dispatch") {
           const threadId = str(outgoing.threadId);
-          // If an earlier prompt for this thread is waiting for Antigravity sign-in, queue later messages behind it in order.
-          if (threadId && this.hub.waitsBehindHeld(vmId, threadId)) {
+          // Held before the VM is asked anything, as the thread's model can change and later messages can come meanwhile.
+          // The replay asks, then sends it or shows the sign-in card. Later messages queue behind it.
+          if (threadId && (this.hub.waitsBehindHeld(vmId, threadId) || this.hub.antigravity.mustHold(outgoing, vmId, backend))) {
             routed.claim?.();
             detach();
             const sequence = this.hub.holdCommand(outgoing, "antigravity", true);
             void this.hub.replayHeld(vmId);
             release();
             return this.reply(call, { sequence });
-          }
-          const agInstance = this.hub.antigravity.targetInstance(outgoing, vmId);
-          if (agInstance) {
-            const auth = await this.hub.antigravity.verifyVmAuth(vmId, backend, agInstance, signal);
-            check();
-            if (holdsForSignIn(auth)) {
-              routed.claim?.();
-              detach();
-              const sequence = this.hub.holdCommand(outgoing, "antigravity", true);
-              if (threadId) this.hub.antigravity.ensurePendingThread(threadId, vmId, agInstance, str(outgoing.commandId));
-              release();
-              return this.reply(call, { sequence });
-            }
           }
         }
       }
