@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
@@ -78,6 +78,10 @@ interface FakeVmControls {
   backend: Backend;
   requests: { tag: string; payload: Wire }[];
   emitAuth: (state: Wire) => void;
+  /** Sends an item on every open thread stream. */
+  emitThread: (item: Wire) => void;
+  /** Drops the socket: open requests end with a failure that is not T3's answer. */
+  disconnect: () => void;
   setLastAuthSnapshot: (state: Wire | null) => void;
   setProviders: (providers: ProviderEntry[]) => void;
 }
@@ -97,6 +101,10 @@ function fakeVm(options: {
 }): FakeVmControls {
   const requests: { tag: string; payload: Wire }[] = [];
   const authListeners = new Set<(frame: Frame) => void>();
+  const threadListeners = new Set<(frame: Frame) => void>();
+  const openRequests = new Set<(frame: Frame) => void>();
+  let open = true;
+  const failure = (defect: string): Frame => ({ _tag: "Exit", requestId: "req", exit: { _tag: "Failure", cause: [{ _tag: "Die", defect }] } });
   let currentProviders = options.providers;
   let lastAuthSnapshot: Wire | null = options.initialAuthSnapshot ?? null;
 
@@ -107,6 +115,14 @@ function fakeVm(options: {
       for (const listener of [...authListeners]) {
         listener({ _tag: "Chunk", requestId: "sub", values: [state] });
       }
+    },
+    emitThread: (item) => {
+      for (const listener of [...threadListeners]) listener({ _tag: "Chunk", requestId: "sub", values: [item] });
+    },
+    disconnect: () => {
+      open = false;
+      for (const handler of [...openRequests]) handler(failure("The VM disconnected."));
+      openRequests.clear();
     },
     setLastAuthSnapshot: (state) => {
       lastAuthSnapshot = state;
@@ -146,6 +162,9 @@ function fakeVm(options: {
   };
 
   controls.backend = {
+    get open() {
+      return open;
+    },
     request: (tag: string, payload: Wire, handler: (frame: Frame) => void) => {
       requests.push({ tag, payload });
       if (tag === "provider.auth.subscribe") {
@@ -160,6 +179,7 @@ function fakeVm(options: {
       }
       if (tag === "orchestration.subscribeThread") {
         const threadId = String(payload.threadId);
+        threadListeners.add(handler);
         queueMicrotask(() =>
           handler({
             _tag: "Chunk",
@@ -167,21 +187,17 @@ function fakeVm(options: {
             values: [{ kind: "snapshot", snapshotSequence: 5, projection: options.projection?.(threadId) ?? baseProjection(threadId) }],
           }),
         );
-        return () => {};
+        return () => threadListeners.delete(handler);
       }
-      queueMicrotask(() => {
-        try {
-          const val = handleAnswer(tag, payload);
-          handler({ _tag: "Exit", requestId: "req", exit: { _tag: "Success", value: val } });
-        } catch (error) {
-          handler({
-            _tag: "Exit",
-            requestId: "req",
-            exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: error instanceof Error ? error.message : String(error) }] },
-          });
-        }
-      });
-      return () => {};
+      openRequests.add(handler);
+      const answer = (frame: Frame) => openRequests.delete(handler) && handler(frame);
+      void Promise.resolve()
+        .then(() => handleAnswer(tag, payload))
+        .then(
+          (value) => answer({ _tag: "Exit", requestId: "req", exit: { _tag: "Success", value } }),
+          (error: unknown) => answer(failure(error instanceof Error ? error.message : String(error))),
+        );
+      return () => openRequests.delete(handler);
     },
     call: async (tag: string, payload: Wire) => {
       requests.push({ tag, payload });
@@ -698,6 +714,7 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
     h.backends.vm1 = vm1.backend;
     h.store.updateVm("vm1", { state: "ready" });
     await h.hub.replayHeld("vm1");
+    await Bun.sleep(10);
     expect(vm1.requests.some((r) => r.tag === "server.refreshProviders" && r.payload.refreshModels === true)).toBe(true);
     expect(vm1.requests.some((r) => r.tag === "orchestration.dispatchCommand")).toBe(true);
     expect(h.hub.antigravity.pendingForThread("t-unknown", "vm1")).toBeUndefined();
@@ -984,5 +1001,248 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
     expect(agAfter.installed).toBe(false);
     expect(agAfter.models).toEqual([]);
     h.close();
+  });
+
+  describe("messages held for a sign-in", () => {
+    const signedOut = agProvider("unauthenticated", "2026-12-31T00:00:00.000Z");
+    const unknown = agProvider("unknown", "2026-12-31T00:00:00.000Z");
+    const signedIn = agProvider("authenticated", "2026-12-31T00:05:00.000Z", realModels);
+    const onAntigravity = { instanceId: "antigravity", model: "gemini-4-neon" };
+    const onCodex = { instanceId: "codex", model: "gpt-6.3-astra" };
+
+    /** One VM that is up, with the commands T3 got. `answer` answers what the test is about. */
+    function oneVm(reported: ProviderEntry, answer: (tag: string, payload: Wire) => unknown = () => undefined) {
+      const sent: string[] = [];
+      const vm = fakeVm({
+        providers: [reported],
+        onRequest: (tag, payload) => {
+          if (tag === "orchestration.dispatchCommand") sent.push(String(payload.commandId));
+          return answer(tag, payload);
+        },
+      });
+      const h = setupHarness({ vm1: { backend: vm.backend, providers: [reported] } });
+      const device = h.makeClient("device-1");
+      const hold = (commandId: string, threadId: string, modelSelection: Wire) => {
+        h.store.setThreadVm(threadId, "vm1");
+        h.hub.holdCommand(validMessage({ commandId, threadId, modelSelection }), "antigravity", true);
+      };
+      return { ...h, vm, sent, device, hold };
+    }
+
+    /** `oneVm` with a repository, so threads can be launched on it. */
+    function launching(answer: (tag: string, payload: Wire) => unknown) {
+      const h = oneVm(signedOut, answer);
+      h.store.insertProject({ id: "p1", url: "https://github.com/acme/repo.git", title: "Repo", branch: "main", createdAt: 1 });
+      h.store.addProjectVm("p1", "vm1");
+      h.store.setCheckout("p1", "vm1", "/workspace/repo");
+      (h.fleet as unknown as Wire).placeThread = async (_projectId: string, options: { placed: (id: string) => void }) => {
+        options.placed("vm1");
+        return { vmId: "vm1", notice: null };
+      };
+      const launch = (overrides: Wire = {}) =>
+        h.device.call("orchestration.launchThread", {
+          commandId: "launch-1",
+          projectId: "p1",
+          threadId: "t-new",
+          title: "New",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          modelSelection: onAntigravity,
+          initialMessage: { text: "First prompt", attachments: [] },
+          ...overrides,
+        });
+      return { ...h, launch };
+    }
+
+    test("a slow sign-in check holds up only its own thread, whose later messages stay in order", async () => {
+      const check = Promise.withResolvers<Wire>();
+      const h = oneVm(unknown, (tag) => (tag === "server.refreshProviders" ? check.promise : undefined));
+      h.hold("ag-1", "t-ag", onAntigravity);
+      h.hold("codex-1", "t-codex", onCodex);
+      await h.hub.replayHeld("vm1");
+      expect(h.sent).toEqual(["codex-1"]);
+
+      await h.device.call("orchestration.dispatchCommand", validMessage({ commandId: "ag-2", threadId: "t-ag", modelSelection: onAntigravity }));
+      expect(h.sent).toEqual(["codex-1"]);
+
+      check.resolve({ providers: [signedIn] });
+      await Bun.sleep(10);
+      expect(h.sent).toEqual(["codex-1", "ag-1", "ag-2"]);
+      expect(h.hub.antigravity.pendingForThread("t-ag", "vm1")).toBeUndefined();
+      h.close();
+    });
+
+    test("a message whose thread is deleted during the check is neither sent nor given a card", async () => {
+      for (const answer of [signedIn, signedOut]) {
+        const check = Promise.withResolvers<Wire>();
+        const h = oneVm(unknown, (tag) => (tag === "server.refreshProviders" ? check.promise : undefined));
+        h.hold("ag-1", "t-ag", onAntigravity);
+        await h.hub.replayHeld("vm1");
+        h.hub.holdCommand({ type: "thread.delete", commandId: "delete-1", threadId: "t-ag" });
+        check.resolve({ providers: [answer] });
+        await Bun.sleep(10);
+        expect(h.sent).toEqual(["delete-1"]);
+        expect(h.hub.antigravity.pendingForThread("t-ag", "vm1")).toBeUndefined();
+        h.close();
+      }
+    });
+
+    test("a check the VM does not answer keeps the message, and its card asks again", async () => {
+      let up = false;
+      const h = oneVm(unknown, (tag) => {
+        if (tag !== "server.refreshProviders") return undefined;
+        if (!up) throw new Error("timed out");
+        return { providers: [signedIn] };
+      });
+      h.hold("ag-1", "t-ag", onAntigravity);
+      await h.hub.replayHeld("vm1");
+      await Bun.sleep(10);
+      expect(h.sent).toEqual([]);
+      const card = h.hub.antigravity.pendingForThread("t-ag", "vm1")!;
+      const start = () => h.device.call("provider.mcpSignIn.start", { threadId: "t-ag", providerThreadId: card.providerThreadId, server: ANTIGRAVITY_SERVER });
+      expect(errOf(await start()).detail).toBe("The VM did not answer the Antigravity sign-in check. Try again.");
+      expect(h.store.heldCommands("vm1")).toHaveLength(1);
+
+      up = true;
+      expect(okValue(await start()).signedInAt).toBeString();
+      await Bun.sleep(10);
+      expect(h.sent).toEqual(["ag-1"]);
+      h.close();
+    });
+
+    test("whoever waits for a replay also waits for what a sign-in during it lets go out", async () => {
+      const other = Promise.withResolvers<Wire>();
+      const h = oneVm(signedOut, (tag, payload) => (payload.commandId === "codex-1" ? other.promise : undefined));
+      h.hold("ag-1", "t-ag", onAntigravity);
+      h.hold("codex-1", "t-codex", onCodex);
+      const waiting = h.hub.afterHeld("vm1", {}).then(() => [...h.sent]);
+      await Bun.sleep(5);
+      h.hub.mergeVmProviders("vm1", [signedIn]);
+      other.resolve({ sequence: 5 });
+      expect(await waiting).toEqual(["codex-1", "ag-1"]);
+      h.close();
+    });
+
+    test("a sign-in that ends during a launch sends the first message once, after the thread exists", async () => {
+      const launched = Promise.withResolvers<void>();
+      const h = launching((tag, payload) => (tag === "orchestration.launchThread" ? launched.promise.then(() => ({ threadId: payload.threadId, resumed: false })) : undefined));
+      const answer = h.launch();
+      await Bun.sleep(10);
+      h.hub.mergeVmProviders("vm1", [signedIn]);
+      await Bun.sleep(10);
+      expect(h.sent).toEqual([]);
+      launched.resolve();
+      await answer;
+      await Bun.sleep(10);
+      expect(h.sent).toEqual(["launch-1:initial-message"]);
+      h.close();
+    });
+
+    test("a launch T3 refuses drops its first message", async () => {
+      const h = launching((tag) => {
+        if (tag === "orchestration.launchThread") throw new Error("No such branch.");
+      });
+      expect((await h.launch())._tag).toBe("Failure");
+      expect(h.store.heldCommands("vm1")).toEqual([]);
+      expect(h.hub.antigravity.pendingForThread("t-new", "vm1")).toBeUndefined();
+      h.close();
+    });
+
+    test("a connection lost during a launch keeps the first message until the VM lists the thread", async () => {
+      const h = launching((tag) => (tag === "orchestration.launchThread" ? new Promise(() => {}) : undefined));
+      const answer = h.launch();
+      await Bun.sleep(10);
+      h.vm.disconnect();
+      expect((await answer)._tag).toBe("Failure");
+      expect(h.store.heldCommands("vm1").map((held) => held.id)).toEqual(["launch-1:initial-message"]);
+
+      // Back, and signed in: T3 may not have made the thread yet.
+      const sent: string[] = [];
+      const back = fakeVm({ providers: [signedIn], onRequest: (tag, payload) => void (tag === "orchestration.dispatchCommand" && sent.push(String(payload.commandId))) });
+      h.backends.vm1 = back.backend;
+      h.hub.mergeVmProviders("vm1", [signedIn]);
+      await h.hub.replayHeld("vm1");
+      expect(sent).toEqual([]);
+
+      const shell = h.hub as unknown as { applyShell(vmId: string, item: Wire): void };
+      shell.applyShell("vm1", { kind: "snapshot", snapshot: { projects: [], threads: [{ id: "t-new", title: "New" }], archivedThreads: [] } });
+      await Bun.sleep(10);
+      expect(sent).toEqual(["launch-1:initial-message"]);
+      h.close();
+    });
+
+    test("launching again after a lost connection sends the first message once", async () => {
+      let answers = false;
+      const h = launching((tag, payload) => {
+        if (tag !== "orchestration.launchThread") return undefined;
+        return answers ? { threadId: payload.threadId, resumed: true } : new Promise(() => {});
+      });
+      const answer = h.launch();
+      await Bun.sleep(10);
+      h.vm.disconnect();
+      await answer;
+      answers = true;
+      h.hub.mergeVmProviders("vm1", [signedIn]);
+      expect((await h.launch())._tag).toBe("Success");
+      await Bun.sleep(10);
+      expect(h.sent).toEqual(["launch-1:initial-message"]);
+      expect(h.vm.requests.filter((r) => r.tag === "orchestration.launchThread").every((r) => r.payload.initialMessage === undefined)).toBe(true);
+      h.close();
+    });
+
+    test("the card goes away though an event overtakes the thread's fresh copy", async () => {
+      const h = oneVm(signedOut);
+      h.store.setThreadVm("t-ag", "vm1");
+      h.hub.antigravity.ensurePendingThread("t-ag", "vm1", "antigravity");
+      const { id, promise } = h.device.send("orchestration.subscribeThread", { threadId: "t-ag" });
+      await promise;
+      await Bun.sleep(5);
+      const cards = () => h.device.chunksOf(id).filter((item) => item.kind === "snapshot").map((item) => (item.projection as Projection).turnItems!.length);
+      expect(cards()).toEqual([1]);
+
+      const copies = [5, 6];
+      const json = async () => {
+        const snapshotSequence = copies.shift()!;
+        if (snapshotSequence === 5) h.vm.emitThread({ kind: "event", sequence: 6 });
+        return { projection: baseProjection("t-ag"), snapshotSequence };
+      };
+      Object.assign(h.vm.backend, { json });
+      h.hub.antigravity.clearPendingForThread("t-ag");
+      await Bun.sleep(400);
+      expect(cards()).toEqual([1, 0]);
+      expect(copies).toEqual([]);
+      h.close();
+    });
+
+    test("a sign-in that cannot start, or whose code the VM never answers, ends with an error and leaves nothing open", async () => {
+      const state = { instanceId: "antigravity", phase: "waiting", flowId: "flow-1", authorizationUrl: "https://accounts.google.com/o/oauth2/auth?state=s1", expiresAt: null, message: null };
+      const h = oneVm(signedOut, (tag) => {
+        if (tag === "provider.auth.start") return state;
+        if (tag === "provider.auth.respond") return new Promise(() => {});
+      });
+      h.store.setThreadVm("t-ag", "vm1");
+      const card = h.hub.antigravity.ensurePendingThread("t-ag", "vm1", "antigravity");
+      const request = { threadId: "t-ag", providerThreadId: card.providerThreadId, server: ANTIGRAVITY_SERVER };
+
+      const { request: working } = h.vm.backend;
+      h.vm.backend.request = () => {
+        throw new Error("VM vm1 is disconnected. Nothing was sent.");
+      };
+      expect(errOf(await h.device.call("provider.mcpSignIn.start", request)).detail).toBe("VM vm1 is disconnected. Nothing was sent.");
+      expect(h.leases()).toBe(0);
+      h.vm.backend.request = working;
+
+      expect(okValue(await h.device.call("provider.mcpSignIn.start", request)).authorizationUrl).toBe(state.authorizationUrl);
+      const deadline = new AbortController();
+      const timeout = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+      const completing = h.device.call("provider.mcpSignIn.complete", { ...request, callbackUrl: "bare-code" });
+      await Bun.sleep(5);
+      deadline.abort();
+      expect(errOf(await completing).detail).toBe("The VM did not answer in time. Try again.");
+      expect(h.device.client.cancels.size).toBe(0);
+      timeout.mockRestore();
+      h.close();
+      expect(h.leases()).toBe(0);
+    });
   });
 });

@@ -18,7 +18,7 @@ import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import { needMemoryPath } from "../vm/memory-skill.ts";
 import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
-import { AntigravityAuthManager, isAntigravityProvider, isAntigravitySignedIn, normalizeAntigravityPayload } from "./antigravity.ts";
+import { AntigravityAuthManager, firstMessageSuffix, isAntigravityProvider, isAntigravitySignedIn, normalizeAntigravityPayload } from "./antigravity.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
 import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
 import { codexApprovals, revokeApprovals, sendRevokes } from "./codex-approvals.ts";
@@ -190,6 +190,15 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly replaying = new Map<string, Promise<void>>();
   /** VMs that need another replay pass as soon as the current pass ends (e.g. after sign-in completes mid-replay). */
   private readonly replayAgain = new Set<string>();
+  /** Per VM, the threads its latest replay skipped, as their first held message waits for a sign-in or for its launch. */
+  private readonly skipped = new Map<string, Set<string>>();
+  /** Held messages whose VM is being asked whether it is signed in to Antigravity. */
+  private readonly authChecks = new Set<string>();
+  /**
+   * Launches sent without their first message, by thread (see `holdFirstMessage`). A thread in neither state has a
+   * launch nobody saw the end of, as after a dropped connection or a restart: only its VM's list then says it exists.
+   */
+  private readonly firstLaunches = new Map<string, "running" | "done">();
   private readonly configs: Map<string, ServerConfig>;
   private readonly schedules: Map<string, ScheduledTasks>;
   private readonly scheduledStarts = new Map<string, { at: number; failures: number; running: boolean }>();
@@ -518,6 +527,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const told = updated ? [updated] : item.kind === "snapshot" && !enrichment ? threadsOf(reported) : [];
     if (before) for (const thread of told) this.emit("thread", vmId, thread, before.get(thread.id));
     if (updated) this.refreshProjectionSoon(vmId, updated.id);
+    // A first message whose launch nobody saw the end of goes out once the VM lists its thread.
+    if (told.some((thread) => !before?.has(thread.id)) && this.firstMessages(vmId).length) void this.replayHeld(vmId);
     const backend = this.fleet.backend(vmId);
     if (item.kind === "snapshot" && !enrichment && backend) void this.saveThreads(vmId, backend, reported, connectSaveMs);
     if (backend && ((item.kind === "snapshot" && !enrichment) || item.kind === "project.updated")) {
@@ -704,6 +715,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.schedules.delete(vmId);
     this.scheduledStarts.delete(vmId);
     this.leftAt.delete(vmId);
+    this.skipped.delete(vmId);
     this.feedbackModes.delete(vmId);
     this.wakeNotices.delete(vmId);
     this.looked.delete(vmId);
@@ -788,18 +800,93 @@ export class Hub extends EventEmitter<HubEvents> {
     const running = this.replaying.get(vmId);
     if (running) {
       this.replayAgain.add(vmId);
-      return running.then(() => (this.replayAgain.has(vmId) ? this.replayHeld(vmId) : undefined));
+      return running;
     }
-    const replay = this.sendHeld(vmId).finally(() => {
-      this.replaying.delete(vmId);
-      if (this.replayAgain.delete(vmId) && this.fleet.backend(vmId)) void this.replayHeld(vmId);
-    });
+    const replay = this.sendAllHeld(vmId).finally(() => this.replaying.delete(vmId));
     this.replaying.set(vmId, replay);
     return replay;
   }
 
+  /** Whoever waits for a replay also waits for the passes asked for during it, so nothing overtakes what they send. */
+  private async sendAllHeld(vmId: string) {
+    do {
+      this.replayAgain.delete(vmId);
+      await this.sendHeld(vmId);
+    } while (this.replayAgain.has(vmId) && this.fleet.backend(vmId));
+    this.replayAgain.delete(vmId);
+  }
+
+  /**
+   * Keeps a new thread's first message until its VM is signed in to Antigravity, while its launch goes out without it.
+   * A retry of the launch replaces the message, so it is never sent twice.
+   */
+  holdFirstMessage(command: Wire, vmId: string) {
+    const threadId = String(command.threadId);
+    for (const held of this.firstMessages(vmId, threadId)) if (held.id !== command.commandId) this.store.dropHeldCommand(held.id);
+    this.store.setThreadVm(threadId, vmId);
+    this.firstLaunches.set(threadId, "running");
+    this.holdCommand(command, "antigravity", true);
+  }
+
+  /** The first messages held for a VM's threads, or for one of them. */
+  firstMessages(vmId: string, threadId?: string) {
+    return this.store.heldCommands(vmId).filter((held) => held.id.endsWith(firstMessageSuffix) && (!threadId || held.payload.threadId === threadId));
+  }
+
+  /** The launch of a thread whose first message is held ended: T3 `started` it, or nobody can tell. */
+  settleFirstLaunch(vmId: string, threadId: string, started: boolean) {
+    if (started) this.firstLaunches.set(threadId, "done");
+    else this.firstLaunches.delete(threadId);
+    void this.replayHeld(vmId);
+  }
+
+  /** Drops a first message whose thread will never need it, as T3 refused the launch or already had the message. */
+  dropFirstMessage(vmId: string, threadId: string) {
+    for (const held of this.firstMessages(vmId, threadId)) this.store.dropHeldCommand(held.id);
+    this.firstLaunches.delete(threadId);
+    this.antigravity.clearPendingForThread(threadId);
+  }
+
+  private awaitsLaunch(vmId: string, threadId: string) {
+    const launch = this.firstLaunches.get(threadId);
+    if (launch) return launch === "running";
+    const reported = this.reported.get(vmId);
+    return !reported || !threadsOf(reported).some((row) => row.id === threadId);
+  }
+
+  /** Whether a message to a thread has to wait behind one held for it, as for a sign-in, to reach T3 after it. */
+  waitsBehindHeld(vmId: string, threadId: string) {
+    if (this.antigravity.pendingForThread(threadId, vmId) || this.skipped.get(vmId)?.has(threadId)) return true;
+    return this.replaying.has(vmId) && this.isHeld(vmId, (held) => held.payload.type === "message.dispatch" && held.payload.threadId === threadId);
+  }
+
+  private isHeld(vmId: string, matches: (held: { id: string; payload: Wire }) => boolean) {
+    return this.store.heldCommands(vmId).some((held) => !this.answered.has(held.id) && matches(held));
+  }
+
+  /**
+   * Asks a VM whether it is signed in to Antigravity for a held message, which can take over a minute, so the messages
+   * of other threads go out meanwhile. Shows the sign-in card when it is not, or did not say: starting from the card
+   * asks again, as does the next replay.
+   */
+  private async checkHeldAuth(vmId: string, backend: Backend, instanceId: string, threadId: string, heldId: string) {
+    if (this.authChecks.has(heldId)) return;
+    this.authChecks.add(heldId);
+    const auth = await this.antigravity.verifyVmAuth(vmId, backend, instanceId).finally(() => this.authChecks.delete(heldId));
+    if (this.fleet.backend(vmId) !== backend) return void this.replayHeld(vmId);
+    // Its thread was deleted meanwhile.
+    if (!this.isHeld(vmId, (held) => held.id === heldId)) return;
+    if (auth === "unverified") {
+      this.traffic.record({ kind: "system", operation: "check Antigravity sign-in", vmId, status: "error", reason: "no answer from the VM, so its message stays held" });
+    }
+    if (auth === "signed-out" || auth === "unverified") this.antigravity.ensurePendingThread(threadId, vmId, instanceId, heldId);
+    else void this.replayHeld(vmId);
+  }
+
   private async sendHeld(vmId: string) {
-    const blockedThreads = new Set<string>();
+    // Later settings and messages of a thread stay behind its message that waits.
+    const skipped = new Set<string>();
+    this.skipped.set(vmId, skipped);
     while (true) {
       const backend = this.fleet.backend(vmId);
       if (!backend) return;
@@ -811,35 +898,30 @@ export class Hub extends EventEmitter<HubEvents> {
           (row) =>
             !this.answered.has(row.id) &&
             (groupsOn || row.payload.type !== "thread.group.set") &&
-            // Preserve strict per-thread ordering: once a thread is waiting for Antigravity sign-in,
-            // later settings/model-selection/messages for that same thread stay behind it.
-            !blockedThreads.has(str(row.payload.threadId) ?? ""),
+            !skipped.has(str(row.payload.threadId) ?? ""),
         );
       if (!held) return;
       const threadId = str(held.payload.threadId);
       const isMessage = held.payload.type === "message.dispatch";
+      const isFirst = held.id.endsWith(firstMessageSuffix);
       if (isMessage && threadId) {
+        if (isFirst && this.awaitsLaunch(vmId, threadId)) {
+          skipped.add(threadId);
+          continue;
+        }
         const agInstance = this.antigravity.targetInstance(held.payload, vmId);
         if (agInstance) {
-          // Fast path: if this thread already has a pending Antigravity card and the VM's cached status
-          // is still unauthenticated, skip immediately without blocking unrelated threads on a 100s refresh.
-          const cached = this.configs.get(vmId)?.providers?.find((p) => p.instanceId === agInstance && p.driver === "antigravity");
-          const alreadyWaiting = this.antigravity.pendingForThread(threadId, vmId) !== undefined;
-          if (alreadyWaiting && cached && str((cached.auth as Wire | undefined)?.status) === "unauthenticated") {
-            blockedThreads.add(threadId);
-            continue;
-          }
-          const auth = await this.antigravity.verifyVmAuth(vmId, backend, agInstance);
-          if (this.fleet.backend(vmId) !== backend) return;
-          if (auth === "signed-out") {
-            blockedThreads.add(threadId);
-            this.antigravity.ensurePendingThread(threadId, vmId, agInstance, held.id);
+          const auth = this.antigravity.knownAuth(vmId, backend, agInstance);
+          if (auth === undefined || auth === "signed-out") {
+            skipped.add(threadId);
+            if (auth) this.antigravity.ensurePendingThread(threadId, vmId, agInstance, held.id);
+            else void this.checkHeldAuth(vmId, backend, agInstance, threadId, held.id);
             continue;
           }
           if (auth === "signed-in") {
             this.antigravity.clearPendingForVm(vmId, agInstance);
           } else {
-            // Unavailable or runtime error: let T3 handle/report it instead of silently stranding the held prompt.
+            // T3 says it cannot run Antigravity, so it gets the message and says why in the thread.
             this.antigravity.clearPendingForThread(threadId);
           }
         }
@@ -858,6 +940,8 @@ export class Hub extends EventEmitter<HubEvents> {
         this.traffic.record({ kind: "system", operation: "replay message.dispatch", vmId, status: "error", reason: `its files could not be sent, tried again later: ${reason}` });
         return;
       }
+      // Its thread was deleted while its files were sent.
+      if (isMessage && !this.isHeld(vmId, (row) => row.id === held.id)) continue;
       const outcome = await backend.call<{ sequence?: number }>("orchestration.dispatchCommand", payload).then(
         (result) => result?.sequence ?? 0,
         (error) => {
@@ -872,6 +956,7 @@ export class Hub extends EventEmitter<HubEvents> {
         this.traffic.record({ kind: "system", operation: replayed, vmId, status: "error", reason: `${what}: ${reason}` });
       }
       if (outcome === "unanswered") return;
+      if (isFirst && threadId) this.firstLaunches.delete(threadId);
       this.noteSetting(held.payload, outcome === "rejected");
       if (outcome === "rejected") this.store.dropHeldCommand(held.id);
       else this.answered.set(held.id, outcome);

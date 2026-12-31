@@ -17,6 +17,8 @@ export const ANTIGRAVITY_PLACEHOLDER_MODEL: Wire = {
   aliases: [ANTIGRAVITY_NATIVE_DEFAULT],
 };
 
+/** Ends the command ID of a launch's first message when it is held apart from the launch. */
+export const firstMessageSuffix = ":initial-message";
 const PROVIDER_THREAD_PREFIX = "vmbridge-antigravity-auth:";
 const PENDING_SNAPSHOT_KEY = "antigravity_pending";
 const AUTH_TTL_MS = 10 * 60_000;
@@ -24,7 +26,8 @@ const REFRESH_TIMEOUT_MS = 100_000;
 const COMPLETE_WAIT_MS = 2 * 60_000;
 const BARE_CODE_RE = /^[\w./~-]{1,2048}$/;
 
-export type AntigravityAuthStatus = "signed-in" | "signed-out" | "unavailable" | "error";
+/** `unverified`: the VM did not answer the check, so nothing is known yet and it is worth asking again. */
+export type AntigravityAuthStatus = "signed-in" | "signed-out" | "unavailable" | "error" | "unverified";
 
 export interface PendingThreadSignIn {
   readonly requestId: string;
@@ -143,6 +146,18 @@ export function isAntigravitySignedIn(entry: ProviderEntry | undefined): boolean
   return auth?.status === "authenticated" && Array.isArray(entry.models) && entry.models.length > 0;
 }
 
+/**
+ * What a VM's report on Antigravity says about its sign-in. `unknown`, and no report at all, are inconclusive after a
+ * boot, but not once the VM `refreshed` it on request.
+ */
+function reportedAuth(entry: ProviderEntry | undefined, refreshed: boolean): AntigravityAuthStatus | undefined {
+  if (isAntigravitySignedIn(entry)) return "signed-in";
+  if (!entry) return refreshed ? "unavailable" : undefined;
+  if (entry.status === "error") return "error";
+  if (entry.enabled !== true || entry.installed !== true) return "unavailable";
+  return refreshed || str((entry.auth as Wire | undefined)?.status) === "unauthenticated" ? "signed-out" : undefined;
+}
+
 function antigravityProviderOnVm(hub: Hub, vmId: string, instanceId: string): ProviderEntry | undefined {
   return hub.nativeConfig(vmId)?.providers?.find((entry) => entry.instanceId === instanceId && entry.driver === ANTIGRAVITY_DRIVER);
 }
@@ -221,6 +236,8 @@ export class AntigravityAuthManager {
   private readonly operations = new Map<string, AuthOperation>();
   /** In-flight live model-refresh checks for inconclusive `unknown` auth after boot. */
   private readonly verifying = new Map<string, Promise<AntigravityAuthStatus>>();
+  /** The instances each connection's VM left out of its answer to a live check, so asking again would not help. */
+  private readonly missing = new WeakMap<Backend, Set<string>>();
   /** In-flight post-sign-in finalization promises per `(vmId, instanceId)`. */
   private readonly finalizing = new Map<string, Promise<boolean>>();
   /** Subscribers notified when a thread's synthetic sign-in overlay is added or removed. */
@@ -336,6 +353,12 @@ export class AntigravityAuthManager {
     return { ...payload, modelSelection: selection };
   }
 
+  /** What the VM's last report says, without asking it. Undefined when only a live check can tell. */
+  knownAuth(vmId: string, backend: Backend, instanceId: string): AntigravityAuthStatus | undefined {
+    const entry = antigravityProviderOnVm(this.hub, vmId, instanceId);
+    return !entry && this.missing.get(backend)?.has(instanceId) ? "unavailable" : reportedAuth(entry, false);
+  }
+
   /**
    * Checks whether `vmId` is signed in for Antigravity `instanceId`.
    * A passive `unknown` status (or missing initial provider snapshot) after boot is inconclusive,
@@ -347,13 +370,8 @@ export class AntigravityAuthManager {
     instanceId: string,
     signal?: AbortSignal,
   ): Promise<AntigravityAuthStatus> {
-    const current = antigravityProviderOnVm(this.hub, vmId, instanceId);
-    if (isAntigravitySignedIn(current)) return "signed-in";
-    if (current) {
-      if (current.status === "error") return "error";
-      if (current.enabled !== true || current.installed !== true) return "unavailable";
-      if (str((current.auth as Wire | undefined)?.status) === "unauthenticated") return "signed-out";
-    }
+    const current = reportedAuth(antigravityProviderOnVm(this.hub, vmId, instanceId), false);
+    if (current) return current;
 
     const key = `${vmId}\n${instanceId}`;
     let check = this.verifying.get(key);
@@ -361,12 +379,9 @@ export class AntigravityAuthManager {
       // Do not bind the shared in-flight check to the first caller's abort signal; individual callers race their own signal.
       check = this.refreshVmAntigravity(vmId, backend, instanceId)
         .then((result): AntigravityAuthStatus => {
-          if (!result.ok) return "error";
-          const entry = result.entry;
-          if (!entry || entry.enabled !== true || entry.installed !== true) return "unavailable";
-          if (entry.status === "error") return "error";
-          if (isAntigravitySignedIn(entry)) return "signed-in";
-          return "signed-out";
+          if (!result.ok) return "unverified";
+          if (!result.entry) this.missing.set(backend, (this.missing.get(backend) ?? new Set<string>()).add(instanceId));
+          return reportedAuth(result.entry, true) ?? "unverified";
         })
         .finally(() => {
           if (this.verifying.get(key) === check) this.verifying.delete(key);
@@ -586,6 +601,9 @@ export class AntigravityAuthManager {
         void this.hub.replayHeld(vmId);
         return reply(call, { authorizationUrl: null, signedInAt: new Date().toISOString() });
       }
+      if (verified === "unverified") {
+        return failTagged(call, mcpSignInError(ANTIGRAVITY_SERVER, "The VM did not answer the Antigravity sign-in check. Try again."));
+      }
       if (verified === "unavailable" || verified === "error") {
         return failTagged(call, mcpSignInError(ANTIGRAVITY_SERVER, "Antigravity is not available on this VM."));
       }
@@ -686,11 +704,12 @@ export class AntigravityAuthManager {
             else resolve({ ok: false, detail: safeErrorDetail(frame, "Antigravity rejected that callback URL or code.") });
           },
         );
-        controller.signal.addEventListener(
+        // A VM that never answers on an open socket would otherwise keep the client waiting for good.
+        AbortSignal.any([controller.signal, AbortSignal.timeout(COMPLETE_WAIT_MS)]).addEventListener(
           "abort",
           () => {
             stop();
-            resolve({ ok: false, detail: "Sign-in cancelled." });
+            resolve({ ok: false, detail: "The VM did not answer in time. Try again." });
           },
           { once: true },
         );
@@ -775,24 +794,23 @@ export class AntigravityAuthManager {
     };
     this.operations.set(key, op);
 
-    op.stopSub = backend.request("provider.auth.subscribe", { instanceId }, (frame) => {
-      if (op.done) return;
-      if (frame._tag === "Exit") {
-        this.endOperation(op, "The VM disconnected during sign-in. Start sign-in again.", false);
-        return;
-      }
-      for (const state of chunks(frame)) {
-        if (op.starting) {
-          // Buffer frames until `provider.auth.start` binds `op.flowId`, so stale terminal snapshots
-          // from an earlier flow can never kill or prematurely succeed this new attempt.
-          op.buffered.push(state);
-        } else {
-          this.applyAuthState(op, state);
-        }
-      }
-    });
-
     try {
+      op.stopSub = backend.request("provider.auth.subscribe", { instanceId }, (frame) => {
+        if (op.done) return;
+        if (frame._tag === "Exit") {
+          this.endOperation(op, "The VM disconnected during sign-in. Start sign-in again.", false);
+          return;
+        }
+        for (const state of chunks(frame)) {
+          if (op.starting) {
+            // Buffer frames until `provider.auth.start` binds `op.flowId`, so stale terminal snapshots
+            // from an earlier flow can never kill or prematurely succeed this new attempt.
+            op.buffered.push(state);
+          } else {
+            this.applyAuthState(op, state);
+          }
+        }
+      });
       const started = await backend.call<Wire>("provider.auth.start", { instanceId }, 30_000, signal);
       if (op.done) return op;
       const startedFlowId = str(started.flowId);
