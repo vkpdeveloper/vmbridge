@@ -47,7 +47,7 @@ const unsupported: Record<Relayed, string> = {
   scheduledTaskGateScripts: "This automation's VM runs a T3 release without gate scripts.",
 };
 
-const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads", "deleteOldToolCalls", "projectSettingsOverrides", "projectProviderInstanceOverrides", "storageCleanup", "storageCleanupRun", "projectWorktreeCleanup", "settledWorktreeCleanup", "agentFeedback"] as const;
+const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads", "deleteOldToolCalls", "projectSettingsOverrides", "projectProviderInstanceOverrides", "storageCleanup", "storageCleanupRun", "projectWorktreeCleanup", "settledWorktreeCleanup", "agentFeedback", "requiredWorktreeBootstrap"] as const;
 type Capability = Relayed | (typeof fleetWide)[number];
 
 const serves = (config: ServerConfig | undefined, capability: Capability) => (config?.environment?.capabilities as Wire | undefined)?.[capability] === true;
