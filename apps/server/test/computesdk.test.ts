@@ -271,7 +271,10 @@ describe("ComputeSDK sleep", () => {
       expect(existsSync(kept)).toBe(false);
 
       mkdirSync(join(machine, "workspace/.vmbridge"), { recursive: true });
-      await run(keepOpenCodeScript, "one");
+      // With no room for a copy of OpenCode's tools, which stay behind, the VM must still be saved.
+      mkdirSync(join(folder("one"), "bin"));
+      writeFileSync(join(folder("one"), "bin/tool"), "x".repeat(100_000));
+      await run(`ulimit -f 16\n${keepOpenCodeScript}`, "one");
       // The save failed, so the VM ran on, and is saved again later.
       writeFileSync(join(folder("one"), "opencode.db"), "second");
       await run(keepOpenCodeScript, "one");

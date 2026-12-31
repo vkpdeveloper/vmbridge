@@ -236,12 +236,12 @@ async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (name: stri
 const asRoot = `root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }`;
 
 /**
- * Copies the sessions from the home folder, `$2`, as the VM runs on if the save fails. OpenCode's logs and tools stay
- * behind. Without VM Bridge's folder no T3 ever ran there.
+ * Copies the sessions from the home folder, `$2`, as the VM runs on if the save fails. OpenCode's logs and tools go first,
+ * so the copy needs no room for them: OpenCode makes them again. Without VM Bridge's folder no T3 ever ran there.
  */
-export const keepOpenCodeScript = `rm -rf ${savedOpenCode} || exit 1
+export const keepOpenCodeScript = `rm -rf ${savedOpenCode} "$2/${openCodeHome}/log" "$2/${openCodeHome}/bin" || exit 1
 if [ -d "$2/${openCodeHome}" ] && [ -d ${root} ]; then
-  cp -a "$2/${openCodeHome}" ${savedOpenCode} && rm -rf ${savedOpenCode}/log ${savedOpenCode}/bin || exit 1
+  cp -a "$2/${openCodeHome}" ${savedOpenCode} || exit 1
 fi`;
 
 /** Moves them to the home folder of the VM's new machine. */
