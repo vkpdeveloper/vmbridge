@@ -1070,8 +1070,8 @@ test("the boot script runs in bash", async () => {
 
 test("the boot script changes the system's settings only on instances VM Bridge launched", () => {
   const script = (launched: boolean) => bootScript("ssh-ed25519 AAAA test", { idleStop: false, launched });
-  for (const setting of ["net.ipv4.tcp_congestion_control=bbr", "kernel.apparmor_restrict_unprivileged_userns=0"]) {
-    expect(script(true)).toContain(`sysctl -qw ${setting}`);
+  for (const [setting, value] of [["tcp_congestion_control", "bbr"], ["apparmor_restrict_unprivileged_userns", "0"]] as const) {
+    expect(script(true)).toContain(`${setting}=${value}`);
     expect(script(false)).not.toContain(setting);
   }
 });
