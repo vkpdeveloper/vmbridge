@@ -31,26 +31,32 @@ type VmName = keyof typeof projects;
 interface Options {
   /** Awake VMs whose T3 cannot read the host now. */
   failing?: VmName[];
-  /** Awake VMs whose sign-in does not see the issues, which T3 leaves out of its answer. */
-  blind?: VmName[];
+  /** The only issues an awake VM's sign-in sees. T3 leaves the others out of its answer. */
+  sees?: Partial<Record<VmName, string[]>>;
+  /** Awake VMs that take a while to answer, unless the request is cancelled. */
+  slow?: VmName[];
   configs?: Partial<Record<VmName, ServerConfig>>;
 }
 
 /** The VMs that are not `awake` sleep. */
-function setup(awake: VmName[], { failing = [], blind = [], configs = {} }: Options = {}) {
+function setup(awake: VmName[], { failing = [], sees = {}, slow = [], configs = {} }: Options = {}) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  const asked: { vmId: string; projectId: unknown }[] = [];
+  const asked: { vmId: string; projectId: unknown; keys: unknown }[] = [];
   const woken: string[] = [];
   const backend = (vmId: string) => {
     const read = (payload: Wire) => {
-      asked.push({ vmId, projectId: payload.projectId });
+      asked.push({ vmId, projectId: payload.projectId, keys: payload.keys });
       if (failing.includes(vmId as VmName)) throw new Error("not signed in");
-      if (blind.includes(vmId as VmName)) return [];
-      return (payload.keys as string[]).map((key) => ({ key, scope: payload.scope, title: `Issue ${key} from ${vmId}`, state: { category: "closed" } }));
+      const seen = sees[vmId as VmName];
+      return (payload.keys as string[]).filter((key) => !seen || seen.includes(key)).map((key) => ({ key, scope: payload.scope, title: `Issue ${key} from ${vmId}`, state: { category: "closed" } }));
     };
     return {
       open: true,
-      call: async (_: string, payload: Wire) => read(payload),
+      call: async (_: string, payload: Wire, _timeoutMs?: number, signal?: AbortSignal) => {
+        const value = read(payload);
+        if (slow.includes(vmId as VmName)) await Promise.race([Bun.sleep(50), new Promise((resolve) => signal?.addEventListener("abort", resolve))]);
+        return value;
+      },
       request: (_: string, payload: Wire, handler: (frame: Wire) => void) => {
         const value = read(payload);
         queueMicrotask(() => handler({ _tag: "Exit", exit: { _tag: "Success", value } }));
@@ -81,17 +87,21 @@ function setup(awake: VmName[], { failing = [], blind = [], configs = {} }: Opti
   const settings = new Settings(store.db);
   const hub = new Hub(store, settings, fleet, traffic, { get: () => null, lastDisk: () => null });
   const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false);
-  const read = async (payload: Wire = {}, access?: DeviceAccess) => {
+  const start = (payload: Wire = {}, access?: DeviceAccess) => {
     const sent: Wire[] = [];
     const client: RpcClient = { clientId: "c1", cancels: new Map(), send: (frame) => sent.push(frame as Wire), open: () => true, ...(access && { access }) };
     const issue = { projectId: "p-asleep", tracker: "github", host: "github.com", scope: "acme/shop", keys: ["7"], ...payload };
-    await rpc.handle(client, { _tag: "Request", id: 1, tag: "issues.summaries", payload: issue });
+    return { client, sent, handled: rpc.handle(client, { _tag: "Request", id: 1, tag: "issues.summaries", payload: issue }) };
+  };
+  const read = async (payload?: Wire, access?: DeviceAccess) => {
+    const { sent, handled } = start(payload, access);
+    await handled;
     await Bun.sleep(0);
     const exit = sent.find((frame) => frame._tag === "Exit")!.exit as Wire;
     if (exit._tag === "Success") return { titles: (exit.value as Wire[]).map((item) => item.title) };
     return { error: ((exit.cause as Wire[])[0] as Wire).error as Wire };
   };
-  return { hub, settings, asked, woken, read };
+  return { hub, rpc, settings, asked, woken, start, read };
 }
 
 describe("the live state of linked issues", () => {
@@ -107,7 +117,7 @@ describe("the live state of linked issues", () => {
   test("comes from the project's own VM while it is awake", async () => {
     const { asked, read } = setup(["other", "asleep"]);
     expect(await read()).toEqual({ titles: ["Issue 7 from asleep"] });
-    expect(asked).toEqual([{ vmId: "asleep", projectId: "p-asleep" }]);
+    expect(asked).toEqual([{ vmId: "asleep", projectId: "p-asleep", keys: ["7"] }]);
   });
 
   test("comes from another awake VM that reads the same host while the project's VM sleeps", async () => {
@@ -115,16 +125,35 @@ describe("the live state of linked issues", () => {
     expect(await read()).toEqual({ titles: ["Issue 7 from other"] });
     // Each is asked through a project of its own, as its T3 does not have the sleeping VM's.
     expect(asked).toEqual([
-      { vmId: "broken", projectId: "p-broken" },
-      { vmId: "other", projectId: "p-other" },
+      { vmId: "broken", projectId: "p-broken", keys: ["7"] },
+      { vmId: "other", projectId: "p-other", keys: ["7"] },
     ]);
     expect(woken).toEqual([]);
+  });
+
+  test("asks the next VM only for the issues the ones before it did not see", async () => {
+    const { asked, read } = setup(["broken", "other", "old"], { sees: { broken: ["7"], other: ["8"] } });
+    expect(await read({ keys: ["7", "8"] })).toEqual({ titles: ["Issue 7 from broken", "Issue 8 from other"] });
+    expect(asked.map(({ vmId, keys }) => [vmId, keys])).toEqual([["broken", ["7", "8"]], ["other", ["8"]]]);
+    // One that no VM sees is left out, as T3 does.
+    expect(await setup(["other"], { sees: { other: ["8"] } }).read({ keys: ["8", "9"] })).toEqual({ titles: ["Issue 8 from other"] });
+  });
+
+  test("a cancelled read asks no further VM and sends no answer", async () => {
+    const { rpc, asked, start } = setup(["broken", "other"], { slow: ["broken"], sees: { broken: [] } });
+    const { client, sent, handled } = start();
+    await Bun.sleep(5);
+    await rpc.handle(client, { _tag: "Interrupt", requestId: 1 });
+    await handled;
+    expect(asked.map(({ vmId }) => vmId)).toEqual(["broken"]);
+    expect(sent).toEqual([]);
+    expect(client.cancels.size).toBe(0);
   });
 
   test("is an error, not an empty answer, when no awake VM can read it, and wakes none", async () => {
     // Clients keep a missing issue as one the host does not have. After an error they show the link's saved title.
     const error = { _tag: "IssueOperationError", operation: "summaries", detail: "This VM is asleep. Sending a message wakes it." };
-    for (const { woken, read } of [setup([]), setup(["gitlab"]), setup(["broken", "other"], { failing: ["broken"], blind: ["other"] })]) {
+    for (const { woken, read } of [setup([]), setup(["gitlab"]), setup(["broken", "other"], { failing: ["broken"], sees: { other: [] } })]) {
       expect(await read()).toEqual({ error });
       expect(woken).toEqual([]);
     }
@@ -134,7 +163,12 @@ describe("the live state of linked issues", () => {
     const { settings, asked, read } = setup(["other"]);
     settings.set("repoRules", [{ repo: "acme/shop", provider: null, size: null, separate: { github: true, agent: null } }]);
     expect(await read()).toHaveProperty("error");
+    // Nor when a thread of another project links its issue.
+    settings.set("repoRules", [{ repo: "acme/secret", provider: null, size: null, separate: { github: true, agent: null } }]);
+    expect(await read({ scope: "Acme/Secret" })).toHaveProperty("error");
+    expect(await read({ host: undefined, scope: "acme/secret" })).toHaveProperty("error");
     expect(asked).toEqual([]);
+    expect(await read()).toEqual({ titles: ["Issue 7 from other"] });
   });
 
   test("a device for some projects reads the issues of those only", async () => {

@@ -1,4 +1,4 @@
-import { mayHold } from "../placement.ts";
+import { mayHold, ownVm } from "../placement.ts";
 import { refusal } from "./capabilities.ts";
 import type { Hub } from "./hub.ts";
 import { str, type Wire } from "./types.ts";
@@ -12,22 +12,32 @@ const hostOf = (url: string) => URL.parse(url)?.host;
  * repository kept to VMs of its own is asked of no other. Undefined when the project's VM is awake, or none answers:
  * there is no saved copy to fall back on, as an issue changes while nobody reads it.
  */
-export async function summariesElsewhere(hub: Hub, payload: Wire) {
+export async function summariesElsewhere(hub: Hub, payload: Wire, signal: AbortSignal) {
   const { store, fleet } = hub;
   const project = store.project(str(payload.projectId) ?? "");
   const owner = project && hub.routeOrNull({ projectId: project.id });
   if (!project || (owner && fleet.backend(owner))) return;
   const rules = hub.settings.get("repoRules");
+  // A thread can link an issue of another repository than its project's, which has a rule of its own.
+  const linked = `https://${str(payload.host) ?? hostOf(project.url)}/${str(payload.scope)}`;
+  const repositories = ownVm(rules, linked) ? [project.url, linked] : [project.url];
+  const keys = Array.isArray(payload.keys) ? payload.keys : [];
+  const found = new Map<unknown, Wire>();
   for (const vmId of fleet.connected()) {
+    // T3 leaves out issues its sign-in cannot see, which another VM's may.
+    const missing = keys.filter((key) => !found.has(key));
+    if (!missing.length || signal.aborted) break;
     const backend = fleet.backend(vmId);
-    if (!backend || refusal(tag, payload, hub.nativeConfig(vmId)) || !mayHold(rules, project.url, store.vmOwn(vmId))) continue;
+    const own = store.vmOwn(vmId);
+    if (!backend || refusal(tag, payload, hub.nativeConfig(vmId)) || !repositories.every((url) => mayHold(rules, url, own))) continue;
     const reader = hub
       .projects()
       .find(({ url, vms }) => hostOf(url) === hostOf(project.url) && vms.some((vm) => vm.vmId === vmId && vm.checkoutPath && !vm.distrusted));
     if (!reader) continue;
     // One at a time, as every read counts against the host's limits, and not for long, as clients wait.
-    const found = await backend.call<Wire[]>(tag, hub.into({ ...payload, projectId: reader.id }, vmId), 10_000).catch(() => []);
-    // T3 leaves out issues its sign-in cannot see, so finding none says nothing of the issues.
-    if (found.length) return hub.out(found, vmId);
+    const request = hub.into({ ...payload, projectId: reader.id, keys: missing }, vmId);
+    const issues = await backend.call<Wire[]>(tag, request, 10_000, signal).catch(() => []);
+    for (const issue of hub.out(issues, vmId) as Wire[]) found.set(issue.key, issue);
   }
+  return found.size ? [...found.values()] : undefined;
 }
