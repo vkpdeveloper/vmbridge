@@ -6,6 +6,7 @@ import { bridgeScopes, type Hub } from "./hub.ts";
 import { trackersOf } from "./issue-trackers.ts";
 import { isPathKey, projectForPath, vmForPath } from "./paths.ts";
 import { str, threadsOf, type Row, type Shell, type Wire } from "./types.ts";
+import { dictationRoute } from "./voice.ts";
 
 export const isLimited = (access: DeviceAccess) => access.level !== "full" || access.projects !== null;
 
@@ -36,6 +37,8 @@ export function allowsRoute(access: DeviceAccess, method: string, path: string):
   if (access.level === "vms") return vmRoute.test(path) || copyRoute.test(path) || (path === "/api/vmbridge/exec" && method === "POST");
   // A VM can hold other projects, so a device for some of them gets none of the VM commands.
   if (vmRoute.test(path)) return method === "GET" && access.projects === null;
+  // It spends on the person's speech key, so as in T3 it takes a device that may also run agents.
+  if (dictationRoute.test(path)) return access.level === "full";
   if (method === "GET") return readRoute.test(path);
   if (method !== "POST") return false;
   if (path === "/api/pull-requests/diff" || /^\/api\/auth\/websocket-ticket(?:\/(?:rpc|media))?$/.test(path)) return true;

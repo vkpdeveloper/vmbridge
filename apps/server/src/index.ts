@@ -39,6 +39,7 @@ import { matchOpenCodeRequest } from "./gateway/opencode.ts";
 import { portTarget } from "./gateway/vm-ports.ts";
 import { vmRoutes } from "./gateway/vms.ts";
 import { hookPrefix } from "./gateway/webhooks.ts";
+import { isTranscribe, transcribeMs } from "./gateway/voice.ts";
 import { compiled, dataDir, databasePath, defaultPort, version } from "./local.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { publicOrigin, wantedHosts } from "./bun/network.ts";
@@ -352,7 +353,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
         const url = new URL(request.url);
         const { pathname: path, search } = url;
         // A body without a length (chunked) could otherwise grow to the upload limit. OpenCode's go to the VM as they
-        // arrive, and its prompts can carry files. Webhooks count what they read.
+        // arrive, and its prompts can carry files. Webhooks and recordings count what they read.
         const length = request.headers.get("content-length");
         const opencodeRequest = matchOpenCodeRequest(request, opencode.domain, url);
         if (path.startsWith(mcpUpPrefix)) {
@@ -363,7 +364,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
           });
         }
         const picker = path === previewUploadPath && request.method === "POST";
-        if (request.body && !picker && !path.startsWith(uploadPrefix) && !path.startsWith(hookPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
+        if (request.body && !picker && !path.startsWith(uploadPrefix) && !path.startsWith(hookPrefix) && !isTranscribe(path) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
         }
         // Before T3's paths: `opencode api` asks for /api/ paths at the root.
@@ -384,6 +385,8 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
           return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel, publicUrl)).then(withSecurityHeaders);
         }
         if (isT3Path(path)) {
+          // The speech provider can take longer than the 60 seconds above, and nothing is sent meanwhile.
+          if (isTranscribe(path)) server.timeout(request, transcribeMs / 1000 + 10);
           const { address, secure } = requestOrigin(request, server.requestIP(request)?.address, viaTunnel, publicUrl);
           const origin = { address, secure: path.startsWith("/oauth/mcp/") && secure };
           return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay, origin).then((response) => gzipJson(request, response));

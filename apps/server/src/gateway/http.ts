@@ -38,6 +38,8 @@ import { frameText } from "./rpc.ts";
 import { historyPage, latestOrdinal } from "./saved.ts";
 import { drawsImage } from "./smaller-images.ts";
 import type { Projection, Wire } from "./types.ts";
+import { openRouterCallbackPath } from "./openrouter-sign-in.ts";
+import { Voice, voicePrefix } from "./voice.ts";
 import { hookPrefix } from "./webhooks.ts";
 
 export interface SocketData {
@@ -110,6 +112,7 @@ const knownPaths = new Set([
   previewUploadPath,
   previewDownloadPath,
   codexSocketPath,
+  openRouterCallbackPath,
 ]);
 
 /**
@@ -154,6 +157,7 @@ export class T3Gateway {
   /** Open preview streams and loopback tunnels, which end with their device's access like its RPC sockets. */
   private readonly streams = new Set<{ clientId: string; end: (code: number, reason: string) => void }>();
   private readonly peers: InboundPeers;
+  private readonly voice: Voice;
   private readonly expiry: ReturnType<typeof setInterval>;
   /**
    * When T3 clients read the environment since a WebSocket last opened. A client reads it before every connect, so
@@ -178,6 +182,7 @@ export class T3Gateway {
     private readonly codex?: CodexGateway,
   ) {
     this.peers = new InboundPeers(hub);
+    this.voice = new Voice(hub);
     this.expiry = setInterval(() => {
       this.peers.expire();
       // An idle dashboard needs a new overview when the warning expires, even if no more clients try.
@@ -297,6 +302,7 @@ export class T3Gateway {
     if (peerPath(path)) return this.peers.handle(request, url).catch(() => json({ error: "peer_unavailable" }, 502));
     // Before anything reads a sign-in: a webhook's sender can use the Authorization header for its own.
     if (path.startsWith(hookPrefix)) return this.hub.webhooks.receive(request, path, seen);
+    if (path === openRouterCallbackPath && request.method === "GET") return this.voice.callback(url);
     if (path === "/oauth/token" && request.method === "POST") return this.exchange(request, seen, from.address);
     if (path === "/ws") {
       if (url.searchParams.get("orchestrationProtocol") !== "2") {
@@ -419,6 +425,10 @@ export class T3Gateway {
         if (refused) return refused;
       }
       return this.pullRequestDiff(input, access.level !== "view");
+    }
+    if (path.startsWith(voicePrefix)) {
+      const response = await this.voice.fetch(request, url, seen);
+      if (response) return response;
     }
     seen.failure = "not a route VM Bridge serves";
     return json({ error: "unsupported_bridge_route" }, 404);
