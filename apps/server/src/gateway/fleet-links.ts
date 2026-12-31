@@ -580,7 +580,7 @@ export class FleetLinks {
     const registered = store.project(String(args.projectId));
     if (registered?.vms.some((row) => row.vmId === link.source && row.checkoutPath) && allows(registered.id)) throw new Refusal(ownVmText);
     if (!project) throw new Refusal(args.projectId === undefined ? "Pass projectId. t3_project_list with this environmentId lists them." : "The project was not found on the other VMs.");
-    if (registered && ruleFor(settings.get("repoRules"), registered.url)?.vmPerThread) {
+    if (registered && ruleFor(settings.get("repoRules"), registered.url)?.vmPerThread && !this.hub.fleet.projectRules.vm(registered)) {
       throw new Refusal("Each thread of this project gets a VM of its own, which agents on other VMs cannot reach. Ask the user to start it.", "capability_denied");
     }
     const { workspaceStrategy = { type: "root" }, message: text } = args;

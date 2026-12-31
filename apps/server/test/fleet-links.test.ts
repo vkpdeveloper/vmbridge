@@ -145,6 +145,7 @@ function setup(access: FleetAccess = "full-access") {
     },
     lease: () => () => {}, leased: () => false, touch: () => {}, fetchRef: async () => {}, place,
     placeThread: async (projectId: string) => ({ vmId: await place(projectId), notice: null }),
+    projectRules: { vm: () => null },
     driver: () => ({ reverse: async (_id: string, remote: number, local: number) => (ports.set(remote, local), () => ports.delete(remote)) }),
   }) as unknown as Fleet;
   const hub = new Hub(store, settings, fleet, { record: ({ operation }: { operation: string }) => logged.push(operation), refused() {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
