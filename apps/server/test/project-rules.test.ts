@@ -9,6 +9,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { dashboardKey, databasePath, start } from "../src/index.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
+import type { Backend } from "../src/vm/backend.ts";
 import { testEncryption } from "./key.ts";
 import { localVms } from "./local-vms.ts";
 import { cleanUp, git, movingVm } from "./move-rig.ts";
@@ -97,30 +98,108 @@ describe("the VM picked for a project", () => {
     expect((await launch("web")).vmId).toBe(a);
   });
 
-  test("gets the settings the project has in T3, rather than giving its own to the others", async () => {
-    const { fleet, hub, a, b, launch, pick } = await setup();
-    await launch("app");
-    const sent: { vmId: string; scripts: unknown }[] = [];
-    for (const vmId of [a, b]) {
-      const backend = fleet.backend(vmId)!;
-      const call = backend.call.bind(backend);
-      backend.call = (async (tag: string, payload: Record<string, unknown>, ...rest: []) => {
-        if (tag !== "projects.mutate") return call(tag, payload, ...rest);
-        sent.push({ vmId, scripts: payload.scripts });
-      }) as typeof backend.call;
-    }
+  describe("gets the settings the project has in T3", () => {
     const scripts = [{ id: "s", name: "Test", command: "bun test" }];
-    const report = (vmId: string, project: object) => hub["applyShell"](vmId, { kind: "project.updated", project: { id: "app", title: "app", workspaceRoot: "/workspace/app", ...project } });
-    report(a, { scripts });
+    const edited = [{ id: "s", name: "Test", command: "bun test --bail" }];
+    const settle = () => Bun.sleep(1);
+
+    /** app is on both VMs, "a" its primary and with scripts, "b" without. `sent` has the scripts each T3 was sent, `refuse` those that take none. */
+    async function shared() {
+      const rig = await setup();
+      const { fleet, hub, a, b, launch, pick } = rig;
+      const sent: [vmId: string, scripts: unknown][] = [];
+      const refuse = new Set<string>();
+      const watch = (vmId: string) => {
+        const backend = fleet.backend(vmId) ?? connecting.get(vmId)!;
+        const call = backend.call.bind(backend);
+        backend.call = (async (tag: string, payload: Record<string, unknown>, ...rest: []) => {
+          if (tag !== "projects.mutate") return call(tag, payload, ...rest);
+          sent.push([vmId, payload.scripts]);
+          if (refuse.has(vmId)) throw new Error("T3 refused.");
+        }) as typeof backend.call;
+      };
+      const connecting = new Map<string, Backend>();
+      while (![a, b].every((vmId) => hub["reported"].has(vmId))) await settle();
+      const apply = hub["applyShell"].bind(hub);
+      // The stand-in T3 lists no projects as it connects. `report` says what it has.
+      hub["applyShell"] = (vmId, item) => item.kind !== "snapshot" && apply(vmId, item);
+      const report = (vmId: string, scripts: object[]) => apply(vmId, { kind: "project.updated", project: { id: "app", title: "app", workspaceRoot: "/workspace/app", scripts } });
+      const { onConnect } = fleet;
+      fleet.onConnect = async (vmId, backend) => {
+        connecting.set(vmId, backend);
+        watch(vmId);
+        await onConnect(vmId, backend);
+      };
+      pick({ app: { vmId: b } });
+      await launch("app");
+      pick({ app: { vmId: a } });
+      await launch("app");
+      report(b, []);
+      report(a, scripts);
+      await settle();
+      watch(a);
+      watch(b);
+      sent.length = 0;
+      pick({ app: { vmId: b } });
+      return { ...rig, sent, refuse, report };
+    }
+
+    test("rather than giving its own to the others, and gives them what changes there later", async () => {
+      const { a, b, sent, report, launch } = await shared();
+      await launch("app");
+      await settle();
+      expect(sent).toEqual([[b, scripts]]);
+      report(b, scripts);
+      report(b, edited);
+      expect(sent.slice(1)).toEqual([[a, edited]]);
+    });
+
+    test("as it wakes, also when its T3 lists the project before it counts as awake", async () => {
+      const { fleet, vms, a, b, sent, report, launch } = await shared();
+      await fleet.sleep(b);
+      vms.faults.wake = new Error("The provider is down.");
+      await expect(launch("app")).rejects.toThrow("The provider is down.");
+      // The good ones are on "a" alone until then.
+      report(a, scripts);
+      expect(sent).toEqual([]);
+
+      vms.faults.wake = null;
+      const { onConnect } = fleet;
+      fleet.onConnect = async (vmId, backend) => (await onConnect(vmId, backend), report(vmId, []));
+      await launch("app");
+      await settle();
+      expect(sent).toEqual([[b, scripts]]);
+      report(b, edited);
+      expect(sent.slice(1)).toEqual([[a, edited]]);
+    });
+
+    test("again when it refused them, without undoing what was changed there since", async () => {
+      const { a, b, sent, refuse, report, launch } = await shared();
+      refuse.add(b);
+      await launch("app");
+      await settle();
+      report(b, []);
+      await settle();
+      expect(sent).toEqual([[b, scripts], [b, scripts]]);
+      refuse.clear();
+      report(b, edited);
+      await settle();
+      expect(sent.slice(2)).toEqual([[a, edited]]);
+    });
+  });
+
+  test("is not joined once the repository has a setup script and another project is there", async () => {
+    const { fleet, store, a, b, launch, pick } = await setup();
+    expect((await launch("web")).vmId).toBe(a);
     pick({ app: { vmId: b } });
-    await launch("app");
-    // As T3 on the picked VM first lists it.
-    report(b, { scripts: [] });
-    expect(sent).toEqual([{ vmId: b, scripts }]);
-    report(b, { scripts });
-    // From here on, a change there goes to the other.
-    report(b, { scripts: [] });
-    expect(sent).toEqual([{ vmId: b, scripts }, { vmId: a, scripts: [] }]);
+    expect((await launch("app")).vmId).toBe(b);
+    pick({ app: { vmId: a } });
+    // Added since it was last read.
+    store.saveInitFile("acme/app", null, 0);
+    fleet.readInitFile = async (repo) => (repo === "acme/app" ? "true" : null);
+    expect((await launch("app")).vmId).toBe(b);
+    expect(store.project("app")!.vms.map((entry) => entry.vmId)).toEqual([b]);
+    expect(store.vms().map((vm) => vm.id)).toEqual([a, b]);
   });
 
   test("gets them without room too, with a notice, rather than another VM", async () => {

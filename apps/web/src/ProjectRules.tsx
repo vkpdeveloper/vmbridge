@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { Overview, ProjectRoute, ProjectRule } from "@vmbridge/contracts";
 import { FieldError } from "@/components/ui/field";
 import { useAction } from "@/hooks/use-action";
+import { choose, isSettled, type Choice } from "@/lib/saved-choice";
 import { api } from "./api.ts";
 import { ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { Section } from "./Page.tsx";
@@ -22,22 +23,22 @@ export function ProjectRules({ overview }: { overview: Overview }) {
 }
 
 function ProjectRow({ overview, project }: { overview: Overview; project: ProjectRoute }) {
-  const [rule, setRule] = useState(project.rule);
+  const [choice, setChoice] = useState<Choice<ProjectRule | null> | null>(null);
+  // Forgotten, or it would show again once another tab undid it.
+  if (choice && isSettled(choice, project.rule)) setChoice(null);
+  const rule = choice ? choice.value : project.rule;
   const action = useAction();
   // Shown at once and saved one at a time, so a provider and its size picked quickly are saved in that order.
   const queue = useRef(Promise.resolve());
   const save = (next: ProjectRule | null) => {
-    setRule(next);
+    const made = choose(next, choice, project.rule);
+    setChoice(made);
     queue.current = queue.current.then(async () => {
       const saved = await action.run(() => api(`/projects/${encodeURIComponent(project.id)}/rule`, { method: "PUT", body: { rule: next } }));
-      if (!saved) setRule(project.rule);
+      // One picked since then stays.
+      setChoice((current) => (current !== made ? current : saved ? { ...made, saved } : null));
     });
   };
-  // Changed elsewhere, such as in another tab, or by its VM being deleted.
-  const live = JSON.stringify(project.rule);
-  useEffect(() => {
-    if (!action.busy) setRule(project.rule);
-  }, [live]);
   const vms = overview.vms.filter((vm) => project.vmIds.includes(vm.id));
   const machine = rule && "provider" in rule ? rule : { provider: null, size: null };
   return (

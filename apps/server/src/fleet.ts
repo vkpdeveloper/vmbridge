@@ -3453,6 +3453,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     signal?.throwIfAborted();
     leaving?.throwIfAborted();
     const project = this.project(projectId);
+    // Its vb-init.sh can be new, which keeps it off a VM another project is on.
+    if (this.projectRules.vm(project) && !this.home(project)) await this.refreshInitFile(project.url);
     const primary = this.home(project);
     const picked = this.projectRules.vm(project);
     if (picked && !primary) progress(`Using ${picked.name}`);
