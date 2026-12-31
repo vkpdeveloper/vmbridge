@@ -380,6 +380,8 @@ export function house(options: HouseOptions): HouseProvider {
     }
     const id = sandboxId(made);
     try {
+      // Again, before anything of the person's is on it: another key can have been saved while House made the VM.
+      await checkKey();
       await Promise.all([
         client.request(of(id, "", { method: "PATCH", body: { purpose }, idempotencyKey: purpose })),
         // The SDK works in /workspace, which the house's user cannot make alone. A snapshot already has it.

@@ -76,10 +76,10 @@ const createdAt = "2026-12-30T10:00:00.12345Z";
 const id = `7-maple-st#${Date.parse("2026-12-30T10:00:00.123Z")}450`;
 
 /** The driver on an account of one house. `answer` answers what the test is about. Everything else works. */
-function oneHouse(answer: (sent: Sent) => Response | undefined | Promise<Response | undefined> = () => undefined, accountId: string | null | (() => string) = "personal") {
+function oneHouse(answer: (sent: Sent) => Response | undefined | Promise<Response | undefined> = () => undefined, accountId: string | null | (() => string) = "personal", token = () => "access_1") {
   const calls: Sent[] = [];
   const provider = house({
-    credentials: { token: async () => "access_1", refresh: async () => {}, accountId: () => (typeof accountId === "function" ? accountId() : accountId), secretValues: () => ["access_1"] },
+    credentials: { token: async () => token(), refresh: async () => {}, accountId: () => (typeof accountId === "function" ? accountId() : accountId), secretValues: () => ["access_1"] },
     fetch: async (input, init) => {
       const url = new URL(input);
       const text = init.body instanceof Uint8Array ? "" : String(init.body ?? "");
@@ -120,6 +120,22 @@ describe("House VMs", () => {
     await expect(provider.checkKey()).rejects.toThrow("belongs to a House organization");
     await expect(provider.create(newVm)).rejects.toThrow("Connect House instead");
     expect(sent("POST", "/houses")).toEqual([]);
+  });
+
+  test("a VM is deleted unused when an organization's key was saved while House made it", async () => {
+    let key = "own_key";
+    const { provider, calls, sent } = oneHouse(
+      (call) => {
+        if (call.path === "/connection") return json({ accounts: [key === "own_key" ? personal : team] });
+        if (call.method === "POST" && call.path === "/houses") key = "team_key";
+        return undefined;
+      },
+      null,
+      () => key,
+    );
+    await expect(provider.create(newVm)).rejects.toThrow("belongs to a House organization");
+    expect(calls.filter((call) => call.method !== "GET").map((call) => `${call.method} ${call.path}`)).toEqual(["POST /houses", "DELETE /houses/7-maple-st"]);
+    expect(sent("GET", "/connection")).toHaveLength(2);
   });
 
   test("a personal API key is asked about once", async () => {
