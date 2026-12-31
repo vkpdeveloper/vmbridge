@@ -182,6 +182,19 @@ test("what one VM's T3 leaves out is left out for all, so that T3 reads the year
   vms.hub.close();
 });
 
+test("after a T3 update, the copy from the release before does not stand in for a year that could not be read", async () => {
+  const years: Record<string, WrappedHistory | null> = { vm1: year({ a: { at: day, usd: 1 } }), vm2: year({ b: { at: day, usd: 2 } }) };
+  const { wrapped, fallAsleep, hub } = setup(years);
+  expect(await wrapped()).toMatchObject({ _tag: "Success", value: { threads: ["a", "b"] } });
+  hub.nativeConfig("vm1")!.environment!.serverVersion = "0.1.19";
+  years.vm1 = null;
+  expect(await wrapped()).toEqual(readThreadsInstead);
+  // Of a VM that is lost, it is all there will ever be.
+  fallAsleep("vm1", "gone");
+  expect(await wrapped()).toMatchObject({ _tag: "Success", value: { threads: ["a", "b"] } });
+  hub.close();
+});
+
 test("a sleeping VM's thread gives only the lists T3 asks for, and one that was never saved is no thread T3 may skip", async () => {
   const { ask, store, fallAsleep, hub, woken } = setup({ vm1: null });
   fallAsleep("vm1");

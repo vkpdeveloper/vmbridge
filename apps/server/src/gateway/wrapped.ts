@@ -137,12 +137,12 @@ export class Wrapped {
     return year;
   }
 
-  private async year(vmId: string) {
+  /** The copy from an older T3 release only counts for a lost VM, of which it is all there is. */
+  private async year(vmId: string, isLost: boolean) {
     const { store, fleet } = this.hub;
+    if (isLost || store.wrappedRelease(vmId) === this.release(vmId)) return store.wrapped<WrappedHistory>(vmId);
     const backend = fleet.backend(vmId);
-    const isCurrent = store.wrappedRelease(vmId) === this.release(vmId);
-    const read = backend && !isCurrent ? await this.read(vmId, backend, answerMs).catch(() => null) : null;
-    return read ?? store.wrapped<WrappedHistory>(vmId);
+    return backend ? this.read(vmId, backend, answerMs).catch(() => null) : null;
   }
 
   /**
@@ -155,11 +155,11 @@ export class Wrapped {
     // A VM whose T3 never ran has no year, and the work of one that moved is on the VM it moved to.
     const vms = this.hub.store.vms().filter((vm) => !vm.movedTo && this.hub.nativeConfig(vm.id));
     const years = await Promise.all(
-      vms.map(async (vm) => ({
-        year: await this.year(vm.id),
+      vms.map(async (vm) => {
         // Nothing can ask these anymore, so without a copy their year is lost, and the others' is all there is.
-        lost: vm.state === "gone" || vm.distrustedAt !== null,
-      })),
+        const lost = vm.state === "gone" || vm.distrustedAt !== null;
+        return { year: await this.year(vm.id, lost), lost };
+      }),
     );
     const known = years.flatMap(({ year }) => year ?? []);
     const isWhole = known.length > 0 && years.every(({ year, lost }) => year || lost);
