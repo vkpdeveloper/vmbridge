@@ -54,6 +54,7 @@ export const wakeSeconds: Record<"direct" | "computesdk", Record<string, number>
     daytona: 11,
     e2b: 16,
     freestyle: 8,
+    groundbox: 4,
     instabox: 11,
     microsandbox: 35,
     railway: 56,

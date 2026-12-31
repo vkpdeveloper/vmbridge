@@ -500,7 +500,7 @@ bun run compile        # dist/vmbridge
                   "A repository with a setup script gets VMs of its own, and shares one only when no VM can be added.",
                   "Turn on Keep separate for a repository you do not trust. Its new threads get a new VM that no other repository ever joins, without your GitHub token, environment variables or MCP servers, and with one agent sign-in. You can allow the token or every sign-in. If no VM can be added, its threads fail instead of sharing one. Its VMs cannot be linked to others.",
                   "Turn on New VM for each thread for a repository whose threads must not share ports, databases or tools. VM Bridge deletes a thread's VM, with its conversation, once the thread is archived and the VM itself confirms that every commit is pushed and no file is left uncommitted. In doubt it keeps the VM and its card says why. Files Git ignores do not count and go with the VM. OpenCode worktrees, automations and threads in the project's own folder share the repository's VM.",
-                  "Limit internet access lets a repository's new VMs reach only GitHub, npm, PyPI, system packages, the agents' own services and the hosts you add. It works on E2B, Superserve and boxd (not when VM Bridge runs on Cloudflare), and VM Bridge asks the provider on every wake whether the limit still holds. Those VMs get no MCP servers. It narrows what a tricked agent can send away but does not close it, since GitHub can also receive data. A missing host can make an install fail.",
+                  "Limit internet access lets a repository's new VMs reach only GitHub, npm, PyPI, system packages, the agents' own services and the hosts you add. It works on E2B, Superserve, boxd and Groundbox (not when VM Bridge runs on Cloudflare), and VM Bridge asks the provider on every wake whether the limit still holds. Those VMs get no MCP servers. It narrows what a tricked agent can send away but does not close it, since GitHub can also receive data. A missing host can make an install fail.",
                   "Give a repository environment variables of its own, and only its VMs get them, on top of the ones every VM gets. Its new threads then go to VMs no other repository uses.",
                   "Deleting a VM on the dashboard names every repository on it first.",
                 ]}
@@ -662,6 +662,11 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     <strong>Cubicle</strong> saves memory when a VM sleeps, so T3 keeps running through a wake, and a sleeping VM costs nothing. Its
                     pay-as-you-go plan deletes a VM left asleep for 14 days. Commands go up as files, so they stay out of Cubicle&apos;s
                     command history.
+                  </>,
+                  <>
+                    <strong>Groundbox</strong> saves memory when a VM sleeps, so T3 keeps running through a wake. The price is for the vCPUs alone,
+                    with 4 GB of memory for each. It needs a paid plan, as the free one ends every VM after an hour. One
+                    command may run for an hour at most, not 24.
                   </>,
                   <>
                     <strong>AWS</strong> runs VMs on EC2 spot instances in your own account, in one region. Accounts has a command for AWS

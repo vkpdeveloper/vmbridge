@@ -11,6 +11,7 @@ const testRuns: Partial<Record<ProviderId, number>> = {
   daytona: 10.5,
   e2b: 16,
   freestyle: 8.3,
+  groundbox: 3.5,
   instabox: 10.5,
   microsandbox: 35.1,
   railway: 56,

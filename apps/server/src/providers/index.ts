@@ -15,6 +15,7 @@ import { boatProvider } from "./boat.ts";
 import { boxdWeb, boxdWebError, useBoxdWeb, type BoxdWebClient } from "./boxd-web.ts";
 import { computeSdkProvider } from "./computesdk.ts";
 import { cubicleProvider } from "./cubicle.ts";
+import { groundboxProvider } from "./groundbox.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { dockerProvider } from "./docker.ts";
 import { e2bProvider } from "./e2b.ts";
@@ -467,6 +468,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   docker: dockerProvider,
   e2b: e2bProvider,
   freestyle: freestyleProvider,
+  groundbox: groundboxProvider,
   instabox: instaboxProvider,
   microsandbox: microsandboxProvider,
   railway: railwayProvider,

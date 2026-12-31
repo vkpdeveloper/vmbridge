@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk" | "aws";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "groundbox" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk" | "aws";
 
 export interface Provider {
   id: ProviderId;
@@ -221,6 +221,20 @@ export const providers: Provider[] = [
     wake: "Resume",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
     defaultSize: "4 vCPU, 8 GB",
+    reach: "Private preview with a token header",
+    safetyNet: "Pauses after 60 min without activity",
+  },
+  {
+    id: "groundbox",
+    name: "Groundbox",
+    logo: "/providers/groundbox.svg",
+    tile: "#23211f",
+    inset: "0%",
+    color: "#e27d4e",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB", "16 vCPU, 64 GB"],
+    defaultSize: "2 vCPU, 8 GB",
     reach: "Private preview with a token header",
     safetyNet: "Pauses after 60 min without activity",
   },

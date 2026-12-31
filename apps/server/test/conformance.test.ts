@@ -6,6 +6,7 @@ import { MachineFileNotFoundError, NotFoundError, type Machine } from "@boxd-sh/
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { CreateInput, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { beadNative } from "../src/providers/bead-native.ts";
+import { groundboxNative } from "../src/providers/groundbox-native.ts";
 import { boxdWeb, type BoxdWebClient } from "../src/providers/boxd-web.ts";
 import { sshSandbox, type RunOptions, type Transport } from "../src/providers/ssh.ts";
 import { sshMachineDriver } from "../src/providers/ssh-machine.ts";
@@ -257,9 +258,117 @@ function beadProvider() {
   return beadNative(() => account.key);
 }
 
+/** Groundbox, whose API is replaced by folders and a shell here. */
+function groundboxProvider() {
+  const vms = new Map<string, { vm: LocalVm; record: Record<string, unknown> & { status: string } }>();
+  const commands = new Map<string, { child: Bun.Subprocess<"ignore", "pipe", "pipe">; output: { stream: "stdout" | "stderr"; bytes: Buffer }[]; over: Promise<unknown>; exitCode: number | null; timedOut: boolean }>();
+  const refusal = (status: number, code: string, message = code) => Response.json({ error: { code, message } }, { status });
+
+  return groundboxNative(() => "gbx_fake", async (input, init) => {
+    const url = new URL(input);
+    const method = init?.method ?? "GET";
+    const [, , , id = "", part = "", exec = "", action = ""] = url.pathname.split("/");
+    const json = () => JSON.parse(String(init?.body)) as Record<string, any>;
+    if (url.pathname === "/v1/sandboxes" && method === "POST") {
+      const made = `sbx_${crypto.randomUUID().slice(0, 12)}`;
+      const record = { id: made, status: "running", metadata: json().metadata, allow_hosts: json().allow_hosts ?? null, created_at: new Date().toISOString() };
+      vms.set(made, { vm: new LocalVm(made), record });
+      return Response.json(record, { status: 201 });
+    }
+    if (url.pathname === "/v1/sandboxes") {
+      const wanted = [...url.searchParams].flatMap(([name, value]) => (name.startsWith("metadata[") ? [[name.slice(9, -1), value]] : []));
+      const data = [...vms.values()].map(({ record }) => record).filter((record) => record.status !== "stopped" && wanted.every(([name, value]) => (record.metadata as Record<string, string>)[name!] === value));
+      return Response.json({ data, next_cursor: null });
+    }
+    const found = vms.get(id);
+    if (!found) return refusal(404, "not_found", "No such sandbox");
+    const { vm, record } = found;
+    if (!part && method === "DELETE") {
+      if (record.status !== "stopped") vm.destroy();
+      record.status = "stopped";
+    }
+    if (part === "pause") record.status = "paused";
+    if (part === "resume") record.status = "running";
+    if (!part || part === "pause" || part === "resume") return Response.json(record);
+    if (part === "previews") return Response.json({ url: `http://127.0.0.1:${json().port}`, public: false, share_token: "gbp_fake", expires_at: new Date(Date.now() + 24 * 60 * 60_000).toISOString() });
+    if (record.status !== "running") return refusal(409, "conflict", `The sandbox is ${record.status}`);
+
+    if (part === "exec") {
+      const body = json();
+      const name = (body.exec_id as string | undefined) ?? crypto.randomUUID();
+      if (commands.has(name)) return refusal(409, "conflict", "This exec id was used");
+      const [program, ...args] = (body.args as string[]).map(vm.inside);
+      const env = Object.fromEntries(Object.entries((body.env ?? {}) as Record<string, string>).map(([name, value]) => [name, vm.inside(value)]));
+      // In a session of its own, as in the VM, so that a kill reaches everything it started. No sudo is needed for the VM's own setup here.
+      const setup = args.some((arg) => arg.startsWith("sudo -n install"));
+      const child = Bun.spawn(setup ? ["true"] : ["setsid", "--wait", program!, ...args], { cwd: vm.inside(body.cwd ?? "/workspace"), env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const output: { stream: "stdout" | "stderr"; bytes: Buffer }[] = [];
+      const pump = async (stream: "stdout" | "stderr") => {
+        for await (const chunk of child[stream]) output.push({ stream, bytes: vm.outsideBytes(chunk) });
+      };
+      const entry = { child, output, exitCode: null as number | null, timedOut: false, over: Promise.resolve() as Promise<unknown> };
+      entry.over = Promise.all([child.exited, pump("stdout"), pump("stderr")]).then(([exitCode]) => (entry.exitCode = exitCode));
+      commands.set(name, entry);
+      // The answer is lost with the connection, and the command runs on.
+      const signal = init?.signal;
+      const cut = new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      await Promise.race([entry.over, cut]);
+      const all = (stream: string) => Buffer.concat(output.filter((piece) => piece.stream === stream).map((piece) => piece.bytes)).toString("base64");
+      return Response.json({ exit_code: entry.exitCode, stdout: body.encoding ? all("stdout") : Buffer.from(all("stdout"), "base64").toString(), stderr: body.encoding ? all("stderr") : Buffer.from(all("stderr"), "base64").toString(), timed_out: false });
+    }
+    if (part === "commands") {
+      const command = commands.get(exec);
+      if (!command) return refusal(404, "not_found", "No such command");
+      if (action === "kill") {
+        // `setsid` leads the session everything else is in, or its child does where it had to fork.
+        const leaders = Bun.spawnSync(["pgrep", "-P", String(command.child.pid)]).stdout.toString().split("\n").filter(Boolean);
+        for (const leader of [command.child.pid, ...leaders]) {
+          try {
+            process.kill(-Number(leader), "SIGKILL");
+          } catch {
+            // Over already.
+          }
+        }
+        command.child.kill("SIGKILL");
+      }
+      if (action === "output") {
+        const from = Number(url.searchParams.get("seq"));
+        const pick = (stream: string) => Buffer.concat(command.output.slice(from).filter((piece) => piece.stream === stream).map((piece) => piece.bytes)).toString("base64");
+        return Response.json({ stdout: pick("stdout"), stderr: pick("stderr"), seq: command.output.length, skipped_bytes: 0, more: false, done: command.exitCode !== null });
+      }
+      return Response.json({ state: command.exitCode === null ? "running" : "exited", exit_code: command.exitCode, timed_out: false });
+    }
+
+    const path = url.searchParams.get("path") ?? url.searchParams.get("dir") ?? "";
+    const here = vm.inside(path);
+    const entry = (at: string) => {
+      const stat = lstatSync(vm.inside(at));
+      return { path: at, type: stat.isDirectory() ? "dir" : stat.isSymbolicLink() ? "symlink" : "file", size_bytes: stat.size, modified_at: stat.mtime.toISOString() };
+    };
+    if (exec === "mkdir") {
+      mkdirSync(here, { recursive: true });
+      return Response.json({ path, created: true });
+    }
+    if (method === "PUT") {
+      mkdirSync(dirname(here), { recursive: true });
+      writeFileSync(here, vm.insideBytes(init!.body as Uint8Array));
+      return Response.json({ path, size_bytes: (init!.body as Uint8Array).length });
+    }
+    const there = lstatSync(here, { throwIfNoEntry: false });
+    if (method === "DELETE") {
+      if (there) rmSync(here, { recursive: url.searchParams.get("recursive") === "true" });
+      return Response.json({ path, deleted: Boolean(there) });
+    }
+    if (!there) return refusal(404, "not_found", "No such file or folder");
+    if (exec === "stat") return Response.json(entry(path));
+    if (url.searchParams.has("dir")) return Response.json({ dir: path, entries: readdirSync(here).map((name) => entry(join(path, name))) });
+    return new Response(vm.outsideBytes(readFileSync(here)));
+  });
+}
+
 // The drivers need what every VM has: a Linux with GNU timeout, git and Python.
 const canRun = process.platform === "linux" && ["timeout", "pgrep", "setsid", "git", "python3"].every((tool) => Bun.which(tool));
-const drivers = { "SSH, as AWS and Vast.ai use it": sshProvider(), "boxd over gRPC-web": boxdProvider(), bead: beadProvider() };
+const drivers = { "SSH, as AWS and Vast.ai use it": sshProvider(), "boxd over gRPC-web": boxdProvider(), bead: beadProvider(), Groundbox: groundboxProvider() };
 const checksOn = (provider: Provider) =>
   // `live` only means that this is not one of the SDK's two built-in fakes.
   conformanceChecks(() => provider, { live: true, timeoutMs: 30_000, unsupported: { httpProbe: "the port may be in use on this computer" } });

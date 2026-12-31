@@ -23,6 +23,7 @@ const providerColors = {
   docker: "#1d63ed",
   e2b: "#c98500",
   freestyle: "#d55181",
+  groundbox: "#e27d4e",
   instabox: "#0ca30c",
   microsandbox: "#bf84fe",
   railway: "#9085e9",

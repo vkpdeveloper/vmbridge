@@ -143,6 +143,18 @@ const published: Record<ProviderId, Published> = {
     snapshots: "No separate price. Free plan: 10 snapshots.",
     plans: "Every plan includes 200 vCPU hours and 400 GiB hours a month. Free stops at the allowance; Hobby is $50 a month.",
   },
+  groundbox: {
+    source: "https://groundbox.dev/pricing",
+    asOf: "2026-12-29",
+    // $0.04 per vCPU, with up to 4 GB of memory for each and the disk included.
+    running: { vcpuHour: 0.04, gibHour: 0 },
+    asleep: null,
+    storageGibMonth: 0.05,
+    sleeping: "Sleeping VMs pay only for the memory and disk they saved, by the GB.",
+    snapshots: "Billed like a sleeping VM. One not used for 30 days is deleted.",
+    plans: "Billed per second. Starter is $20 a month with $20 of usage included, Team $200 with $240.",
+    caveat: "The free plan ends every VM an hour after it starts, asleep or not, so VM Bridge needs a paid plan.",
+  },
   instabox: {
     source: "https://instabox.sh/docs/pricing.md",
     asOf: "2026-12-24",

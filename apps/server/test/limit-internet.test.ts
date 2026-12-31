@@ -28,7 +28,7 @@ test("the hosts reach the SDK's create, which refuses them where the provider ca
 test("only providers whose driver can say what a VM reaches offer the limit", () => {
   const values = { apiKey: "key", token: "t", environmentId: "e", accessKeyId: "a", secretAccessKey: "s", region: "us-east-1" };
   const offered = providerIds.filter((id) => providers[id].features.limitsInternet);
-  expect(offered.toSorted()).toEqual(["boxd", "e2b", "superserve"]);
+  expect(offered.toSorted()).toEqual(["boxd", "e2b", "groundbox", "superserve"]);
   for (const id of offered) expect(providers[id].open({ values }).reachableHosts).toBeFunction();
 });
 

@@ -15,6 +15,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   docker: {},
   e2b: { apiKey: "e2b_fake" },
   freestyle: { apiKey: "fs_fake" },
+  groundbox: { apiKey: "gbx_fake" },
   instabox: { apiKey: "ib_fake" },
   microsandbox: { apiKey: "msb_fake" },
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },

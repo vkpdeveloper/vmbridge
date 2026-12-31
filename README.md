@@ -17,7 +17,7 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 ## Features
 
 - Works with Instabox (recommended), ComputeSDK (one key for 34 providers), Agent37 (cheapest), Boat,
-  boxd, Daytona, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead and AWS (spot instances).
+  boxd, Daytona, Railway, E2B, Freestyle, Groundbox, Superserve, Vast.ai, microsandbox, Cubicle, bead and AWS (spot instances).
   You can use several at once.
 - Your agents, on any cloud, and you can leave whenever you like: move a VM to another provider with its
   threads, repositories and unpushed files.

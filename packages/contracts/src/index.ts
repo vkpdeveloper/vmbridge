@@ -5,7 +5,7 @@ export { portableGrokSettings } from "./grok-settings.ts";
 export { portablePiSettings, themesNamed } from "./pi-settings.ts";
 export { isCtrl, notTyped } from "./terminal-keys.ts";
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "computesdk", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "computesdk", "cubicle", "daytona", "docker", "e2b", "freestyle", "groundbox", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 /** A provider's ID in usage history, which outlives support for it: it can be one no longer in `providerIds`. */
