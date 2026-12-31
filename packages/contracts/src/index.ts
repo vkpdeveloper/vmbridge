@@ -260,6 +260,10 @@ export const allowedHosts = [
   "opencode.ai",
   "*.opencode.ai",
   "models.dev",
+  "x.ai",
+  "*.x.ai",
+  "*.grok.com",
+  "*.factory.ai",
 ];
 
 /** A host name, or `*.` and one for its subdomains. */

@@ -4,6 +4,7 @@ import type { Provider } from "@opencoredev/sandbox-sdk/provider";
 import { allowedHosts, hostPattern, providerIds } from "@vmbridge/contracts";
 import { providers } from "../src/providers/index.ts";
 import { sdkDriver } from "../src/providers/sdk.ts";
+import { terminalPrograms } from "../src/vm/terminal-programs.ts";
 
 const realFetch = globalThis.fetch;
 afterEach(() => void (globalThis.fetch = realFetch));
@@ -47,4 +48,12 @@ test("E2B's and Superserve's answers count as a limit only when everything else 
 
 test("the usual hosts are all ones a provider accepts", () => {
   expect(allowedHosts.filter((host) => !hostPattern.test(host))).toEqual([]);
+});
+
+test("a VM with limited internet access can download every agent, and reach the services Grok Build and Droid sign in at", () => {
+  const allowed = (host: string) => allowedHosts.some((entry) => (entry.startsWith("*.") ? host.endsWith(entry.slice(1)) : host === entry));
+  const downloads = terminalPrograms.flatMap(({ install }) => [...(install ?? "").matchAll(/https:\/\/([^/$"]+)/g)].map(([, host]) => host!));
+  expect(downloads).toContain("x.ai");
+  const services = ["auth.x.ai", "api.x.ai", "cli-chat-proxy.grok.com", "api.factory.ai"];
+  expect([...downloads, ...services].filter((host) => !allowed(host))).toEqual([]);
 });
