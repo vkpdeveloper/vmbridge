@@ -41,6 +41,7 @@ function quoted(path: string) {
   if (/^[ !#-[\]-~]*$/.test(path)) return path;
   const bytes = [...Buffer.from(path)].map((byte) => {
     const char = String.fromCharCode(byte);
+    if (byte >= 7 && byte <= 13) return `\\${"abtnvfr"[byte - 7]}`;
     return byte < 32 || byte > 126 ? `\\${byte.toString(8).padStart(3, "0")}` : /["\\]/.test(char) ? `\\${char}` : char;
   });
   return `"${bytes.join("")}"`;
@@ -52,7 +53,8 @@ function patchOf(source: Source, path: string): Source[] {
   if (!file) return [];
   const [before, after] = [`a/${file.previousPath ?? path}`, `b/${path}`];
   const header = `diff --git ${before} ${after}\n`;
-  const patches = source.diff.split(/^(?=diff --git )/m);
+  // Only after a line feed: `^` also matches after a carriage return, which a changed line can have in it.
+  const patches = source.diff.split(/(?<=\n)(?=diff --git )/);
   // Two for a file that became a link, or a link that became a file.
   const own = patches.filter((patch) => patch.startsWith(header) || patch.startsWith(`diff --git ${quoted(before)} ${quoted(after)}\n`));
   // T3 cuts a diff at a size, so the last patch may not be whole, and later files have none. One that is only its header
@@ -80,6 +82,8 @@ function asked(sources: Source[], input: Wire): Source[] | undefined {
  * committed still shows while the VM sleeps. An awake VM is always asked instead. Paths are the VM's own.
  */
 export class SavedChanges {
+  private readonly capturing = new Map<string, Promise<void>>();
+
   constructor(
     private readonly db: Sql,
     private readonly encryption: Encryption,
@@ -87,9 +91,18 @@ export class SavedChanges {
 
   /**
    * Reads every checkout on a VM about to sleep, a few at a time, within `budgetMs`. What T3 does not tell by then is not
-   * saved, and what was saved before goes first, as it may be wrong by now.
+   * saved, and what was saved before goes first, as it may be wrong by now. A second sleep asked for meanwhile shares the
+   * running read: one of its own would drop these rows, and the first sleep can end the connection before it has others.
    */
-  async capture(vmId: string, backend: Pick<Backend, "call">, checkouts: readonly Worktree[], budgetMs: number) {
+  capture(vmId: string, backend: Pick<Backend, "call">, checkouts: readonly Worktree[], budgetMs: number) {
+    const running = this.capturing.get(vmId);
+    if (running) return running;
+    const capture = this.readAll(vmId, backend, checkouts, budgetMs).finally(() => this.capturing.delete(vmId));
+    this.capturing.set(vmId, capture);
+    return capture;
+  }
+
+  private async readAll(vmId: string, backend: Pick<Backend, "call">, checkouts: readonly Worktree[], budgetMs: number) {
     this.forget(vmId);
     const queue = [...checkouts];
     const signal = AbortSignal.timeout(budgetMs);

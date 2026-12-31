@@ -171,6 +171,41 @@ describe("uncommitted changes while a VM sleeps", () => {
     expect(read.value!.sources.map((source) => [source.diff, source.truncated])).toEqual([[umlaut, false], [renamed, false], [code, true]]);
   });
 
+  test("a file is found by a name with a tab in it, and keeps lines that look like the start of another", async () => {
+    const { ask, t3, sleep } = setup();
+    const tab = 'diff --git "a/tab\\tname.txt" "b/tab\\tname.txt"\n--- "a/tab\\tname.txt"\n+++ "b/tab\\tname.txt"\n@@ -1 +1 @@\n-a\n+b\n';
+    const lines = "diff --git a/log.txt b/log.txt\n--- a/log.txt\n+++ b/log.txt\n@@ -1 +1,2 @@\n-a\n+b\rdiff --git a/x b/x\n+c\u2028diff --git a/y b/y\n";
+    const all = [{ path: "tab\tname.txt", previousPath: null }, { path: "log.txt", previousPath: null }];
+    t3.diff = (cwd) => ({ cwd, generatedAt: "2026-12-01T00:00:00.000Z", sources: sources(tab + lines).map((source) => ({ ...source, files: all })) });
+    await sleep();
+    const read = await ask("review.getDiffPreview", { cwd, files: all.map((file) => ({ ...file, sourceKind: "working-tree" })) });
+    expect(read.value!.sources.map((source) => [source.diff, source.truncated])).toEqual([[tab, false], [lines, false]]);
+  });
+
+  test("two sleeps asked for at once never save the status of one with the diff of the other", async () => {
+    const { ask, hub, t3, sleep } = setup();
+    let branch = "first";
+    let answer = () => {};
+    const slow = new Promise<void>((resolve) => (answer = resolve));
+    t3.status = (cwd) => ({ ...local(cwd), refName: branch, ...remote });
+    t3.diff = async (cwd) => {
+      const headRef = branch;
+      if (headRef === "first") await slow;
+      return { cwd, generatedAt: "2026-12-01T00:00:00.000Z", sources: [{ ...sources()[1]!, headRef }] };
+    };
+    const saving = [hub.keepFiles("vm1")];
+    await Bun.sleep(0);
+    branch = "second";
+    saving.push(hub.keepFiles("vm1"));
+    await Bun.sleep(0);
+    answer();
+    await Promise.all(saving);
+    hub.keepFiles = async () => {};
+    await sleep();
+    const { refName } = (await ask("vcs.refreshStatus", { cwd })).value!;
+    expect((await ask("review.getDiffPreview", { cwd })).value?.sources).toMatchObject([{ headRef: refName }]);
+  });
+
   test("a list of files too long to keep is left out, as T3 does, and the rest still shows", async () => {
     const { ask, t3, sleep } = setup();
     const many = Array.from({ length: 12_000 }, (_, index) => ({ path: `generated/${"x".repeat(150)}/${index}.ts`, previousPath: null, additions: 1, deletions: 0, insertions: 1 }));
