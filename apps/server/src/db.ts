@@ -787,6 +787,17 @@ export const migrations = [
     PRIMARY KEY (upload_id, vm_id)
   );
   `,
+  // What the user did on each VM in the year T3's Wrapped shows, and the T3 release that said so (see gateway/wrapped.ts).
+  // `data` is JSON in parts, each sealed with the context `wrapped:<vm_id>:<seq>`.
+  `
+  CREATE TABLE IF NOT EXISTS wrapped_copies (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    release TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (vm_id, seq)
+  );
+  `,
 ];
 
 /**

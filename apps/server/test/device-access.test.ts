@@ -190,6 +190,7 @@ describe("requests on a socket", () => {
       ["server.getStorageCleanupReport", {}, ["full"]],
       ["server.upsertKeybinding", { key: "x", command: "y" }, ["full"]],
       ["server.updateProvider", { provider: "codex" }, ["full"]],
+      ["server.getWrappedHistory", {}, ["full"]],
       ["mcpGateway.servers", {}, ["full", "view"]],
       ["mcpGateway.servers", { projectId: "a" }, all],
       ["mcpGateway.servers", { projectId: "b" }, ["full", "view"]],

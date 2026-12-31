@@ -47,6 +47,7 @@ import { cleanupOff, safeCleanup, settingParts, withRulesOff } from "./storage-c
 import { TokenUsage } from "./token-usage.ts";
 import { hookPrefix, Webhooks } from "./webhooks.ts";
 import { Workflows } from "./workflows.ts";
+import { Wrapped } from "./wrapped.ts";
 import { syncWorktrees } from "./worktree-sessions.ts";
 import {
   awaitsJob,
@@ -302,6 +303,7 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly smallerImages = new SmallerImages();
   readonly webhooks: Webhooks;
   readonly workflows: Workflows;
+  readonly wrapped = new Wrapped(this);
   readonly antigravity: AntigravityAuthManager;
   readonly projectSettings: ProjectSettings;
   readonly issueTrackers: IssueTrackers;
@@ -2795,6 +2797,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /**
    * Saves each of a VM's threads with no copy yet, then each whose row changed since its copy, a few at a time. Returns
    * within `budgetMs`, starting no save after it: a thread not saved by then, or whose save fails, keeps its last copy.
+   * Also keeps what T3's Wrapped tells of them all.
    */
   private async saveThreads(vmId: string, backend: Backend, shell: Shell, budgetMs: number) {
     const stamps = this.store.projectionStamps(vmId);
@@ -2814,7 +2817,7 @@ export class Hub extends EventEmitter<HubEvents> {
       return next();
     };
     // Include transfers already running before this pass started.
-    const saved = Promise.all([next(), next(), next()]).then(() => this.savingFiles.get(vmId));
+    const saved = Promise.all([next(), next(), next(), this.wrapped.keep(vmId, backend, budgetMs)]).then(() => this.savingFiles.get(vmId));
     await Promise.race([saved, sleep(budgetMs)]);
   }
 

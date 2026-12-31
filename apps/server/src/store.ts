@@ -795,6 +795,32 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     this.saveSnapshot(vmId, "scheduled_tasks", { tasks: [], sealed: this.encryption.seal(JSON.stringify(schedules), `vm:${vmId}:schedules`) });
   }
 
+  /** What the user did on a VM in the year T3's Wrapped shows. Null when it is not kept, or cannot be opened. */
+  wrapped<T>(vmId: string): T | null {
+    const parts = this.db.all<{ data: string }>("SELECT data FROM wrapped_copies WHERE vm_id = ? ORDER BY seq", vmId);
+    if (!parts.length) return null;
+    try {
+      return JSON.parse(parts.map(({ data }, seq) => this.encryption.open(data, `wrapped:${vmId}:${seq}`)).join("")) as T;
+    } catch (error) {
+      if (error instanceof EncryptionKeyError) return null;
+      throw error;
+    }
+  }
+
+  /** The T3 release a VM's `wrapped` is from. */
+  wrappedRelease(vmId: string): string | undefined {
+    return this.db.one<{ release: string }>("SELECT release FROM wrapped_copies WHERE vm_id = ? AND seq = 0", vmId)?.release;
+  }
+
+  saveWrapped(vmId: string, release: string, year: unknown) {
+    const parts = textParts(JSON.stringify(year), projectionPartChars);
+    const save = () => {
+      this.db.run("DELETE FROM wrapped_copies WHERE vm_id = ?", vmId);
+      parts.forEach((part, seq) => this.db.run("INSERT INTO wrapped_copies (vm_id, seq, release, data) VALUES (?, ?, ?, ?)", vmId, seq, release, this.encryption.seal(part, `wrapped:${vmId}:${seq}`)));
+    };
+    this.db.unsynced(() => this.db.transaction(save));
+  }
+
   /** Part of what a VM's T3 last said of its workflows. Null when it is not kept, or cannot be opened. */
   workflowCopy<T>(vmId: string, name: string): T | null {
     const parts = this.db.all<{ data: string }>("SELECT data FROM workflow_copies WHERE vm_id = ? AND name = ? ORDER BY seq", vmId, name);

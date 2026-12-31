@@ -79,7 +79,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `orchestration.launchThread` | Partial | Honors root on the primary VM. A managed repository defaults to a worktree when no strategy is supplied. Scratch threads stay on the home VM. One prompt to several models is a launch for each, all at once, offered while every VM's T3 has `requiredWorktreeBootstrap`. |
 | `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged: a full snapshot, then only what changed, at most five times a second. Resume cursors are not used. |
 | `orchestration.subscribeThread` | Compatible | Live from the VM while it is awake, the saved copy while it sleeps. |
-| `orchestration.getThreadProjection` | Partial | Asleep: the saved copy, which ignores `fields` and `subagentId`. |
+| `orchestration.getThreadProjection` | Partial | Asleep: the saved copy, which ignores `subagentId`. |
 | `orchestration.getArchivedShellSnapshot` | Compatible | Answered by VM Bridge from the merged shell. |
 | `orchestration.getThreadTitles` | Compatible | Answered by VM Bridge from the merged shell. |
 | `orchestration.searchThreads` | Partial | Merges live results with saved copies from disconnected VMs. Missing copies and differences in ranking can change the results. |
