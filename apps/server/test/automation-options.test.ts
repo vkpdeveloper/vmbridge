@@ -6,7 +6,7 @@ import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import type { Shell, Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
-import { Store } from "../src/store.ts";
+import { Store, type OwnVm } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import type { Backend, Frame } from "../src/vm/backend.ts";
 import { testEncryption } from "./key.ts";
@@ -51,13 +51,13 @@ function fakeT3(vmId: string, capabilities: Wire) {
   return { backend, saves, tasks: () => tasks, change };
 }
 
-/** Project p1 on both VMs, vm1 its primary, with thread tN on vmN. Every VM sleeps, having connected once before. */
-async function setup(capabilities: Record<"vm1" | "vm2", Wire> = { vm1: options, vm2: options }) {
+/** Project p1 on both VMs, vm1 its primary and kept to `own`, with thread tN on vmN. Every VM sleeps, having connected once before. */
+async function setup(capabilities: Record<"vm1" | "vm2", Wire> = { vm1: options, vm2: options }, own?: OwnVm) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
   const t3 = { vm1: fakeT3("vm1", capabilities.vm1), vm2: fakeT3("vm2", capabilities.vm2) };
   store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: "main", title: "app", createdAt: 0 });
   for (const vmId of ["vm1", "vm2"] as const) {
-    store.insertVm({ id: vmId, provider: "boxd", name: vmId, size: "2x8", state: "sleeping", createdAt: 0 });
+    store.insertVm({ id: vmId, provider: "boxd", name: vmId, size: "2x8", state: "sleeping", createdAt: 0, ...(vmId === "vm1" && own && { own }) });
     store.addProjectVm("p1", vmId);
     store.setCheckout("p1", vmId, "/workspace/app");
     store.setThreadVm(`t${vmId.at(-1)}`, vmId);
@@ -91,7 +91,8 @@ async function setup(capabilities: Record<"vm1" | "vm2", Wire> = { vm1: options,
       idleMinutes: () => 5,
       shareCredentials: async () => {},
     }) as unknown as Fleet;
-    const hub = new Hub(store, new Settings(store.db), fleet, traffic, { get: () => null, lastDisk: () => null });
+    const settings = new Settings(store.db);
+    const hub = new Hub(store, settings, fleet, traffic, { get: () => null, lastDisk: () => null });
     cleanups.push(() => hub.close());
     const rpc = new Rpc(hub, { requireReady: () => {} } as never, {} as never, traffic, () => false);
     /** The answer to one request, or the first value of a stream. */
@@ -103,7 +104,7 @@ async function setup(capabilities: Record<"vm1" | "vm2", Wire> = { vm1: options,
       const exit = sent[0]?.exit as Wire | undefined;
       return { value: (exit?.value ?? (sent[0]?.values as Wire[] | undefined)?.[0]) as Wire, error: ((exit?.cause as Wire[] | undefined)?.[0] as Wire | undefined)?.error as Wire | undefined };
     };
-    return { hub, fleet, ask };
+    return { hub, settings, fleet, ask };
   };
   const sleep = (at = Date.now()) => {
     for (const id of awake) store.updateVm(id, { state: "sleeping", lastSleptAt: at });
@@ -168,6 +169,22 @@ describe("T3's newer automation options", () => {
     expect(t3.vm2.saves).toMatchObject([{ workspaceStrategy: { type: "existing_worktree", worktreePath: "/workspace/wt/fix" } }]);
   });
 
+  test("a new automation starts no threads on a VM its repository may no longer use, but can go on in one there", async () => {
+    const separate = { github: false, agent: null };
+    const { ask, t3, woken, settings } = await setup(undefined, { repo: "acme/app", separate });
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: null, separate }]);
+    const worktree = { workspaceStrategy: { type: "existing_worktree", worktreePath: "/vms/vm2/workspace/wt/fix" } };
+    const { error } = await ask("scheduledTasks.upsert", plain(worktree));
+    expect(error).toEqual({ _tag: "ScheduledTaskError", message: "New automations of app cannot run on vm2. Use a new worktree instead." });
+    // T3 leaves the thread out of one that starts a new thread for every run, so it does not pick the VM either.
+    await ask("scheduledTasks.upsert", plain({ threadId: "t2", threadMode: "new_thread" }));
+    expect(woken).toEqual(["vm1"]);
+    expect(t3.vm2.saves).toEqual([]);
+
+    await ask("scheduledTasks.upsert", plain({ threadId: "t2", threadMode: "continue" }));
+    expect(t3.vm2.saves).toMatchObject([{ threadId: "t2", threadMode: "continue" }]);
+  });
+
   test("an edit stays on the automation's VM, which cannot continue a thread of another", async () => {
     const { ask, t3, woken, sleep, store } = await setup();
     await ask("scheduledTasks.upsert", plain({ threadId: "t2", threadMode: "continue" }));
@@ -197,6 +214,8 @@ describe("T3's newer automation options", () => {
       [{ threadMode: "fresh_session", threadId: "t1" }, `${release} that cannot keep one thread for every run.`],
       [{ threadMode: "continue" }, `${release} that cannot keep one thread for every run.`],
       [{ threadMode: "new_thread", unbindThread: true }, `${release} that cannot keep one thread for every run.`],
+      // It would go on in the thread, where a newer one leaves it alone.
+      [{ threadMode: "new_thread", threadId: "t1" }, `${release} that cannot keep one thread for every run.`],
       [{ threadMode: "continue", threadId: "t1", sendMode: "auto" }, `${release} that cannot change how automations deliver their prompt.`],
       // It has one-time schedules, but not the script that comes with this one.
       [{ schedule: { type: "once", runAt }, gateScript: "test -f go" }, `${release} without gate scripts.`],

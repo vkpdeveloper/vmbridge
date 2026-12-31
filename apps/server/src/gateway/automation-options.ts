@@ -9,7 +9,7 @@ import type { Wire } from "./types.ts";
 export function automationOptions({ schedule, threadId, threadMode, unbindThread, sendMode, gateScript }: Wire) {
   const needs: Relayed[] = [];
   if ((schedule as Wire | undefined)?.type === "once") needs.push("oneTimeSchedules");
-  if (threadMode === "fresh_session" || (threadMode === "continue" && !threadId) || (threadMode === "new_thread" && unbindThread === true)) needs.push("scheduledTaskThreadModes");
+  if (threadMode === "fresh_session" || (threadMode === "continue" && !threadId) || (threadMode === "new_thread" && (threadId || unbindThread === true))) needs.push("scheduledTaskThreadModes");
   if (sendMode === "auto") needs.push("scheduledTaskSendMode");
   if (gateScript) needs.push("scheduledTaskGateScripts");
   return needs;
