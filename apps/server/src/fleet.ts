@@ -8,6 +8,8 @@ import {
   type ProviderSetup,
   type RepoRule,
   type RepoSetup,
+  gitHostNames,
+  repoParts,
   type SeparateRepo,
   type StartPart,
   type StartStep,
@@ -36,8 +38,9 @@ import { sleep, type OpenSocket } from "./runtime.ts";
 import { shortReason, type Traffic } from "./traffic.ts";
 import { Backend, previewAnswers, previewTarget, TokenRejected } from "./vm/backend.ts";
 import { onlyAgent, type AgentAuth } from "./agent-auth/profiles.ts";
-import { githubOwners, githubTokenFor } from "./github.ts";
-import { githubName } from "./gateway/repos.ts";
+import { GitHosts, type GitHostLogin } from "./git-hosts.ts";
+import { fetchRepoFile, githubOwners, githubTokenFor } from "./github.ts";
+import { githubName, repoKey, repoUrl } from "./gateway/repos.ts";
 import { awaitsJob, hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { armBase, baseRepo, Bases, type SpecialBase } from "./vm/bases.ts";
@@ -73,7 +76,7 @@ import { takeCheckout } from "./vm/saved-checkout.ts";
 import { syncSkills, type VmMcpServer } from "./vm/skills.ts";
 import { readT3Log } from "./vm/t3-log.ts";
 import { forgetProgram, programSessions, programsBusy, terminalPrograms, type ProgramSession, type SessionState } from "./vm/terminal-programs.ts";
-import { checkoutRoot, clearCaches, clonedPath, cloneProgram, credentialsFingerprint, fetchRefProgram, fetchRestProgram, partialClone, prepareVm, quote, readCodexAuth, resolveT3Version, root, runProgram, startT3, t3Port, writeCodexAuth, writeCredentials, writeGitHubTokens, type VmCredentials } from "./vm/runtime.ts";
+import { checkoutRoot, clearCaches, clonedPath, cloneProgram, credentialsFingerprint, fetchRefProgram, fetchRestProgram, partialClone, prepareVm, quote, readCodexAuth, resolveT3Version, root, runProgram, startT3, t3Port, writeCodexAuth, writeCredentials, writeGitTokens, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
   /** The VM can serve OpenCode, even if T3 has not connected yet. */
@@ -256,6 +259,12 @@ interface Wish {
   at?: string;
   memoryGb?: number;
 }
+
+/** What tells kinds of VMs apart (see `Fleet.credentialsKind`). Without an ID it holds nothing. */
+type Kept = Pick<VmRow, "own"> & Partial<Pick<VmRow, "id">>;
+
+/** The tokens in a VM's files that git reads on each run, to tell when they changed. */
+const gitTokens = ({ githubTokens, gitHosts }: VmCredentials) => JSON.stringify([githubTokens, gitHosts]);
 
 /** How many of the best offers a new VM tries. */
 const bestTries = 3;
@@ -444,8 +453,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
   readonly bases: Bases;
   readonly projectRules: ProjectRules;
   readonly githubApps: GitHubApps;
-  /** The GitHub App tokens written to each machine, so they are written again only when they change. */
-  private readonly githubWritten = new WeakMap<Box, string>();
+  readonly gitHosts: GitHosts;
+  /** The tokens written to each machine for git to read on each run (see `gitTokens`), so they are written again only when they change. */
+  private readonly gitWritten = new WeakMap<Box, string>();
   /** VMs that lack a GitHub App token now, reported once. */
   private readonly githubFailed = new Set<string>();
   /** Repositories being cloned to a VM, or cloned there for one command, which are none of its projects (yet). */
@@ -488,7 +498,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   refusal: (provider: ProviderId) => string | null = () => null;
 
   /**
-   * Reads a GitHub repository's vb-init.sh from its default branch, null when it has none. With `hadOne`, it makes sure
+   * Reads a repository's vb-init.sh from its default branch, null when it has none. With `hadOne`, it makes sure
    * the file is gone rather than the repository hidden from the token. The bridge sets it.
    */
   readInitFile?: (repo: string, hadOne: boolean) => Promise<string | null>;
@@ -519,6 +529,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     this.setMaxListeners(0);
     this.githubApps = new GitHubApps(secrets);
     this.projectRules = new ProjectRules(store, settings, this);
+    this.gitHosts = new GitHosts(secrets);
     this.on("offline", (vmId) => this.opencodes.delete(vmId));
     this.bases = new Bases(
       store,
@@ -526,7 +537,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       traffic,
       () => this.labels(),
       (provider) => !this.leaving.has(provider) && this.settings.get("providers").includes(provider),
-      (repository) => this.githubToken(repository),
+      (repository) => this.repoToken(repository),
       () => this.emit("changed"),
     );
   }
@@ -780,7 +791,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const project = choice.url === undefined ? null : (this.store.projects().find(({ url }) => url === choice.url) ?? null);
     const auto = providers[provider].autoSize && !choice.size ? this.autoSize(provider, project) : null;
     const size = this.checkCreate(provider, auto?.size ?? choice.size, kept);
-    const repo = choice.thread && choice.url ? githubName(choice.url)?.toLowerCase() : undefined;
+    const repo = choice.thread && choice.url ? repoKey(choice.url)?.toLowerCase() : undefined;
     const own: OwnVm | null = repo ? { repo, ...kept, thread: true } : kept;
     if (own?.internet && !choice.own) {
       // Claude's and Codex's service may be the user's, at any address.
@@ -1049,10 +1060,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * A repository's setup script: the one saved in the dashboard, else its vb-init.sh as last read. Null when it has
-   * neither, or is not on GitHub.
+   * neither.
    */
   initScript(url: string): (InitScript & { source: RepoSetup["source"] }) | null {
-    const name = githubName(url);
+    const name = repoKey(url);
     if (!name) return null;
     const repo = name.toLowerCase();
     const rule = this.ruleFor(url);
@@ -1065,7 +1076,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** Reads a repository's vb-init.sh again, unless a script saved in the dashboard replaces it. A failed read keeps the last one. */
   private async refreshInitFile(url: string) {
-    const repo = githubName(url)?.toLowerCase();
+    const repo = repoKey(url)?.toLowerCase();
     if (!repo || !this.readInitFile || this.ruleFor(url)?.setupScript) return;
     const known = this.store.initFile(repo);
     if (known && Date.now() - known.checkedAt < initFileFreshMs) return;
@@ -1102,11 +1113,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Every repository with a setup script: those opened, and those with one saved in the dashboard before that. */
   private scripted() {
     const opened = this.store.projects().map((project) => project.url);
-    const known = new Set(opened.map((url) => githubName(url)?.toLowerCase()));
+    const known = new Set(opened.map((url) => repoKey(url)?.toLowerCase()));
     const rules = this.settings
       .get("repoRules")
       .filter((rule) => rule.setupScript && !known.has(rule.repo.toLowerCase()))
-      .map((rule) => `https://github.com/${rule.repo}`);
+      .map((rule) => repoUrl(rule.repo));
     return [...opened, ...rules].flatMap((url) => {
       const init = this.initScript(url);
       return init ? [{ url, init }] : [];
@@ -1118,7 +1129,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * the VM it failed on.
    */
   retryRepo(repo: string) {
-    const url = `https://github.com/${repo}`;
+    const url = repoUrl(repo);
     const init = this.initScript(url);
     const usual = this.usualPlacement(url);
     if (!init || !usual) return;
@@ -1152,7 +1163,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         if (retrying) snapshot = { state: "building", startedAt: retrying };
         else if (failure?.script === init.script) snapshot = { state: "failed", reason: failure.reason };
       }
-      return { repo: githubName(url)!, source: init.source, snapshot };
+      return { repo: repoKey(url)!, source: init.source, snapshot };
     });
   }
 
@@ -1702,7 +1713,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     previewing.catch(() => {});
     const setup = await preparing;
     this.installed.set(box, fingerprint);
-    this.githubWritten.set(box, JSON.stringify(credentials.githubTokens));
+    this.gitWritten.set(box, gitTokens(credentials));
     signal?.throwIfAborted();
     this.refuseDistrusted(vm.id);
     const preview = await previewing;
@@ -1919,8 +1930,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!vm || !box) return null;
     const { githubTokens = [], env, codexAuthJson, claudeOAuthToken, anthropicAuthToken, opencodeApiKey } = await this.credentialsFor(vmId);
     // The saved GitHub tokens also where an app took its place, as T3 may have started with it.
-    const github = [...this.savedTokens(), ...githubTokens].map(({ token }) => token);
-    const known = [vm.t3Token, vm.opencodePassword, ...github, claudeOAuthToken, anthropicAuthToken, opencodeApiKey];
+    const git = [...this.savedTokens(), ...githubTokens, ...this.gitHosts.logins()].map(({ token }) => token);
+    const known = [vm.t3Token, vm.opencodePassword, ...git, claudeOAuthToken, anthropicAuthToken, opencodeApiKey];
     return readT3Log(box, [...known.filter((value) => typeof value === "string"), ...Object.values(env ?? {}), ...strings(codexAuthJson && JSON.parse(codexAuthJson))]);
   }
 
@@ -1960,7 +1971,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
             this.writing.delete(box);
           }
           this.installed.set(box, fingerprint);
-          this.githubWritten.set(box, JSON.stringify(credentials.githubTokens));
+          this.gitWritten.set(box, gitTokens(credentials));
           if (credentials.codexAuthJson) this.codexGiven.set(box, credentials.codexAuthJson);
         })
           .catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" }))
@@ -2289,7 +2300,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!vm || vm.distrustedAt !== null) return;
     // It got its sign-ins before VM Bridge noted them, so it counts as having what every VM gets now.
     if (vm.t3Credentials !== null && this.store.given(vmId).length === 0) {
-      this.noteGiven(vmId, { ...(await this.credentials(vm)), githubTokens: this.limits(vm)?.github === false ? [] : this.savedTokens() });
+      this.noteGiven(vmId, { ...(await this.credentials(vm)), githubTokens: this.getsGitHub(vm) ? this.savedTokens() : [] });
     }
     this.store.setDistrusted(vmId, Date.now());
     this.store.updateVm(vmId, { t3Token: null, opencodePassword: null });
@@ -3611,6 +3622,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * For OpenCode it waits only until the VM is prepared, and T3 learns of a new checkout once it answers.
    */
   private async setUp(vmId: string, projectId: string, progress: (detail: string) => void, options: PlacementOptions = {}) {
+    const project = this.project(projectId);
+    if (project.vms.find((entry) => entry.vmId === vmId)?.checkoutPath) return this.setUpOn(vmId, projectId, progress, options);
+    // Noted before the VM wakes, so it gets the sign-ins for this repository's host as it does.
+    this.cloning.set(vmId, (this.cloning.get(vmId) ?? new Set()).add(project.url));
+    await this.setUpOn(vmId, projectId, progress, options).finally(() => this.cloning.get(vmId)?.delete(project.url));
+  }
+
+  private async setUpOn(vmId: string, projectId: string, progress: (detail: string) => void, options: PlacementOptions) {
     const { signal, leaving, detail, forOpenCode } = options;
     signal?.throwIfAborted();
     const project = this.project(projectId);
@@ -3672,7 +3691,6 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       if (signal && !project.vms.some((entry) => entry.vmId === vmId)) this.store.addProjectVm(projectId, vmId);
       this.store.setCheckout(projectId, vmId, checkoutPath);
-      this.cloning.get(vmId)?.delete(project.url);
       this.emit("changed");
       signal?.throwIfAborted();
     } finally {
@@ -4059,9 +4077,9 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     const cloning = this.cloning.get(vmId) ?? new Set();
     this.cloning.set(vmId, cloning.add(project.url));
     // Its tokens cover only the repositories it holds, so it needs one that covers this one too.
-    await this.writeGitHubTokens(vmId, box);
+    await this.writeGitTokens(vmId, box);
     const staging = `${root}/clone-${crypto.randomUUID()}`;
-    const saved = takeCheckout(githubName(project.url)?.toLowerCase() ?? "", project.url, path, project.branch);
+    const saved = takeCheckout(repoKey(project.url)?.toLowerCase() ?? "", project.url, path, project.branch);
     const command = `set -eu\n. ${root}/env\n${saved}\n${cloneProgram(project.url, path, project.branch, staging)}\n: > ${clonedPath}`;
     try {
       const result = await box.run(command, { timeoutMs: 10 * 60_000, signal });
@@ -4070,8 +4088,10 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
       const output = result.stderr.slice(-400);
       if (/not found|could not read|authentication|403|404/i.test(output)) {
         const vm = this.store.vm(vmId);
-        if (vm && this.limits(vm)?.github === false) throw new Error("This repository is kept separate, without the GitHub token. If it is private, allow the token for it in Settings.");
-        throw new Error("The VM could not read this repository. Check GitHub access in the VM Bridge dashboard.");
+        const kind = this.gitHosts.kind(new URL(project.url).host);
+        const host = kind && gitHostNames[kind];
+        if (host && vm && this.limits(vm)?.github === false) throw new Error(`This repository is kept separate, without the ${host} token. If it is private, allow the token for it in Settings.`);
+        throw new Error(`The VM could not read this repository. ${host ? `Check ${host} access in the VM Bridge dashboard.` : "It must be public, or on a host connected in the VM Bridge dashboard."}`);
       }
       throw new Error(`Cloning failed: ${output}`);
     } catch (error) {
@@ -4247,9 +4267,27 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     return agent === "codex";
   }
 
+  /** Whether a VM gets GitHub tokens: one kept separate only for a repository there, and only when its rule allows it. */
+  private getsGitHub(vm: Pick<VmRow, "own">) {
+    const limits = this.limits(vm);
+    return !limits || (limits.github && repoParts(vm.own!.repo).host === "github.com");
+  }
+
+  /** The GitLab and Bitbucket accounts a VM gets: those of the hosts it holds, or is about to hold, a repository of. */
+  private hostLogins(vm: Kept): GitHostLogin[] {
+    const logins = this.gitHosts.logins();
+    if (!logins.length || this.limits(vm)?.github === false) return [];
+    const held = this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vm.id));
+    const urls = [...held.map((project) => project.url), ...(this.cloning.get(vm.id ?? "") ?? [])];
+    const hosts = new Set([...urls.map((url) => new URL(url).host), ...(vm.own ? [repoParts(vm.own.repo).host] : [])]);
+    return logins.filter(({ host }) => hosts.has(host));
+  }
+
   /** VMs of one kind get the same sign-ins and variables. */
-  private credentialsKind(vm: Pick<VmRow, "own">) {
-    return JSON.stringify([vm.own?.repo ?? null, this.limits(vm) ?? null]);
+  private credentialsKind(vm: Kept) {
+    // Only what T3 has in its environment sets VMs apart (see `credentialsFingerprint`).
+    const bitbucket = this.hostLogins(vm).some(({ kind }) => kind === "bitbucket");
+    return JSON.stringify([vm.own?.repo ?? null, this.limits(vm) ?? null, bitbucket]);
   }
 
   /** Looks up what every kind of VM gets now, sleeping ones too, so the dashboard can tell which are behind. */
@@ -4259,14 +4297,15 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
   }
 
   /** What VM Bridge gives every VM of this kind. */
-  private async credentials(vm: Pick<VmRow, "own">): Promise<VmCredentials> {
+  private async credentials(vm: Kept): Promise<VmCredentials> {
     const limits = this.limits(vm);
     const signIns = await this.agents.vmSecrets();
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
-    const saved = token && account && limits?.github !== false ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
+    const github = this.getsGitHub(vm);
+    const saved = token && account && github ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
     // One kept separate gets no token for other owners.
-    const mine = githubOwners(this.secrets).filter(({ owner }) => !limits || (limits.github !== false && vm.own?.repo.startsWith(`${owner}/`)));
+    const mine = githubOwners(this.secrets).filter(({ owner }) => !limits || (github && vm.own?.repo.startsWith(`${owner}/`)));
     const owners = mine.map(({ owner, account, token }) => ({
       owner,
       login: account.login,
@@ -4274,12 +4313,14 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
       email: account.email,
       token,
     }));
-    const active = this.githubApps.active && limits?.github !== false;
+    const active = this.githubApps.active && github;
+    const gitHosts = this.hostLogins(vm);
     const env = { ...(limits ? {} : envVars(this.secrets)), ...(vm.own ? repoEnvVars(this.secrets, vm.own.repo) : {}) };
     const credentials: VmCredentials = {
       ...(limits?.agent ? onlyAgent(signIns, limits.agent) : signIns),
       github: active ? this.author(saved ?? owners[0]) : saved,
       ...(owners.length && !active ? { githubOwners: owners } : {}),
+      ...(gitHosts.length ? { gitHosts } : {}),
       ...(Object.keys(env).length ? { env } : {}),
     };
     const author = credentials.github ?? credentials.githubOwners?.[0];
@@ -4308,7 +4349,7 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
 
   private async githubTokens(vmId: string): Promise<OwnerToken[]> {
     const vm = this.store.vm(vmId);
-    if (vm && this.limits(vm)?.github === false) return [];
+    if (vm && !this.getsGitHub(vm)) return [];
     const held = this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId));
     const names = [...held.map((project) => project.url), ...(this.cloning.get(vmId) ?? [])].flatMap((url) => githubName(url) ?? []);
     const { tokens, missing, error } = await this.githubApps.vmTokens(vmId, [...new Set(names)]);
@@ -4336,6 +4377,17 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     return (await this.githubApps.readToken(repository).catch(() => undefined)) ?? githubTokenFor(this.secrets, repository);
   }
 
+  /** The same for a repository on any host, by its `repoKey`. */
+  private async repoToken(repository: string) {
+    return githubName(repository) ? this.githubToken(repository) : this.gitHosts.token(repoParts(repository).host);
+  }
+
+  /** A text file on a repository's default branch, by its `repoKey` (see `fetchRepoFile`). Null too for a host without an API VM Bridge knows. */
+  async repoFile(repository: string, path: string, maxBytes: number, confirm = false) {
+    if (!githubName(repository)) return this.gitHosts.file(repository, path, maxBytes, confirm);
+    return fetchRepoFile(repository, path, maxBytes, await this.githubToken(repository), confirm);
+  }
+
   /** `owner/name` of the GitHub repositories VM Bridge holds. */
   githubRepositories() {
     return [...new Set(this.store.projects().flatMap((project) => githubName(project.url) ?? []))];
@@ -4347,24 +4399,27 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     this.emit("changed");
   }
 
-  private async writeGitHubTokens(vmId: string, box: Box) {
-    if (!this.githubApps.active) return;
+  private async writeGitTokens(vmId: string, box: Box) {
+    if (!this.githubApps.active && !this.gitHosts.list().length) return;
     const credentials = await this.credentialsFor(vmId);
-    const written = JSON.stringify(credentials.githubTokens);
-    if (!credentials.githubTokens || this.githubWritten.get(box) === written) return;
+    const written = gitTokens(credentials);
+    if (this.gitWritten.get(box) === written) return;
     this.noteGiven(vmId, credentials);
-    await writeGitHubTokens(box, credentials.githubTokens);
-    this.githubWritten.set(box, written);
+    await writeGitTokens(box, credentials);
+    this.gitWritten.set(box, written);
   }
 
-  /** Gives awake VMs new GitHub App tokens before theirs run out, and when what an app reaches changed. Restarts nothing. */
+  /**
+   * Gives awake VMs new GitHub App tokens before theirs run out, and when what an app reaches changed. Takes those for
+   * GitLab and Bitbucket from a VM that no longer holds a repository there. Restarts nothing.
+   */
   async renewGitHubTokens() {
-    if (!this.githubApps.active) return;
+    if (!this.githubApps.active && !this.gitHosts.list().length) return;
     await Promise.all(
       [...this.prepared].map((vmId) =>
         this.exclusive(vmId, async () => {
           const box = this.prepared.has(vmId) ? this.boxes.get(vmId) : undefined;
-          if (box) await this.writeGitHubTokens(vmId, box);
+          if (box) await this.writeGitTokens(vmId, box);
         }).catch((error: unknown) => this.failed("renew GitHub App tokens", error, { vmId })),
       ),
     );

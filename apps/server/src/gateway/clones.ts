@@ -1,13 +1,17 @@
+import { hostKind, repoParts } from "@vmbridge/contracts";
+import { hostRepository } from "../git-hosts.ts";
 import { primaryVm, type ProjectRow } from "../store.ts";
 import { message } from "../fleet.ts";
 import type { Hub } from "./hub.ts";
 import { projectRoot, repoName } from "./paths.ts";
-import { githubName, githubRepository, normalizeRemote } from "./repos.ts";
+import { githubName, githubRepository, normalizeRemote, repoKey } from "./repos.ts";
 import { str, type Wire } from "./types.ts";
 
+/** Only a host whose service is not known may tell names apart by case. */
 const canonical = (url: string) => {
-  const github = githubName(url);
-  return github ? `github.com/${github.toLowerCase()}` : url.replace(/\/+$/, "").replace(/\.git$/, "");
+  const key = repoKey(url) ?? url;
+  const { host } = repoParts(key);
+  return hostKind(host) ? key.toLowerCase() : key;
 };
 
 /** How long a finished clone stays in the list, as in T3's own server. T3 announces it to each window that finds it there. */
@@ -101,7 +105,7 @@ export class Clones {
     return {
       projectId: project.id,
       remoteUrl: project.url,
-      repository: name ? githubRepository(name) : null,
+      repository: name ? githubRepository(name) : hostRepository(project.url, this.hub.hostKind(new URL(project.url).host)),
       destinationPath: projectRoot(project),
     };
   }

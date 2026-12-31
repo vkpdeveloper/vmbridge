@@ -208,9 +208,9 @@ export type ProviderSetup =
   | { state: "ready"; updatingSince: number | null }
   | { state: "failed"; reason: string };
 
-/** Where new threads of one GitHub repository go. Null fields fall back to the defaults. */
+/** Where new threads of one repository go. Null fields fall back to the defaults. */
 export interface RepoRule {
-  /** `owner/name` */
+  /** `owner/name` on GitHub, else `host/path`, such as `gitlab.com/group/project` (see `repoParts`). */
   repo: string;
   provider: ProviderId | null;
   size: VmSize | null;
@@ -274,7 +274,7 @@ export const hostPattern = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)
 
 /** The sign-ins the VMs of a repository kept separate get. They never get the environment variables of every VM. */
 export interface SeparateRepo {
-  /** VM Bridge's GitHub token. */
+  /** VM Bridge's token for the host the repository is on: GitHub's, or that of a `GitHostAccount`. */
   github: boolean;
   /** The one agent whose sign-in they get. Null: every agent's. */
   agent: AgentKind | null;
@@ -282,7 +282,7 @@ export interface SeparateRepo {
 
 /** A repository with a setup script, which gets VMs of its own. */
 export interface RepoSetup {
-  /** `owner/name` */
+  /** As in `RepoRule`. */
   repo: string;
   /** `file`: the `vb-init.sh` on the repository's default branch. */
   source: "dashboard" | "file";
@@ -641,8 +641,8 @@ export interface VmInfo {
 
 /** Something a VM was given that works outside it too. Its value never leaves VM Bridge's server. */
 export interface HeldCredential {
-  kind: "github" | "github-owner" | "env" | AgentKind;
-  /** The GitHub login, the owner a GitHub token is for, the sign-in's name or the variable's name. Empty for a sign-in no longer saved. */
+  kind: "github" | "github-owner" | GitHostKind | "env" | AgentKind;
+  /** The GitHub login, the owner a GitHub token is for, the host a GitLab or Bitbucket token is for, the sign-in's name or the variable's name. Empty for a sign-in no longer saved. */
   name: string;
   method: "classic" | "fine-grained" | AgentAuthMethod | null;
   /** VM Bridge still uses a value the VM had. False once that value was replaced or removed. */
@@ -925,6 +925,7 @@ export interface ProjectRoute {
 
 export interface Setup {
   provider: boolean;
+  /** An account on GitHub, GitLab or Bitbucket is connected. */
   github: boolean;
   agents: boolean;
 }
@@ -987,6 +988,40 @@ export interface GitHubAccount {
   checkedAt: number;
   /** Present when an owner token could not see any repositories for its configured owner. */
   warning?: string | null;
+}
+
+/** The services beside GitHub that VM Bridge signs in to with a pasted token. */
+export const gitHostKinds = ["gitlab", "bitbucket"] as const;
+export type GitHostKind = (typeof gitHostKinds)[number];
+export const gitHostNames: Record<GitHostKind | "github", string> = { github: "GitHub", gitlab: "GitLab", bitbucket: "Bitbucket" };
+
+/** The account one saved GitLab or Bitbucket token belongs to, one for each host. The token itself never leaves VM Bridge's server. */
+export interface GitHostAccount {
+  kind: GitHostKind;
+  /** `gitlab.com`, `bitbucket.org`, or a self-managed GitLab's host, with its port if it has one. */
+  host: string;
+  login: string;
+  name: string;
+  /** The address VMs commit with in its repositories. */
+  email: string;
+  expiresAt: number | null;
+  checkedAt: number;
+  /** What VMs cannot do with this token. Null when nothing is known to be missing. */
+  warning: string | null;
+}
+
+/** A repository's host and its path there. A name without a host is on GitHub, whose owners never have a dot. */
+export function repoParts(repo: string) {
+  const at = repo.indexOf("/");
+  const host = repo.slice(0, at);
+  return /[.:]/.test(host) ? { host, path: repo.slice(at + 1) } : { host: "github.com", path: repo };
+}
+
+/** The service a host runs, by a connected account there or else by its name, as T3 tells them apart. Null when neither says. */
+export function hostKind(host: string, accounts: readonly Pick<GitHostAccount, "kind" | "host">[] = []): GitHostKind | "github" | null {
+  if (host === "github.com") return "github";
+  if (host === "bitbucket.org") return "bitbucket";
+  return accounts.find((account) => account.host === host)?.kind ?? (host.replace(/:\d+$/, "").split(".").includes("gitlab") ? "gitlab" : null);
 }
 
 /** A GitHub App the user made for VM Bridge on one account. It gives VMs tokens that last an hour. */
@@ -1072,6 +1107,7 @@ export interface Overview {
   githubAuthors: { email: string; defaultName: string; commitName: string | null }[];
   /** The GitHub repositories VM Bridge holds, once an app is installed. */
   githubAccess: GitHubRepositoryAccess[];
+  gitHosts: GitHostAccount[];
   agents: AgentProfile[];
   /** Names of the environment variables every VM gets. Their values never leave VM Bridge's server. */
   env: string[];

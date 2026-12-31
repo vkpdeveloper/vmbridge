@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
-import { Add01Icon, Cancel01Icon, CommandLineIcon, Delete02Icon, GithubIcon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent, type VmInfo } from "@vmbridge/contracts";
+import { Add01Icon, Cancel01Icon, CommandLineIcon, Delete02Icon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
+import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type GitHostAccount, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent, type VmInfo } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -22,6 +22,7 @@ import { ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
+import { RepoIcon, RepoName } from "./HostIcon.tsx";
 import { Notifications } from "./Notifications.tsx";
 import { defaultTabs, settingsTabs as tabs } from "./navigation.tsx";
 import { Page, Section } from "./Page.tsx";
@@ -303,10 +304,10 @@ export function RuleChoices({
   );
 }
 
-const repoName = /^[\w.-]+\/[\w.-]+$/;
+const repoName = /^(?:https:\/\/[^\s/]+|[\w.:-]+)(?:\/[\w.-]+)+\/?$/;
 
-/** Searchable list of the repositories VM Bridge's GitHub token reaches. A typed `owner/name` works too. */
-function RepoPicker({ id, value, repos, onChange }: { id: string; value: string; repos: string[]; onChange: (repo: string) => void }) {
+/** Searchable list of the repositories the connected accounts reach. A typed `owner/name` or HTTPS address works too. */
+function RepoPicker({ id, value, repos, hosts, onChange }: { id: string; value: string; repos: string[]; hosts: GitHostAccount[]; onChange: (repo: string) => void }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const typed = search.trim();
@@ -334,18 +335,21 @@ function RepoPicker({ id, value, repos, onChange }: { id: string; value: string;
         <Command>
           <CommandInput placeholder="Search repositories" value={search} onValueChange={setSearch} />
           <CommandList>
-            <CommandEmpty>{repos.length ? "No match. Type owner/name to add any repository." : "Type owner/name."}</CommandEmpty>
+            <CommandEmpty>{repos.length ? "No match. " : ""}Type owner/name for GitHub, or paste any public HTTPS address.</CommandEmpty>
             {custom && (
               <CommandGroup>
                 <CommandItem value={custom} onSelect={() => pick(custom)}>
-                  Use {custom}
+                  <span className="min-w-0 break-all">Use {custom}</span>
                 </CommandItem>
               </CommandGroup>
             )}
             <CommandGroup>
               {repos.map((repo) => (
                 <CommandItem key={repo} value={repo} data-checked={repo === value} onSelect={() => pick(repo)}>
-                  <span className="truncate">{repo}</span>
+                  <RepoIcon repo={repo} accounts={hosts} className="size-4 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0">
+                    <RepoName repo={repo} />
+                  </span>
                 </CommandItem>
               ))}
             </CommandGroup>
@@ -363,7 +367,8 @@ function RepoRules({ overview }: { overview: Overview }) {
   const [editing, setEditing] = useState<string | null>(null);
   const [choosing, setChoosing] = useState<string | null>(null);
   const action = useAction();
-  useEffect(() => void api<string[]>("/github/repos").then(setRepos, () => {}), []);
+  // Apart, so a host that does not answer hides no other's.
+  useEffect(() => void Promise.all(["/github/repos", "/git-hosts/repos"].map((path) => api<string[]>(path).catch(() => []))).then((lists) => setRepos(lists.flat())), []);
   // Each save sends the whole list, so saves run one at a time, each applied to what the last one saved.
   // Otherwise quick edits (provider, then size) would each start from the same list and the last would win.
   const saved = useRef(rules);
@@ -402,18 +407,16 @@ function RepoRules({ overview }: { overview: Overview }) {
       <div className="flex flex-col gap-3">
         <div className="divide-y overflow-hidden rounded-xl border bg-card">
           {rows.map((rule) => {
-            const [owner, name] = rule.repo.split("/");
             const setup = overview.repoSetups.find((entry) => same(entry.repo, rule.repo));
             const notes = optionNotes(rule);
             return (
               <div key={rule.repo} className="flex flex-col gap-2 p-3">
                 <div className="flex flex-wrap items-center gap-3 sm:flex-nowrap">
                   <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                    <HugeiconsIcon icon={GithubIcon} className="size-[18px]" strokeWidth={1.75} />
+                    <RepoIcon repo={rule.repo} accounts={overview.gitHosts} className="size-[18px]" />
                   </span>
-                  <div className="min-w-0 flex-1 truncate" title={rule.repo}>
-                    <span className="text-muted-foreground">{owner}/</span>
-                    <span className="font-medium">{name}</span>
+                  <div className="min-w-0 flex-1" title={rule.repo}>
+                    <RepoName repo={rule.repo} />
                   </div>
                   <div className="order-last grid w-full grid-cols-2 gap-2 sm:order-none sm:flex sm:w-auto">
                     <RuleChoices overview={overview} rule={rule} onChange={(update) => void change(rule.repo, update)} />
@@ -469,7 +472,7 @@ function RepoRules({ overview }: { overview: Overview }) {
               void save((list) => [...list, { ...draft, repo: draft.repo.trim() }]).then((ok) => ok && setDraft({ repo: "", provider: null, size: null }));
             }}
           >
-            <RepoPicker id="rule-repo" value={draft.repo} repos={repos.filter((repo) => !listed.has(repo.toLowerCase()))} onChange={(repo) => setDraft({ ...draft, repo })} />
+            <RepoPicker id="rule-repo" value={draft.repo} repos={repos.filter((repo) => !listed.has(repo.toLowerCase()))} hosts={overview.gitHosts} onChange={(repo) => setDraft({ ...draft, repo })} />
             <div className="grid grid-cols-2 gap-2 sm:flex">
               <RuleChoices overview={overview} rule={draft} onChange={(update) => setDraft((current) => ({ ...current, ...update }))} />
             </div>

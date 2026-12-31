@@ -5,12 +5,12 @@ import { put, quote, root, runProgram, vmPath, writes } from "./runtime.ts";
 
 /** A repository's setup script, which installs the tools its work needs on a VM. */
 export interface InitScript {
-  /** `owner/name`, in lower case. */
+  /** Its `repoKey`, in lower case. */
   repo: string;
   /** The same as its project or rule writes it. */
   name: string;
   script: string;
-  /** It is kept separate without the GitHub token, so no VM its script ran on may have had it either. */
+  /** It is kept separate without its host's token, so no VM its script ran on may have had it either. */
   tokenless?: boolean;
   /** The only hosts its VMs reach, when its internet access is limited. The VM its snapshot is built on holds its code too. */
   hosts?: string[];

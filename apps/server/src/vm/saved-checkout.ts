@@ -1,9 +1,11 @@
+import { repoParts } from "@vmbridge/contracts";
+import { gitUser, repoUrl } from "../gateway/repos.ts";
 import type { Box } from "../providers/index.ts";
 import { runInitScript, type InitScript } from "./init-script.ts";
 import { checkoutRoot, quote, root, runProgram } from "./runtime.ts";
 
 /**
- * Names the checkout a repository's snapshot holds, as `owner/name path`, until a VM made from it takes it over. While
+ * Names the checkout a repository's snapshot holds, as its `repoKey` and path, until a VM made from it takes it over. While
  * this file is there nobody has worked in that checkout, so it can be reset or deleted. Without it a checkout is left alone.
  */
 const notePath = `${root}/saved-checkout`;
@@ -26,19 +28,20 @@ const lockfiles = installs.map(([file]) => file).join(" ");
  * Clones a repository on the VM its snapshot is made from and installs its packages, for `takeCheckout` to bring up to
  * date on each new VM. Returns why it could not, with nothing of it left on the VM, and throws when it could not clear up.
  *
- * Only `git clone` gets the GitHub token, in its environment, through a credential helper that answers for github.com
+ * Only `git clone` gets the token, in its environment, through a credential helper that answers for the repository's host
  * alone. Helpers set up on the VM are left out, as git would hand them the token to store. The install runs after it, as
  * the setup script does: without sign-ins.
  */
 export async function saveCheckout(box: Box, { repo, name }: InitScript, token: string | undefined, signal?: AbortSignal): Promise<string | null> {
-  const path = `${checkoutRoot}/${name.split("/")[1]}`;
-  const helper = '!f() { [ "$1" != get ] || printf "username=x-access-token\\npassword=%s\\n" "$VMBRIDGE_CLONE_TOKEN"; }; f';
+  const { host } = repoParts(name);
+  const path = `${checkoutRoot}/${name.split("/").at(-1)}`;
+  const helper = `!f() { [ "$1" != get ] || printf "username=${gitUser(host)}\\npassword=%s\\n" "$VMBRIDGE_CLONE_TOKEN"; }; f`;
   const clone = [
     `. ${root}/env`,
     // The setup script made it, so it is not ours to clear up either.
     `if [ -e ${quote(path)} ]; then echo taken; return 0; fi`,
     // Without the file watcher, which would outlive the clone with its environment.
-    `${token ? `VMBRIDGE_CLONE_TOKEN=${quote(token)} ` : ""}git -c core.fsmonitor=false -c credential.helper= ${token ? `-c credential.https://github.com.helper=${quote(helper)} ` : ""}clone --quiet -- ${quote(`https://github.com/${name}.git`)} ${quote(path)}`,
+    `${token ? `VMBRIDGE_CLONE_TOKEN=${quote(token)} ` : ""}git -c core.fsmonitor=false -c credential.helper= ${token ? `-c ${quote(`credential.https://${host}.helper=${helper}`)} ` : ""}clone --quiet -- ${quote(repoUrl(name))} ${quote(path)}`,
     `cd ${quote(path)}`,
     `for file in ${lockfiles}; do if [ -f "$file" ]; then echo "$file"; break; fi; done`,
   ];
