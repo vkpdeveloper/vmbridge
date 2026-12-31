@@ -299,7 +299,7 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly webhooks: Webhooks;
   readonly workflows: Workflows;
   readonly antigravity: AntigravityAuthManager;
-  private readonly projectSettings: ProjectSettings;
+  readonly projectSettings: ProjectSettings;
 
   constructor(
     readonly store: Store,
@@ -1524,6 +1524,11 @@ export class Hub extends EventEmitter<HubEvents> {
       await this.replayHeld(vmId);
     });
     return next;
+  }
+
+  /** Resolves once every connected VM has the settings saved so far, or did not take them. Never throws. */
+  async settingsSent() {
+    await Promise.all(this.settingsSends.values());
   }
 
   /**

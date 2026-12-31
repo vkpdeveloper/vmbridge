@@ -3,12 +3,13 @@ import type { Backend, Exit } from "../vm/backend.ts";
 import type { ToolCall } from "./agent-tools.ts";
 import { mcpGatewayOn } from "./fleet-settings.ts";
 import type { Hub } from "./hub.ts";
-import { discoverMcp, mcpRoutes, settingsTarget, type McpConfig } from "./mcp-routing.ts";
+import { discoverMcp, mcpRoutes, projectRoutes, settingsTarget, type McpConfig, type McpSettings } from "./mcp-routing.ts";
 import { str, type Wire } from "./types.ts";
 
 export { mcpServers } from "./mcp-routing.ts";
 
 interface Discovery {
+  projectId?: string;
   servers?: (Wire & { name: string })[];
   icons?: Record<string, string>;
 }
@@ -37,6 +38,9 @@ function offline(config: McpConfig, enabled: boolean) {
   return { summary: transport.url, signIn: "unreachable", ...(unavailable ? { unavailable } : {}) };
 }
 
+/** The project whose own server a request is about. T3 goes by `removingFrom` where a request has both. */
+const projectOf = (payload: Wire) => (payload.removingFrom === undefined ? str(payload.projectId) : undefined);
+
 const settingsError = (operation: string) => ({ _tag: "ServerSettingsError", settingsPath: "vmbridge", operation });
 const reply = (call: ToolCall, exit: Wire) => call.client.send({ _tag: "Exit", requestId: call.id, exit });
 const fail = (call: ToolCall, error: Wire) => reply(call, { _tag: "Failure", cause: [{ _tag: "Fail", error }] });
@@ -45,7 +49,7 @@ const fail = (call: ToolCall, error: Wire) => reply(call, { _tag: "Failure", cau
 export class McpGateway {
   private readonly attempts = new WeakMap<Backend, Map<string, Attempt>>();
   // T3 replaces its settings snapshot on change. Don't carry an icon or a grant across definitions.
-  private readonly last = new WeakMap<McpConfig, { status?: Wire; icon?: string }>();
+  private readonly last = new WeakMap<Partial<McpConfig>, { status?: Wire; icon?: string }>();
 
   constructor(private readonly hub: Hub) {}
 
@@ -63,10 +67,14 @@ export class McpGateway {
 
   private async discover(call: ToolCall) {
     const { client, tag } = call;
+    // T3 has icons only for the environment's servers. A project's come with their status.
+    const projectId = tag === "mcpGateway.servers" ? str(call.payload.projectId) : undefined;
     try {
-      const answers = await discoverMcp<Discovery>(this.hub, call);
+      const answers = await discoverMcp<Discovery>(this.hub, call, projectId);
       if (!answers) return;
-      const routes = mcpRoutes(this.hub);
+      // T3 before v0.1.17 ignores the project and lists the environment's servers.
+      if (projectId) for (const [vmId, answer] of answers) if (answer.projectId !== projectId) answers.delete(vmId);
+      const routes = projectId ? projectRoutes(this.hub, projectId) : mcpRoutes(this.hub);
       const saved = this.hub.settings.get("t3Settings");
       const isOn = (vmId: string) => {
         const config = this.hub.nativeConfig(vmId);
@@ -97,10 +105,19 @@ export class McpGateway {
         this.last.set(config, cached);
       }
       servers.sort((a, b) => a.name.localeCompare(b.name));
-      const value = tag === "mcpGateway.serverIcons" ? { icons: Object.fromEntries(icons) } : { enabled, servers };
+      const value = tag === "mcpGateway.serverIcons" ? { icons: Object.fromEntries(icons) } : { enabled, servers, ...(projectId ? { projectId } : {}) };
       reply(call, { _tag: "Success", value });
     } catch {
       if (client.open()) fail(call, settingsError("read-file"));
+    }
+  }
+
+  /** T3 shares one sign-in between the environment's and projects' servers of the same name and address. */
+  private forget(vmId: string, name: string) {
+    const settings = (this.hub.nativeConfig(vmId)?.settings ?? {}) as McpSettings;
+    for (const { mcpServers } of [settings, ...Object.values(settings.projectSettingsOverrides ?? {})]) {
+      const config = mcpServers?.[name];
+      if (config) this.last.delete(config);
     }
   }
 
@@ -125,7 +142,8 @@ export class McpGateway {
       if (vmId) return { vmId, payload };
       return;
     }
-    const route = mcpRoutes(this.hub).get(server);
+    const projectId = projectOf(payload);
+    const route = (projectId ? projectRoutes(this.hub, projectId) : mcpRoutes(this.hub)).get(server);
     if (route) return { vmId: route.vmId, payload: { ...payload, server: route.name } };
   }
 
@@ -138,6 +156,7 @@ export class McpGateway {
     const settings = tag === "server.updateSettings";
     const thread = tag.startsWith("provider.");
     const server = str(payload.server) ?? "";
+    const projectId = settings || thread ? undefined : projectOf(payload);
     const start = tag.endsWith(".start");
     const complete = tag.endsWith(".complete");
     const refuse = () =>
@@ -185,6 +204,8 @@ export class McpGateway {
         )
           throw new Error();
       }
+      // An older T3 would ignore the project and take the environment's server of the same name.
+      if (projectId && (this.hub.nativeConfig(vmId)?.environment?.capabilities as Wire | undefined)?.projectMcpServerEdits !== true) throw new Error();
       let attempts = this.attempts.get(backend);
       if (!attempts) {
         attempts = new Map<string, Attempt>();
@@ -192,7 +213,7 @@ export class McpGateway {
       }
       for (const [key, pending] of attempts) if (pending.expires <= Date.now()) attempts.delete(key);
       const native = str(routed.server) ?? "";
-      const attemptKey = JSON.stringify(thread ? [native, payload.threadId, payload.providerThreadId] : [native]);
+      const attemptKey = JSON.stringify(thread ? [native, payload.threadId, payload.providerThreadId] : projectId ? [native, projectId] : [native]);
       const attempt = attempts.get(attemptKey);
       if (complete) {
         if (!attempt || attempt.client !== client.clientId || attempt.server !== server) throw new Error();
@@ -224,8 +245,7 @@ export class McpGateway {
           this.hub.emit("config");
           return reply(call, { _tag: "Success", value: this.hub.config().settings });
         }
-        const config = (this.hub.nativeConfig(vmId)?.settings?.mcpServers as Record<string, McpConfig> | undefined)?.[native];
-        if (config && !address) this.last.delete(config);
+        if (!address) this.forget(vmId, native);
         reply(call, exit);
       });
     } catch {
