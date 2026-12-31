@@ -17,6 +17,7 @@ import { finishedCheck, type Traffic } from "../traffic.ts";
 import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import { needMemoryPath } from "../vm/memory-skill.ts";
 import type { Stats } from "../vm/stats.ts";
+import type { AccountLimits } from "./account-limits.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { AntigravityAuthManager, firstMessageSuffix, holdsForSignIn, isAntigravityProvider, isAntigravitySignedIn, normalizeAntigravityPayload } from "./antigravity.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
@@ -190,6 +191,7 @@ export class Hub extends EventEmitter<HubEvents> {
   awaitsLinked: (vmId: string, threads: Row[]) => boolean = () => false;
   /** Agents' access to the other VMs. Absent where VM Bridge cannot link VMs. */
   fleetLinks?: FleetLinks;
+  accountLimits?: AccountLimits;
   inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("./peer-channel.ts").PeerFetch>;
   /** Each VM's shell as it last reported it. */
   private readonly reported: Map<string, Shell>;
@@ -473,6 +475,7 @@ export class Hub extends EventEmitter<HubEvents> {
           // Turned on inside the VM, where nobody sees it.
           if ((latest?.settings?.deleteOldToolCalls === true && !this.deletesOldToolCalls()) || cleanupOff(latest?.settings)) void this.applyFleetSettings(vmId, backend);
           if (latest) this.store.saveSnapshot(vmId, "config", latest);
+          this.accountLimits?.learn(vmId, latest?.providers);
         }
         this.emit("config");
       },
@@ -1749,6 +1752,9 @@ export class Hub extends EventEmitter<HubEvents> {
       }
       const update = this.agentUpdates.get(entry.instanceId);
       if (update) report.updateState = update;
+      // The account's, whichever VM this entry is from.
+      const limits = report.enabled ? this.accountLimits?.shown(entry.instanceId) : undefined;
+      if (limits) report.usageLimits = limits;
       return report;
     });
   }
@@ -1894,7 +1900,9 @@ export class Hub extends EventEmitter<HubEvents> {
     // Every VM is full. Like an early wake, this is only a guess that a message follows.
     if (project && !next && (!this.budget || this.budget.allowsEarlyWake())) this.fleet.createEarly(project.id);
     const awake = this.fleet.connected();
-    const vmId = routed ?? awake.find((id) => !this.store.vmOwn(id)) ?? awake[0];
+    // A refresh of the limits alone is for the accounts in use, which a VM still on an earlier sign-in cannot read.
+    const reader = input.limitsOnly === true ? awake.find((id) => this.accountLimits?.reads(id)) : undefined;
+    const vmId = routed ?? reader ?? awake.find((id) => !this.store.vmOwn(id)) ?? awake[0];
     const backend = vmId ? this.fleet.backend(vmId) : undefined;
     if (vmId && backend) {
       const request = this.into({ ...input }, vmId);

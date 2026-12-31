@@ -317,6 +317,7 @@ export class Rpc {
       "server.removeKeybinding": (call) => this.keybindings(call, (saved) => removeKeybinding(saved, call.payload)),
       "server.refreshProviders": async (call) => this.reply(call, { providers: await hub.refreshAgents(call.payload) }),
       "server.updateProvider": async (call) => this.reply(call, { providers: await hub.updateAgent(call.payload) }),
+      "provider.consumeResetCredit": (call) => (hub.accountLimits ? hub.accountLimits.redeem(call) : this.forward(call)),
       "server.runStorageCleanup": (call) => this.runCleanup(call),
       "server.getStorageCleanupReport": (call) => this.cleanupReports(call),
       subscribeServerConfig: (call) => this.serverConfig(call),
@@ -579,6 +580,8 @@ export class Rpc {
       client.send(tagged(id, { _tag: "OrchestrationDispatchCommandError", message: text }));
     } else if (tag === "server.updateProvider") {
       client.send(tagged(id, { _tag: "ServerProviderUpdateError", provider: str(payload.provider) ?? "unknown", reason: text }));
+    } else if (tag === "provider.consumeResetCredit") {
+      client.send(tagged(id, { _tag: "ProviderSetupError", instanceId: str(payload.instanceId) ?? "unknown", operation: "consume-reset-credit", detail: text }));
     } else if (tag.startsWith("scheduledTasks.")) {
       client.send(tagged(id, { _tag: "ScheduledTaskError", message: text, ...(typeof payload.id === "string" ? { taskId: payload.id } : {}) }));
     } else if (tag.startsWith("pullRequests.")) {

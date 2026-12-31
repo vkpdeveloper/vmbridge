@@ -149,8 +149,14 @@ export class AgentAuth {
   values() {
     return this.stored().flatMap((profile) => {
       const value = profile.method === "chatgpt" ? codexSignIn(profile) : profile.token;
-      return value ? [{ id: profile.id, agent: profile.agent, method: profile.method, name: profile.name, value }] : [];
+      return value ? [{ id: profile.id, agent: profile.agent, method: profile.method, name: profile.name, detail: profile.detail, value }] : [];
     });
+  }
+
+  /** The sign-in VMs get for an agent now, as `values` gives it. */
+  inUse(agent: AgentKind) {
+    const id = this.settings.get("agentProfiles")[agent];
+    return id === undefined ? undefined : this.values().find((profile) => profile.id === id);
   }
 
   /** Checks a token or key with its service, then saves it, in place of the sign-in `replaces` when given. */

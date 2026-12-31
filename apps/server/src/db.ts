@@ -798,6 +798,16 @@ export const migrations = [
     PRIMARY KEY (vm_id, seq)
   );
   `,
+  // The newest 5 hour and weekly limits read for each Codex and Claude sign-in (see `AccountLimits`). `sign_in` is its
+  // keyed fingerprint, as a profile signed in to again can be another account.
+  `
+  CREATE TABLE IF NOT EXISTS account_limits (
+    profile_id TEXT PRIMARY KEY REFERENCES agent_profiles(id) ON DELETE CASCADE,
+    sign_in TEXT NOT NULL,
+    checked_at INTEGER NOT NULL,
+    limits TEXT NOT NULL
+  );
+  `,
 ];
 
 /**
