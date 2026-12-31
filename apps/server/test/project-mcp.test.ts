@@ -28,7 +28,7 @@ function gatewayVm(name: string, environment: Servers, projects: Record<string, 
   const settings = () => ({ mcpServers: environment, projectSettingsOverrides: Object.fromEntries(Object.entries(projects).map(([id, mcpServers]) => [id, { mcpServers }])) });
   const config = { environment: { orchestrationProtocolVersion: 2, environmentId: `env-${name}`, capabilities: { projectSettingsOverrides: true, ...(older ? {} : { projectMcpServerEdits: true }) } }, settings: settings() as Wire, keybindings: [], providers: [] };
   const answer = (tag: string, payload: Wire): unknown => {
-    const projectId = older ? undefined : (payload.projectId as string | undefined);
+    const projectId = older ? undefined : (((payload.removingFrom === undefined ? payload.projectId : payload.removingFrom) ?? undefined) as string | undefined);
     const servers = projectId === undefined ? environment : (projects[projectId] ?? {});
     const server = servers[String(payload.server)];
     if (tag === "mcpGateway.servers") {
@@ -186,6 +186,48 @@ describe("a project's own MCP servers in Settings", () => {
     await Bun.sleep(5);
     saved.resolve();
     expect(await status).toEqual({ docs: "signed-out https://docs.example" });
+  });
+
+  test("a sign-in waits for a change that is still on its way to the VM", async () => {
+    const vm1 = gatewayVm("vm1", {}, { p1: { docs: http("https://old.example") } });
+    const { ask, signIn } = await setup({ vm1 });
+    const saved = Promise.withResolvers<void>();
+    vm1.vm.saving = saved.promise;
+    await ask("server.updateSettings", { patch: { setProjectMcpServer: { projectId: "p1", name: "docs", server: http("https://new.example") } } });
+    const login = signIn({ server: "docs", projectId: "p1" });
+    await Bun.sleep(5);
+    saved.resolve();
+    expect(await login).toMatchObject({ state: "https://new.example" });
+  });
+
+  test("a change the VM did not take shows no status and no sign-in of the address before it", async () => {
+    const vm1 = gatewayVm("vm1", {}, { p1: { docs: http("https://old.example") } });
+    const { ask, shown, signIn } = await setup({ vm1 });
+    vm1.vm.saving = Promise.reject(new Error("timed out"));
+    vm1.vm.saving.catch(() => {});
+    await ask("server.updateSettings", { patch: { setProjectMcpServer: { projectId: "p1", name: "docs", server: http("https://new.example") } } });
+    expect(await shown("p1")).toEqual({ docs: "unreachable https://new.example" });
+    expect(await signIn({ server: "docs", projectId: "p1" })).toBe("refused");
+    expect(await ask("mcpGateway.signOut", { server: "docs", projectId: "p1" })).toEqual(refused);
+    expect(vm1.requests.map(({ tag }) => tag)).toEqual(["mcpGateway.servers"]);
+  });
+
+  test("one only another VM has shows beside the primary VM's own, and can be signed in to and removed", async () => {
+    const vm1 = gatewayVm("vm1", {}, { p1: { docs: http("https://docs.example") } });
+    const vm2 = gatewayVm("vm2", {}, { p1: { docs: http("https://other.example"), notes: http("https://notes.example") } });
+    const { ask, shown, signIn } = await setup({ vm1, vm2 });
+    const servers = async () => Object.keys(((((await ask("server.getSettings")).projectSettingsOverrides as Record<string, Wire>).p1 ?? {}).mcpServers ?? {}) as Servers).sort();
+    expect(await servers()).toEqual(["docs", "notes"]);
+    expect(await shown("p1")).toEqual({ docs: "signed-out https://docs.example", notes: "signed-out https://notes.example" });
+    expect(await signIn({ server: "notes", projectId: "p1" })).toMatchObject({ state: "https://notes.example" });
+    // As T3's clients remove one: they sign out first, and keep it when that fails.
+    vm1.requests.length = vm2.requests.length = 0;
+    expect(await ask("mcpGateway.signOut", { server: "notes", removingFrom: "p1" })).toBeNull();
+    expect(await ask("mcpGateway.signOut", { server: "docs", removingFrom: "p1" })).toBeNull();
+    expect([vm1.requests, vm2.requests].map((requests) => requests.map(({ payload }) => payload.server))).toEqual([["docs"], ["notes"]]);
+    await ask("server.updateSettings", { patch: { removeProjectMcpServer: { projectId: "p1", name: "notes" } } });
+    expect(await servers()).toEqual(["docs"]);
+    expect(await shown("p1")).toEqual({ docs: "signed-out https://docs.example" });
   });
 
   test("a T3 that ignores the project never lists or signs in to the environment's server instead", async () => {

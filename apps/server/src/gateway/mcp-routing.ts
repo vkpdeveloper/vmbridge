@@ -55,6 +55,8 @@ interface Route {
   vmId: string;
   name: string;
   config: McpConfig;
+  /** The VM lacks this server, or has another definition of it, so nothing its T3 says of that name is about this one. */
+  behind?: boolean;
 }
 
 /** Settings and the gateway address servers by name alone. Qualify *both* copies so an
@@ -122,8 +124,9 @@ export function projectRoutes(hub: Hub, projectId: string) {
     if (!vmId) continue;
     const config = { enabled, transport };
     const native = reported.get(vmId)?.[name] as McpConfig | undefined;
-    // The VM's own, which its last status is kept by, unless it was changed while the VM slept.
-    routes.set(name, { vmId, name, config: native?.transport && identity(native) === identity(config) ? native : config });
+    // The VM's own, which its last status is kept by.
+    const same = native?.transport && identity(native) === identity(config);
+    routes.set(name, same ? { vmId, name, config: native } : { vmId, name, config, behind: true });
   }
   return routes;
 }

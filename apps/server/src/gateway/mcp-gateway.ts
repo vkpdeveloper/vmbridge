@@ -90,7 +90,7 @@ export class McpGateway {
       for (const [name, route] of routes) {
         if (!route) continue;
         const { config, vmId } = route;
-        const result = answers.get(vmId);
+        const result = route.behind ? undefined : answers.get(vmId);
         const cached = this.last.get(config) ?? {};
         if (tag === "mcpGateway.serverIcons") {
           if (result) cached.icon = result.icons?.[route.name];
@@ -138,7 +138,7 @@ export class McpGateway {
     }
     if (tag === "mcpGateway.signOut" && payload.removingFrom != null) {
       const projectId = str(payload.removingFrom);
-      const vmId = projectId && this.hub.routeOrNull({ projectId });
+      const vmId = projectId && (projectRoutes(this.hub, projectId).get(server)?.vmId ?? this.hub.routeOrNull({ projectId }));
       if (vmId) return { vmId, payload };
       return;
     }
@@ -183,6 +183,11 @@ export class McpGateway {
     };
     client.cancels.set(id, interrupt);
     try {
+      if (projectId) {
+        // A saved change is answered before the VM has it, which would sign in to the address before it.
+        await this.hub.settingsSent();
+        if (client.cancels.get(id) !== interrupt) return;
+      }
       const target = this.target(call);
       if (!target || !client.open()) throw new Error();
       const { vmId, payload: routed } = target;
@@ -204,8 +209,11 @@ export class McpGateway {
         )
           throw new Error();
       }
-      // An older T3 would ignore the project and take the environment's server of the same name.
-      if (projectId && (this.hub.nativeConfig(vmId)?.environment?.capabilities as Wire | undefined)?.projectMcpServerEdits !== true) throw new Error();
+      if (projectId) {
+        // An older T3 would ignore the project and take the environment's server of the same name.
+        if ((this.hub.nativeConfig(vmId)?.environment?.capabilities as Wire | undefined)?.projectMcpServerEdits !== true) throw new Error();
+        if (projectRoutes(this.hub, projectId).get(server)?.behind) throw new Error();
+      }
       let attempts = this.attempts.get(backend);
       if (!attempts) {
         attempts = new Map<string, Attempt>();
