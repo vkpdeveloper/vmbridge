@@ -13,6 +13,8 @@ const hostOf = (url: string) => URL.parse(url)?.host;
  * there is no saved copy to fall back on, as an issue changes while nobody reads it.
  */
 export async function summariesElsewhere(hub: Hub, payload: Wire, signal: AbortSignal) {
+  // Linear and Jira have a team for each project, which can be in another workspace than another project's of that name.
+  if (hub.issueTrackers.shares(payload.tracker)) return;
   const { store, fleet } = hub;
   const project = store.project(str(payload.projectId) ?? "");
   const owner = project && hub.routeOrNull({ projectId: project.id });
