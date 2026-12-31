@@ -322,17 +322,18 @@ export class IssueTrackers {
       }
     }
 
-    for (const [projectId, binding] of Object.entries(bindings)) {
-      const wanted = this.onVm(vmId, binding);
-      if (!wanted || isDeepStrictEqual(bound.get(projectId), wanted)) continue;
-      await this.ask(backend, "issueTrackers.bindProject", { projectId, binding: wanted });
-      bound.set(projectId, wanted);
-    }
+    // Teams to lose go first, so that one the VM cannot be given does not keep them there.
     for (const [projectId, { accountId }] of bound) {
       const binding = bindings[projectId];
       if (binding && this.onVm(vmId, binding)) continue;
       await this.ask(backend, "issueTrackers.bindProject", { projectId, binding: null, ...(accountId ? { accountId } : {}) });
       bound.delete(projectId);
+    }
+    for (const [projectId, binding] of Object.entries(bindings)) {
+      const wanted = this.onVm(vmId, binding);
+      if (!wanted || isDeepStrictEqual(bound.get(projectId), wanted)) continue;
+      await this.ask(backend, "issueTrackers.bindProject", { projectId, binding: wanted });
+      bound.set(projectId, wanted);
     }
     this.persist();
     if (failed.length) throw new Error(failed.join(" "));
@@ -346,7 +347,10 @@ export class IssueTrackers {
     const asked = this.ask<Connections["trackers"][number]>(backend, "issueTrackers.connect", { tracker, token, fields, ...target });
     const { accountId, ...status } = await asked.catch((error: unknown) => {
       // T3 may have the new key without having said so. Unknown to VM Bridge, that sign-in is replaced by the next `send`.
-      if (!(error instanceof TrackerRefused)) this.saved.given = { ...this.saved.given, [vmId]: given.filter((entry) => entry !== before) };
+      if (!(error instanceof TrackerRefused)) {
+        this.saved.given = { ...this.saved.given, [vmId]: given.filter((entry) => entry !== before) };
+        this.persist();
+      }
       throw error;
     });
     const own = accountId ?? null;

@@ -38,7 +38,7 @@ function trackerVm(capabilities: Wire = withTrackers) {
     projects: [] as string[],
     /** Its projects have a GitHub issue each too. */
     github: false,
-    refusesTeams: false,
+    refusesTeams: false as boolean | "new",
     /** T3 takes the next key, but its answer never arrives. */
     losesAnswer: false,
     /** What checking a key waits for. */
@@ -88,7 +88,7 @@ function trackerVm(capabilities: Wire = withTrackers) {
       return connection(target);
     },
     "issueTrackers.bindProject": ({ projectId, binding, accountId }) => {
-      if (vm.refusesTeams) refuse("failed", "The project binding could not be saved.");
+      if (vm.refusesTeams === true || (vm.refusesTeams && binding)) refuse("failed", "The project binding could not be saved.");
       const current = bindings[String(projectId)];
       if (binding) bindings[String(projectId)] = binding as Wire;
       else if (current && current.accountId === accountId) delete bindings[String(projectId)];
@@ -294,13 +294,35 @@ describe("one sign-in to an issue tracker for every VM", () => {
 
   test("a VM that may have taken a key without saying so goes back to the saved one", async () => {
     const vms = { vm1: trackerVm() };
-    const { wake, connect, ask, list } = setup(vms);
+    const { db, wake, connect, ask, list } = setup(vms);
     await wake("vm1");
     await connect("key-acme");
-    vms.vm1.vm.losesAnswer = true;
-    expect((await ask("issueTrackers.connect", { tracker: "linear", token: "key-other" })).error).toBeTruthy();
+    const loseAnswer = async () => {
+      vms.vm1.vm.losesAnswer = true;
+      expect((await ask("issueTrackers.connect", { tracker: "linear", token: "key-other" })).error).toBeTruthy();
+      expect(vms.vm1.holds().keys).toEqual(["key-other"]);
+    };
+    await loseAnswer();
     expect((await list()).trackers).toMatchObject([{ account: "Robin", workspace: "acme" }]);
     expect(vms.vm1.holds().keys).toEqual(["key-acme"]);
+    // Also when VM Bridge restarts before it hears from the VM again.
+    await loseAnswer();
+    await setup(vms, db).wake("vm1");
+    expect(vms.vm1.holds().keys).toEqual(["key-acme"]);
+  });
+
+  test("a team a VM cannot be given does not keep one it is to lose", async () => {
+    const vms = { vm1: trackerVm(), vm2: trackerVm() };
+    const { wake, sleep, connect, bind, ask } = setup(vms);
+    await wake("vm1", "vm2");
+    await connect("key-acme");
+    await bind("p1", "ENG");
+    sleep("vm2");
+    await ask("issueTrackers.bindProject", { projectId: "p1", binding: null });
+    await bind("p2", "OPS");
+    vms.vm2.vm.refusesTeams = "new";
+    await wake("vm2");
+    expect(vms.vm2.holds()).toEqual({ keys: ["key-acme"], teams: {} });
   });
 
   test("the key is encrypted at rest, never sent back, and still there after a restart", async () => {
