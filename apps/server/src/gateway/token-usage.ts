@@ -1,6 +1,7 @@
 // T3's Usage page: the tokens the agents on every VM used and what those cost, as one server's answer. What the VMs
 // themselves cost is in usage.ts.
 import { createHash } from "node:crypto";
+import { message } from "../fleet.ts";
 import type { VmRow } from "../store.ts";
 import type { Backend } from "../vm/backend.ts";
 import { agentName } from "./agents.ts";
@@ -172,8 +173,13 @@ export class TokenUsage {
 
   constructor(private readonly hub: Hub) {}
 
-  /** Saves the usage of a VM about to sleep, for while it is away. Without an answer in time, the last copy stays. */
+  /** Saves the usage of a VM about to sleep, as `save` does. An answer VM Bridge cannot read must not keep the VM awake. */
   async keep(vmId: string, backend: Backend, budgetMs: number) {
+    await this.save(vmId, backend, budgetMs).catch((error: unknown) => console.warn(`[hub] could not save what VM ${vmId} used: ${message(error)}`));
+  }
+
+  /** For while the VM is away. Without an answer in time, the last copy stays. */
+  private async save(vmId: string, backend: Backend, budgetMs: number) {
     const deadline = Date.now() + budgetMs;
     await this.sendAccess(vmId, backend, deadline);
     const timeZone = this.hub.settings.get("usageTimeZone");
