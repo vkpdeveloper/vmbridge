@@ -12,7 +12,7 @@ import {
   type SandboxInfo,
 } from "@opencoredev/sandbox-sdk/provider";
 import type { SelectOption, VmSize } from "@vmbridge/contracts";
-import { openCodeDir, root, setupStampPath, t3DataDir } from "../vm/runtime.ts";
+import { openCodeDir, openCodeHome, root, setupStampPath, t3DataDir } from "../vm/runtime.ts";
 import { execLine } from "./boxd-web.ts";
 import { shape, type Market } from "./types.ts";
 
@@ -25,7 +25,8 @@ import { shape, type Market } from "./types.ts";
  * Its snapshots work the same at every provider: an archive of folders, never a whole disk or memory. Only `/root`,
  * `/home`, `/opt`, `/usr/local` and `/workspace` can be saved, so packages installed with apt are not. An archive is
  * unpacked as the sandbox's own user, and fails when that user may not write somewhere. So where that user is not root,
- * `/workspace` is saved from inside the home folder, and `readyScript` moves it back.
+ * `/workspace` is saved from inside the home folder, and `readyScript` moves it back. Where the home folder is none of
+ * these, as on Vercel and Blaxel, only `/workspace` is saved, with the sessions of T3's OpenCode agent in it.
  *
  * Saving runs at about 25 MB a second, and fails after 4 minutes. The tools setup installs are 2.8 GB, which is too much
  * for that, and take 15 to 30 seconds to install. So a sleeping VM is saved without them, and new VMs start without a
@@ -129,6 +130,8 @@ const keyLabel = "sandbox-sdk-key";
 const inputDir = "/tmp/.sandbox-sdk/input";
 const savedDir = ".vmbridge-saved";
 const savable = ["/root", "/home", "/opt", "/usr/local"];
+/** Where the sessions of T3's OpenCode agent are in a snapshot without the home folder. */
+const savedOpenCode = `${root}/opencode-home`;
 const notFoundMarker = "SDK_FILE_NOT_FOUND";
 /** ComputeSDK takes 64 KB. */
 const commandLimit = 60_000;
@@ -231,6 +234,22 @@ async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (name: stri
 }
 
 const asRoot = `root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }`;
+
+/**
+ * Copies the sessions from the home folder, `$2`, as the VM runs on if the save fails. OpenCode's logs and tools go first,
+ * so the copy needs no room for them: OpenCode makes them again. Without VM Bridge's folder no T3 ever ran there.
+ */
+export const keepOpenCodeScript = `rm -rf ${savedOpenCode} "$2/${openCodeHome}/log" "$2/${openCodeHome}/bin" || exit 1
+if [ -d "$2/${openCodeHome}" ] && [ -d ${root} ]; then
+  cp -a "$2/${openCodeHome}" ${savedOpenCode} || exit 1
+fi`;
+
+/** Moves them to the home folder of the VM's new machine. */
+export const restoreOpenCodeScript = `if [ -d ${savedOpenCode} ]; then
+  mkdir -p "$HOME/${openCodeHome}"
+  cp -a ${savedOpenCode}/. "$HOME/${openCodeHome}/"
+  rm -rf ${savedOpenCode}
+fi`;
 
 /** Makes a new sandbox usable: `/workspace` moved back from `saved` when a snapshot has it there, and owned by the sandbox's user. */
 const readyScript = (saved?: string) => `set -e
@@ -568,11 +587,12 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
    */
   async function restoring(from: string, body: CreateRequest) {
     const { snapshot } = await json<{ snapshot: Snapshot }>("GET", snapshotPath(from));
-    const [first] = snapshot.paths ?? [];
+    const [first, home] = snapshot.paths ?? [];
     if (snapshot.status !== "ready" || !first) throw fail("The snapshot no longer exists", "not_found");
     return {
       body: { ...body, only: [snapshot.provider], ignore: [], minDiskGib: undefined, requirePause: undefined },
-      script: readyScript(first === "/workspace" ? undefined : `${first}/${savedDir}`),
+      // With the home folder saved, what `savedOpenCode` holds is older: left by a save that failed before the VM moved here.
+      script: first === "/workspace" ? [readyScript(), ...(home ? [] : [restoreOpenCodeScript])].join("\n") : readyScript(`${first}/${savedDir}`),
     };
   }
 
@@ -661,7 +681,7 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
     const [owner = "", home = ""] = (await raw(id, `echo "$(id -u):$(id -g) $HOME"`)).trim().split(" ");
     const homeSaved = savable.some((folder) => home.startsWith(folder));
     const direct = owner.startsWith("0:") || !homeSaved;
-    const script = [stopScript, slimScript, ...(direct ? [] : [stageScript])].join("\n");
+    const script = [stopScript, slimScript, ...(homeSaved ? [] : [keepOpenCodeScript]), ...(direct ? [] : [stageScript])].join("\n");
     await raw(id, `${asRoot}\nroot env -u T3CODE_HOME sh -c ${quote(script)} _ ${quote(owner)} ${quote(home)}`, 5 * 60_000);
     const paths = [...(direct ? ["/workspace"] : []), ...(homeSaved ? [home] : [])];
 

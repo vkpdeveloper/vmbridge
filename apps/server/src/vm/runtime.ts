@@ -502,6 +502,8 @@ export const setupStampPath = `${root}/setup-stamp`;
 export const openCodeCliVersion = "2.5.1";
 export const openCodeDir = `${root}/opencode`;
 export const openCodeCli = `${openCodeDir}/cli/bin/opencode`;
+/** Where T3's own OpenCode agent keeps its sessions, in the home folder. */
+export const openCodeHome = ".local/share/opencode";
 /**
  * Installs the CLI unless the VM has this version. Setup starts it in the background and OpenCode's start runs it
  * again, so it holds a lock: a start waits for an install already running instead of racing it. Its own npm cache keeps

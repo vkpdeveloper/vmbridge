@@ -20,7 +20,7 @@ import type { Traffic } from "./traffic.ts";
 import { Backend, TokenRejected } from "./vm/backend.ts";
 import { copyFolder, scanFolder, stopMover, type Folder } from "./vm/mover.ts";
 import { fixWorktreeLinks } from "./vm/opencode.ts";
-import { checkoutRoot, quote, root, runProgram, startT3, t3Port } from "./vm/runtime.ts";
+import { checkoutRoot, openCodeHome, quote, root, runProgram, startT3, t3Port } from "./vm/runtime.ts";
 
 /** Asked for something that cannot be done now. The message says why. */
 export class MoveRefused extends Error {}
@@ -41,9 +41,6 @@ const installed: Record<string, string[]> = {
 };
 /** What T3 on the old machine noted about its own process. */
 const t3Process = ["credentials", "version", "userdata/server-runtime.json"];
-
-/** Where T3's own OpenCode agent keeps its sessions, in the home folder. Its logs and tools stay behind. */
-const openCodeHome = ".local/share/opencode";
 
 /** Room the new disk must have beside what is copied. */
 const spareBytes = 2 * 1024 ** 3;
@@ -356,6 +353,7 @@ export class Moves {
       const folders: { from: Folder; to: Folder }[] = [];
       const workspace = { path: checkoutRoot, skip: [...skip, `.vmbridge/${aside}`, ...packages] };
       folders.push({ from: workspace, to: workspace });
+      // Its logs and tools stay behind.
       const home = (path: string): Folder => ({ path: `${path}/${openCodeHome}`, skip: ["log", "bin"] });
       if (await this.has(source, home(scan.home).path)) folders.push({ from: home(scan.home), to: home(room.home) });
       let copiedBefore = 0;
