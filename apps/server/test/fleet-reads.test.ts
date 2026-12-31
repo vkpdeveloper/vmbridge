@@ -495,15 +495,15 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     hub.close();
   });
 
-  test("a diff preview of a project with no awake checkout is empty, and one on an awake VM is the VM's", async () => {
+  test("a diff preview of a project on no VM is empty, one whose VM sleeps says so, and one on an awake VM is the VM's", async () => {
     const vm1 = fakeVm();
     const { hub, rpc, woken } = setup({ vm1: vm1.backend });
     const { sent, rpcClient } = client();
     await rpc.handle(rpcClient, request(1, "review.getDiffPreview", { cwd: "/projects/p2/app2", sourceKind: "branch-range" }));
     await rpc.handle(rpcClient, request(2, "review.getDiffPreview", { cwd: "/projects/p4/app4" }));
-    expect(valueOf(sent, 1)).toMatchObject({ cwd: "/projects/p2/app2", sources: [] });
+    expect(exitOf(sent, 1)).toMatchObject({ _tag: "Failure", cause: [{ defect: { message: expect.stringContaining("This VM is asleep") } }] });
     expect(valueOf(sent, 2)).toMatchObject({ cwd: "/projects/p4/app4", sources: [] });
-    expect(Date.parse(String(valueOf(sent, 1).generatedAt))).not.toBeNaN();
+    expect(Date.parse(String(valueOf(sent, 2).generatedAt))).not.toBeNaN();
 
     await rpc.handle(rpcClient, request(3, "review.getDiffPreview", { cwd: "/projects/p1/app1" }));
     await Bun.sleep(0);

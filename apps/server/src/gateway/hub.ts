@@ -44,6 +44,7 @@ import { supported as supportsInbound } from "./peer-target.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
+import { SavedChanges } from "./saved-changes.ts";
 import { cleanupOff, safeCleanup, settingParts, withRulesOff } from "./storage-cleanup.ts";
 import { TokenUsage } from "./token-usage.ts";
 import { hookPrefix, Webhooks } from "./webhooks.ts";
@@ -302,6 +303,8 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly icons: ProjectIcons;
   /** Files threads show, kept for while their VMs sleep. */
   readonly assets: KeptAssets;
+  /** What each checkout had uncommitted as its VM went to sleep. */
+  readonly changes: SavedChanges;
   readonly smallerImages = new SmallerImages();
   readonly webhooks: Webhooks;
   readonly workflows: Workflows;
@@ -326,6 +329,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.attachments = new Attachments(store.db);
     this.icons = new ProjectIcons(store.db);
     this.assets = new KeptAssets(store.db, this.smallerImages, store.encryption, this.stopFileSaves.signal);
+    this.changes = new SavedChanges(store.db, store.encryption);
     this.reported = new Map([...store.snapshots<Shell>("shell")].map(([vmId, shell]) => [vmId, this.owned(vmId, shell)]));
     for (const vmId of this.reported.keys()) this.overlay(vmId);
     this.configs = store.snapshots<ServerConfig>("config");
@@ -347,6 +351,7 @@ export class Hub extends EventEmitter<HubEvents> {
     fleet.on("wakeFailed", (vmId, reason) => this.showWakeFailed(vmId, reason));
     fleet.on("distrusted", (vmId) => this.showWakeFailed(vmId, new NotTrusted(store.vm(vmId)?.name ?? "This VM").message));
     fleet.on("awake", (vmId) => {
+      this.changes.forget(vmId);
       if (this.wakeNotices.delete(vmId)) this.emit("wake", vmId);
       this.emit("awake", vmId);
       // A save while the VM connected reached neither it (not yet awake) nor the mode it was sent.
@@ -363,6 +368,8 @@ export class Hub extends EventEmitter<HubEvents> {
     fleet.on("offline", (vmId) => {
       this.unanswered.delete(vmId);
       if (!store.vm(vmId)) this.forget(vmId);
+      // One the user stopped trusting may have slept for long already.
+      if (store.vm(vmId)?.distrustedAt === null) this.changes.forgetStale(vmId);
       this.followToolCallDeletion();
       this.emit("offline", vmId);
       this.emit("config");
@@ -820,6 +827,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const stored = agInstance ? this.antigravity.withEffectiveSelection(normalized, vm.id, agInstance) : normalized;
     this.store.holdCommand(commandId, vm.id, native ? { ...stored } : this.into({ ...stored }, vm.id), sentAt);
     this.overlay(vm.id);
+    if (normalized.type === "thread.delete") this.changes.keepOnly(vm.id, this.checkouts(vm.id));
     this.bump();
     this.emit("shell");
     if (reason === "antigravity") {
@@ -3340,10 +3348,28 @@ export class Hub extends EventEmitter<HubEvents> {
     return { box, shell: last as Shell };
   }
 
-  /** Keeps the files of each worktree on an awake VM for the "@" menu while it sleeps. Bounded, so it never holds a sleep up. */
+  /**
+   * Keeps the files of each worktree on an awake VM for the "@" menu while it sleeps, and what is uncommitted in it.
+   * Bounded, so it never holds a sleep up, and changes that cannot be kept never stop one.
+   */
   async keepFiles(vmId: string, shell = this.shells.get(vmId)) {
     const box = this.fleet.box(vmId);
-    if (box && shell) await this.files?.capture(vmId, box, this.worktrees(vmId, shell));
+    const backend = this.fleet.backend(vmId);
+    await Promise.all([
+      box && shell && this.files?.capture(vmId, box, this.worktrees(vmId, shell)),
+      backend && this.changes.capture(vmId, backend, this.checkouts(vmId, shell), this.sleepSaveMs).catch(() => {}),
+    ]);
+  }
+
+  /** As `worktrees`, with those of archived threads, which open without waking their VM. T3 leaves these out of its shell. */
+  private checkouts(vmId: string, shell = this.shells.get(vmId)) {
+    return this.worktrees(vmId, { threads: [...(shell?.threads ?? []), ...(this.shells.get(vmId)?.archivedThreads ?? [])] });
+  }
+
+  /** The checkout a client path names on a VM, for what was saved of its changes. A folder in it can be a repository of its own. */
+  savedCheckout(cwd: string, vmId: string): Worktree | undefined {
+    const checkout = this.checkoutAt(cwd, vmId);
+    return checkout?.path && !checkout.folder ? { projectId: checkout.project.id, path: checkout.path } : undefined;
   }
 
   /** Each project's checkout on a VM, and the worktree of each of its open threads there. */

@@ -810,6 +810,20 @@ export const migrations = [
     asked_at INTEGER
   );
   `,
+  // The VCS status and diff each checkout and worktree had as its VM went to sleep, by its path on the VM (see
+  // gateway/saved-changes.ts). Both are JSON, sealed with the context `changes:<vm_id>:<path>:<column>`.
+  `
+  CREATE TABLE IF NOT EXISTS saved_changes (
+    project_id TEXT NOT NULL,
+    vm_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    diff TEXT,
+    saved_at INTEGER NOT NULL,
+    PRIMARY KEY (vm_id, path),
+    FOREIGN KEY (project_id, vm_id) REFERENCES project_vms(project_id, vm_id) ON DELETE CASCADE
+  );
+  `,
 ];
 
 /**
