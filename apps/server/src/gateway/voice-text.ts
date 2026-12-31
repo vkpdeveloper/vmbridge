@@ -34,7 +34,9 @@ export function removeHesitations(text: string, language: string, keep = "") {
   const kept = new Set(spellingKey(keep).split(" "));
   const sounds = [...hesitations, ...(hesitationsIn[language] ?? [])].filter((sound) => !kept.has(sound));
   // Not inside a name such as hmm.ai or src/hmm, and not "uh-uh", which means no.
-  const pattern = new RegExp(`(,?)[^\\S\\r\\n]*(?<![\\p{L}\\p{M}\\p{N}_'’.@/\\\\-])(?:${sounds.join("|")})(?![\\p{L}\\p{M}\\p{N}_'’@/\\\\-]|\\.[\\p{L}\\p{N}])(,|[.!?…]+)?`, "giu");
+  const sound = `(?<![\\p{L}\\p{M}\\p{N}_'’.@/\\\\-])(?:${sounds.join("|")})(?![\\p{L}\\p{M}\\p{N}_'’@/\\\\-]|\\.[\\p{L}\\p{N}])`;
+  // Several in a row go as one, so their commas do not add up.
+  const pattern = new RegExp(`(,?)[^\\S\\r\\n]*${sound}(?:(?:,|[^\\S\\r\\n])+${sound})*(,|[.!?…]+)?`, "giu");
   return text
     .replace(pattern, (match, before: string, after = "", at: number) => {
       if (/(?:^|[.!?…\r\n])\s*$/.test(text.slice(0, at))) return "";

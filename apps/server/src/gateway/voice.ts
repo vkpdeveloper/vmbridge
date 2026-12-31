@@ -184,7 +184,7 @@ function providerBody(provider: Provider, { options, audio, format }: Recording,
   } else {
     form.set("model_id", "scribe_v3");
     if (chosen) form.set("language_code", chosen);
-    terms("keyterms", (term) => term.split(/\s+/).length <= 5);
+    terms("keyterms", (term) => term.split(/\s+/).length <= 5 && !/[<>{}[\]\\]/.test(term));
     form.set("tag_audio_events", "false");
   }
   // Last: xAI ignores the options after it.

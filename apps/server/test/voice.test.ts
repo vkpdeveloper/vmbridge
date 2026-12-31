@@ -256,6 +256,22 @@ describe("transcribing", () => {
     expect(await text({ speechRemoveFillerWords: false })).toBe("Uh, deploy VM Bridge to, hmm, the Durable Object. Hmm.");
   });
 
+  test("leaves out several hesitation sounds in a row as one", async () => {
+    const said = { "Hello, uh, world": "Hello, world", "Hello, uh, um, world": "Hello, world", "Uh, um, hello": "hello", "Go, uh, hmm. Um uh next": "Go. next" };
+    for (const [text, wanted] of Object.entries(said)) {
+      answer = () => Response.json({ text });
+      expect(await (await transcribe("openai", recording(samples, "pcm16", { speechLanguage: "en" }))).json()).toEqual({ text: wanted });
+    }
+  });
+
+  test("keeps words ElevenLabs refuses out of its request, but still spells them the person's way", async () => {
+    answer = () => Response.json({ text: "return a list of t and a durable object" });
+    const speechCustomWords = [{ term: "List<T>", aliases: ["list of t"] }, { term: "a\\b", aliases: [] }, { term: "x[0]", aliases: [] }, { term: "{id}", aliases: [] }, { term: "Durable Object", aliases: [] }];
+    const response = await transcribe("elevenlabs", recording(samples, "pcm16", { speechCustomWords }));
+    expect(asked[0]!.fields.filter(([name]) => name === "keyterms")).toEqual([["keyterms", "Durable Object"]]);
+    expect(await response.json()).toEqual({ text: "return a List<T> and a Durable Object" });
+  });
+
   test("keeps nothing of a recording or its text", async () => {
     const spoken = "a sentence nobody else may read";
     answer = () => Response.json({ text: spoken });
