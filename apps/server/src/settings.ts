@@ -12,6 +12,8 @@ import type { ServerConfig, Wire } from "./gateway/types.ts";
 export interface ProviderPreference {
   enabled?: boolean;
   displayName?: string;
+  /** Whether T3 may read the agent's usage on the VMs (see gateway/token-usage.ts). Missing: not asked yet. */
+  usageAccess?: "allowed" | "denied";
 }
 
 export interface SettingValues {
@@ -43,7 +45,7 @@ export interface SettingValues {
   githubCommitNames: Record<string, string>;
   /** T3 shell snapshot sequence. Only grows, across restarts, so clients never see it go back. */
   shellSequence: number;
-  /** T3 agent provider switches and display names set from T3's settings screen. */
+  /** T3 agent provider switches, display names and usage access set from T3's settings screen. */
   agentPreferences: Record<string, ProviderPreference>;
   /** Keyboard shortcuts saved from T3's settings, as T3's `keybindings.json` holds them (see gateway/keybindings.ts). */
   keybindings: KeybindingRule[];
@@ -113,6 +115,8 @@ export interface SettingValues {
   provisionedLinks: Record<string, string>;
   /** VMs `vmbridge exec --rm` made, by ID, and when each is deleted unless its command still runs (see `Fleet.deleteAt`). */
   temporaryVms: Record<string, number>;
+  /** The time zone T3's Usage page last asked in, for the days of what a VM saves as it goes to sleep. */
+  usageTimeZone: string;
 }
 
 /** The dashboard password's hash. Older versions kept it unencrypted, as the `dashboardKeyHash` setting. */
@@ -179,6 +183,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   peerRoutes: () => [],
   provisionedLinks: () => ({}),
   temporaryVms: () => ({}),
+  usageTimeZone: () => Intl.DateTimeFormat().resolvedOptions().timeZone,
 };
 
 export class Settings {

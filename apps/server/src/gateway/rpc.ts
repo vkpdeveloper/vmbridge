@@ -26,6 +26,7 @@ import { isHeldCommand } from "./held.ts";
 import { mergeReports, vmEntry } from "./storage-cleanup.ts";
 import type { Terminals } from "./terminals.ts";
 import { refusedGroupChange } from "./thread-groups.ts";
+import { tokenUsageHandlers } from "./token-usage.ts";
 import { bridgeScopes, type Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeptAssets } from "./kept-assets.ts";
@@ -470,6 +471,7 @@ export class Rpc {
       ...new AgentTools(hub, traffic).handlers(),
       ...workflowHandlers(hub),
       ...new Diagnostics(hub, (clientId) => this.visitedThreads.get(clientId)).handlers(),
+      ...tokenUsageHandlers(hub),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
     this.localServers = new LocalServers(hub);

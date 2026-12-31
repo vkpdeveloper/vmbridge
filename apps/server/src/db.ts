@@ -768,6 +768,16 @@ export const migrations = [
   );
   CREATE INDEX IF NOT EXISTS refused_messages_thread ON refused_messages (thread_id);
   `,
+  // The tokens each VM's agents used, as its T3 said when the VM last went to sleep (see gateway/token-usage.ts). `data`
+  // is JSON in parts, each sealed with the context `token-usage:<vm_id>:<seq>`. `vm_usage` is about the VMs' own hours.
+  `
+  CREATE TABLE IF NOT EXISTS token_usage_copies (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (vm_id, seq)
+  );
+  `,
 ];
 
 /**

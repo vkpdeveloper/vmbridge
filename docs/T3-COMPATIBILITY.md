@@ -21,10 +21,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 93 | 92 | 90 | 275 |
+| RPC methods | 93 | 94 | 88 | 275 |
 | HTTP and media routes | 13 | 21 | 66 | 100 |
 
-- RPC methods: 93 of 275 compatible (34%), 185 of 275 at least partly (67%).
+- RPC methods: 93 of 275 compatible (34%), 187 of 275 at least partly (68%).
 - HTTP and media routes: 13 of 100 compatible (13%), 34 of 100 at least partly (34%).
 <!-- t3-compat:totals:end -->
 
@@ -106,7 +106,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `server.probe` | Compatible | Answered by VM Bridge with `{}`; T3's `serverTime` is optional. |
 | `server.getConfig` | Compatible | VM Bridge's fleet config. |
 | `server.getSettings` | Compatible | VM Bridge's fleet settings. |
-| `server.updateSettings` | Partial | Applies supported fleet settings. An MCP patch must target one owner. New definitions go to the home VM. |
+| `server.updateSettings` | Partial | Applies supported fleet settings. Whether T3 may read an agent's usage goes to every VM. An MCP patch must target one owner. New definitions go to the home VM. |
 | `server.upsertKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.removeKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.refreshProviders` | Compatible | Refreshes the agents across the fleet. |
@@ -128,7 +128,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `server.getResourceTelemetryHistory` | Unsupported | Refused. |
 | `server.getStorageCleanupReport` | Unsupported | Refused. |
 | `server.getTraceDiagnostics` | Unsupported | Refused. |
-| `server.getUsageSummary` | Unsupported | Refused. |
+| `server.getUsageSummary` | Partial | Adds up every VM. An awake one answers itself. A sleeping one counts from what it said as it went to sleep: the last 90 days by day, in the time zone the page last asked in, and its last 24 hours. What cannot be counted is named in the answer. A deleted VM's usage goes with it. |
 | `server.importAcpRegistrySession` | Unsupported | Refused. |
 | `server.listAcpRegistryProviders` | Unsupported | Refused. |
 | `server.listAcpRegistrySessions` | Unsupported | Refused. |
@@ -137,7 +137,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `server.prepareAcpRegistryAgent` | Unsupported | Refused. |
 | `server.prepareTriage` | Unsupported | Refused. |
 | `server.reclaimDatabaseSpace` | Unsupported | Refused. |
-| `server.refreshUsageRates` | Unsupported | Refused. |
+| `server.refreshUsageRates` | Partial | Awake VMs only. A sleeping VM's usage keeps the prices it was saved with. |
 | `server.retryResourceTelemetry` | Unsupported | Refused. |
 | `server.runStorageCleanup` | Unsupported | Refused. |
 | `server.searchAcpRegistry` | Unsupported | Refused. |

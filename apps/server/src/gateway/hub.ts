@@ -10,7 +10,7 @@ import { modelName } from "../model-name.ts";
 import { mayHold, type VmLoad } from "../placement.ts";
 import { isFree } from "../pricing.ts";
 import { unsavedWork } from "../vm/unsaved.ts";
-import { machineName, type Settings } from "../settings.ts";
+import { machineName, type ProviderPreference, type Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
 import { finishedCheck, type Traffic } from "../traffic.ts";
@@ -42,6 +42,7 @@ import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, t
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
 import { cleanupOff, safeCleanup, settingParts, withRulesOff } from "./storage-cleanup.ts";
+import { TokenUsage } from "./token-usage.ts";
 import { hookPrefix, Webhooks } from "./webhooks.ts";
 import { Workflows } from "./workflows.ts";
 import { syncWorktrees } from "./worktree-sessions.ts";
@@ -289,6 +290,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Uploads waiting for the message that sends them. */
   readonly attachments: Attachments;
   readonly previewProfiles = new PreviewProfiles(this);
+  readonly tokenUsage = new TokenUsage(this);
   /** Each project's logo, kept for while its VMs sleep. */
   readonly icons: ProjectIcons;
   /** Files threads show, kept for while their VMs sleep. */
@@ -373,7 +375,7 @@ export class Hub extends EventEmitter<HubEvents> {
     return suits && mayHold(this.settings.get("repoRules"), project?.url, this.store.vmOwn(vmId));
   }
 
-  private workspaceHosts() {
+  workspaceHosts() {
     const temporary = this.settings.get("temporaryVms");
     return this.store.vms().filter((vm) => vm.state !== "gone" && vm.distrustedAt === null && this.configs.has(vm.id) && !(vm.id in temporary));
   }
@@ -1330,7 +1332,10 @@ export class Hub extends EventEmitter<HubEvents> {
       if (this.canDeleteOldToolCalls()) base.settings.deleteOldToolCalls = this.deletesOldToolCalls();
       else delete base.settings.deleteOldToolCalls;
       base.settings.providerInstances = Object.fromEntries(
-        agents.map((agent) => [agent.instanceId, { driver: agent.driver, displayName: agent.displayName, enabled: agent.enabled }]),
+        agents.map((agent) => {
+          const usageAccess = this.settings.get("agentPreferences")[agent.instanceId]?.usageAccess;
+          return [agent.instanceId, { driver: agent.driver, displayName: agent.displayName, enabled: agent.enabled, ...(usageAccess && { usageAccess }) }];
+        }),
       );
       base.settings.mcpServers = mcpServers(this);
       base.settings.eagerMcpServers = eagerMcpServers(this);
@@ -1853,13 +1858,13 @@ export class Hub extends EventEmitter<HubEvents> {
     return instanceId ? agents.filter((agent) => agent.instanceId === instanceId) : agents;
   }
 
-  /** Only the on/off switch and display name are settable from T3. Returns T3's settings. */
+  /** Only the on/off switch, the display name and whether T3 may read its usage are settable from T3. Returns T3's settings. */
   updateAgentPreferences(input: Wire): Wire {
     const mutation = input.providerInstanceMutation as Wire | undefined;
     const patch = (input.patch ?? {}) as Wire;
     const instanceId = str(mutation?.instanceId);
     if (!mutation || !instanceId || Object.keys(patch).length > 0) {
-      throw new Error("VM Bridge manages agent settings. Only the on/off switch and name can change here.");
+      throw new Error("VM Bridge manages agent settings. Only the on/off switch, name and usage access can change here.");
     }
     const agent = this.agents().find((entry) => entry.instanceId === instanceId);
     if (!agent) throw new Error("Unknown agent.");
@@ -1867,17 +1872,19 @@ export class Hub extends EventEmitter<HubEvents> {
     if (mutation.operation === "remove") delete preferences[instanceId];
     else {
       const instance = (mutation.instance ?? {}) as Wire;
-      const name = instance.displayName;
+      const { displayName: name, usageAccess } = instance;
       const valid =
         mutation.operation === "upsert" &&
         instance.driver === agent.driver &&
-        Object.keys(instance).every((key) => ["driver", "enabled", "displayName"].includes(key)) &&
+        Object.keys(instance).every((key) => ["driver", "enabled", "displayName", "usageAccess"].includes(key)) &&
         (instance.enabled === undefined || typeof instance.enabled === "boolean") &&
+        (usageAccess === undefined || usageAccess === "allowed" || usageAccess === "denied") &&
         (name === undefined || (typeof name === "string" && name.trim().length > 0 && name.length <= 100));
-      if (!valid) throw new Error("Only the on/off switch and name can change for an agent.");
+      if (!valid) throw new Error("Only the on/off switch, name and usage access can change for an agent.");
       preferences[instanceId] = {
         enabled: instance.enabled as boolean | undefined,
         displayName: typeof name === "string" ? name.trim() : undefined,
+        usageAccess: usageAccess as ProviderPreference["usageAccess"],
       };
     }
     this.settings.set("agentPreferences", preferences);
@@ -2742,7 +2749,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (!backend) return;
     const shell = this.reported.get(vmId);
     // Asked for when its workflows run next, not whether one runs now: this sleep happens either way.
-    await Promise.all([this.keepBranches(vmId, backend), shell && this.saveThreads(vmId, backend, shell, this.sleepSaveMs), this.workflows.keep(vmId, backend, this.sleepSaveMs), this.workflows.running(vmId)]);
+    await Promise.all([this.keepBranches(vmId, backend), shell && this.saveThreads(vmId, backend, shell, this.sleepSaveMs), this.workflows.keep(vmId, backend, this.sleepSaveMs), this.tokenUsage.keep(vmId, backend, this.sleepSaveMs), this.workflows.running(vmId)]);
   }
 
   /** Keeps the local branches of each project on an awake VM, so the project's branch list still has them while it is away. */
@@ -3044,9 +3051,10 @@ export class Hub extends EventEmitter<HubEvents> {
     const listing = this.keepFiles(vmId, shell);
     const syncing = Promise.race([Promise.all(projects.map(({ id }) => syncWorktrees(this.store, this.fleet, id, { only: vmId }))), sleep(this.sleepSaveMs)]);
     const workflows = this.workflows.keep(vmId, live, this.sleepSaveMs);
+    const usage = this.tokenUsage.keep(vmId, live, this.sleepSaveMs);
     await this.saveThreads(vmId, live, this.owned(vmId, shell), this.sleepSaveMs);
     await this.keepBranches(vmId, live);
-    await Promise.all([listing, syncing, workflows]);
+    await Promise.all([listing, syncing, workflows, usage]);
   }
 
   /**

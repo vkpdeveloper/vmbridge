@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import type { Sql, SqlValue } from "./sql.ts";
 import type { AgentKind, LaunchKind, MoveStep, PastProviderId, ProviderId, SeparateRepo, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
+import type { UsageCopy } from "./gateway/token-usage.ts";
 import type { ScheduledTasks } from "./gateway/types.ts";
 import type { MemorySeen } from "./picker.ts";
 import type { CpuArch, MachineTrouble } from "./providers/types.ts";
@@ -826,6 +827,27 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
 
   dropWorkflowCopy(vmId: string, name: string) {
     this.db.run("DELETE FROM workflow_copies WHERE vm_id = ? AND name = ?", vmId, name);
+  }
+
+  /** What a VM's agents used, as its T3 said when the VM last went to sleep. Null when it is not kept, or cannot be opened. */
+  tokenUsage(vmId: string): UsageCopy | null {
+    const parts = this.db.all<{ data: string }>("SELECT data FROM token_usage_copies WHERE vm_id = ? ORDER BY seq", vmId);
+    if (!parts.length) return null;
+    try {
+      return JSON.parse(parts.map(({ data }, seq) => this.encryption.open(data, `token-usage:${vmId}:${seq}`)).join("")) as UsageCopy;
+    } catch (error) {
+      if (error instanceof EncryptionKeyError) return null;
+      throw error;
+    }
+  }
+
+  saveTokenUsage(vmId: string, copy: UsageCopy) {
+    const parts = textParts(JSON.stringify(copy), projectionPartChars);
+    const save = () => {
+      this.db.run("DELETE FROM token_usage_copies WHERE vm_id = ?", vmId);
+      parts.forEach((part, seq) => this.db.run("INSERT INTO token_usage_copies (vm_id, seq, data) VALUES (?, ?, ?)", vmId, seq, this.encryption.seal(part, `token-usage:${vmId}:${seq}`)));
+    };
+    this.db.unsynced(() => this.db.transaction(save));
   }
 
   threadVm(threadId: string): string | null {
