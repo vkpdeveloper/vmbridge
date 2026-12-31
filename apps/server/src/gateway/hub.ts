@@ -693,9 +693,14 @@ export class Hub extends EventEmitter<HubEvents> {
     const row = find();
     if (!row) return undefined;
     this.marks.set(row, update);
+    this.showMarks();
+    return { ...find()!, deletedAt: null };
+  }
+
+  /** Shows clients pins and archives that changed. */
+  showMarks() {
     this.bump();
     this.emit("shell");
-    return { ...find()!, deletedAt: null };
   }
 
   /** The icon picked for a project in T3, from the shell a VM holding it last reported. */

@@ -1990,6 +1990,11 @@ export class Rpc {
     const asked = this.hub.marks.asked(payload);
     const marked = asked.marks ? this.hub.markProject(String(payload.projectId), payload) : undefined;
     if (marked && asked.only) return this.reply(call, marked);
+    if (marked) {
+      // The VM is told of those on their own. Here they could reach it after a newer change, and undo it.
+      const { pinned: _, archived: __, ...rest } = payload;
+      call.payload = rest;
+    }
     return this.forward(call);
   }
 

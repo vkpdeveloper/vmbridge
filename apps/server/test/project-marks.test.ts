@@ -254,18 +254,33 @@ describe("pinning and archiving a project", () => {
     expect(shown("p1")).toEqual({ pinned: false, archived: false });
   });
 
-  test("undone by an agent on the primary VM before that VM answered stays undone", async () => {
+  test("undone by an agent on the primary VM before that VM answered stays undone, and clients hear of it", async () => {
     const vm1 = projectVm(true, "p1");
-    const vm2 = projectVm(true, "p1");
-    const { update, shown, connect } = setup({ vm1, vm2 });
+    const { hub, update, shown, connect } = setup({ vm1 });
     await connect("vm1");
-    await connect("vm2");
     vm1.answers.with = (project) => Bun.sleep(30).then(() => project);
+    let heard = shown("p1");
+    hub.on("shell", () => (heard = shown("p1")));
     await update("p1", { archived: true });
+    expect(heard.archived).toBe(true);
     vm1.mutate({ type: "project.update", projectId: "p1", archived: false });
     await Bun.sleep(60);
+    expect(heard).toEqual({ pinned: false, archived: false });
+    expect(vm1.marks("p1")).toEqual({ pinned: false, archived: false });
+  });
+
+  test("undone while another change sent with it still waits for the VM stays undone", async () => {
+    const vm1 = projectVm(true, "p1");
+    const { hub, update, row, shown, connect } = setup({ vm1 });
+    await connect("vm1");
+    Object.assign(hub.fleet, { ensure: () => Bun.sleep(30).then(() => vm1.backend) });
+    const renamed = update("p1", { archived: true, title: "Renamed" });
+    await update("p1", { archived: false });
+    expect((await renamed).title).toBe("Renamed");
+    await settle();
+    expect(row("p1")?.title).toBe("Renamed");
     expect(shown("p1")).toEqual({ pinned: false, archived: false });
-    expect([vm1, vm2].map((vm) => vm.marks("p1").archived)).toEqual([false, false]);
+    expect(vm1.marks("p1")).toEqual({ pinned: false, archived: false });
   });
 
   test("is kept for any ID a client may pick", async () => {

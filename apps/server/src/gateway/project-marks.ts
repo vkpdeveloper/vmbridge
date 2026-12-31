@@ -86,15 +86,15 @@ export class ProjectMarks {
     return (this.hub.nativeConfig(vmId)?.environment?.capabilities as Wire | undefined)?.projectOrganization === true;
   }
 
-  /** Saves what was changed on the VM, and tells it what else differs from what is saved. */
-  private compare(vmId: string, row: Row, before?: Row) {
-    if (!this.keeps(vmId)) return;
+  /** Saves what was changed on the VM, and tells it what else differs from what is saved. Returns whether it saved any. */
+  private compare(vmId: string, row: Row, before?: Row): boolean {
+    if (!this.keeps(vmId)) return false;
     const key = `${vmId}/${row.id}`;
     if (this.telling.has(key)) {
       this.telling.set(key, row);
-      return;
+      return false;
     }
-    if (String(row.updatedAt) <= (this.told.get(key) ?? "")) return;
+    if (String(row.updatedAt) <= (this.told.get(key) ?? "")) return false;
     const project = this.hub.store.project(row.id);
     const primary = !project || primaryVm(project)?.vmId === vmId;
     const marks = this.of(row.id);
@@ -105,6 +105,7 @@ export class ProjectMarks {
       for (const other of this.hub.projectVms(row.id)) if (other !== vmId) void this.tell(other, row.id);
     }
     if (differs.some((field) => !made.includes(field) && marks[field] !== undefined)) void this.tell(vmId, row.id);
+    return made.length > 0;
   }
 
   /**
@@ -134,7 +135,7 @@ export class ProjectMarks {
     }
     const latest = this.telling.get(key);
     this.telling.delete(key);
-    // One newer than the answer is a change made on the VM since.
-    if (latest) this.compare(vmId, latest, answered);
+    // One newer than the answer is a change made on the VM since. Clients were last shown the shell before it was saved.
+    if (latest && this.compare(vmId, latest, answered)) this.hub.showMarks();
   }
 }
