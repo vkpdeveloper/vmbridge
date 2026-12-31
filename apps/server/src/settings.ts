@@ -6,6 +6,7 @@ import type { FleetLink } from "./gateway/fleet-links.ts";
 import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
 import type { KeybindingRule } from "./gateway/keybindings.ts";
 import type { PortBinding } from "./gateway/local-servers.ts";
+import type { Marks } from "./gateway/project-marks.ts";
 import type { DraftOwner } from "./gateway/terminals.ts";
 import type { ServerConfig, Wire } from "./gateway/types.ts";
 
@@ -58,6 +59,8 @@ export interface SettingValues {
   t3SettingsApart: Wire;
   /** Settings of one project saved from T3, by project ID. Null is one whose settings were cleared (see gateway/project-settings.ts). */
   projectOverrides: Record<string, Wire | null>;
+  /** Projects pinned or archived in T3, by project ID (see gateway/project-marks.ts). */
+  projectMarks: Record<string, Marks>;
   /** T3's agent feedback mode on every VM. T3 ships it off. */
   agentFeedback: AgentFeedbackMode;
   /** What agents on one VM may do on the others (see gateway/fleet-links.ts). Off until the user turns it on. */
@@ -154,6 +157,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   t3Settings: () => ({}),
   t3SettingsApart: () => ({}),
   projectOverrides: () => ({}),
+  projectMarks: () => ({}),
   agentFeedback: () => "off",
   fleetAccess: () => "off",
   agentProfiles: () => ({}),

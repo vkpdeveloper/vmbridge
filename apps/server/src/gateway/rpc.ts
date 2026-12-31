@@ -1973,7 +1973,7 @@ export class Rpc {
   /**
    * T3's `projects.mutate`. A repository VM Bridge placed changes on its primary VM, which its other VMs follow (see
    * `Hub.followPrimaries`), and is removed from all of them (see `Clones.remove`). Its folder is VM Bridge's to keep.
-   * Any other project is its VM's own.
+   * Any other project is its VM's own. VM Bridge pins and archives both itself (see `ProjectMarks`).
    */
   private async mutateProject(call: Call) {
     call.payload = normalizeAntigravityPayload(call.payload);
@@ -1987,6 +1987,9 @@ export class Rpc {
     } catch (error) {
       return call.client.send(tagged(call.id, { _tag: "ProjectMutationError", commandId: str(payload.commandId) ?? "", message: message(error) }));
     }
+    const asked = this.hub.marks.asked(payload);
+    const marked = asked.marks ? this.hub.markProject(String(payload.projectId), payload) : undefined;
+    if (marked && asked.only) return this.reply(call, marked);
     return this.forward(call);
   }
 

@@ -111,6 +111,8 @@ export class Clones {
     const reference = str(input.remoteUrl)?.trim() || str(input.repository) || "";
     const project = this.add(reference, { title: str(input.title), id: str(input.projectId) });
     const { destinationPath, ...result } = this.checkout(project);
+    // As T3's clients do when an archived project's folder is added again: it would stay hidden otherwise.
+    if (this.hub.marks.of(project.id).archivedAt) this.hub.markProject(project.id, { archived: false });
     if (!this.running.has(project.id)) this.run(project);
     return { ...result, cwd: destinationPath };
   }

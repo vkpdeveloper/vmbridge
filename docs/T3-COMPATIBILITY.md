@@ -175,7 +175,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `projects.searchContents` | Partial | Awake only. |
 | `projects.searchEntries` | Partial | Asleep: searched in the file list the VM saved as it went to sleep, or in GitHub's tree for the branch, and the VM starts waking. Fails when neither is available. |
 | `projects.writeFile` | Compatible | Wakes. |
-| `projects.mutate` | Partial | Shared repository settings follow the primary VM. Removal reaches all owners. A managed checkout cannot change folders and a new project needs a routable location. |
+| `projects.mutate` | Partial | Shared repository settings follow the primary VM. Removal reaches all owners. VM Bridge keeps pins and archives itself, without waking a VM and whatever T3 the VMs run, and passes them on to awake VMs. A managed checkout cannot change folders and a new project needs a routable location. |
 | `projects.createFromThread` | Compatible | Wakes the thread's VM. |
 | `projects.createNew` | Compatible | Creates the project on the same VM used for scratch threads. Wakes it if needed. |
 | `projects.ensureScratch` | Compatible | Creates or finds the scratch project on the oldest configured VM, waking it if needed. |
