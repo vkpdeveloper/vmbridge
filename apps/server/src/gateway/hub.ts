@@ -27,6 +27,7 @@ import type { FileTrees, Worktree } from "./files.ts";
 import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes, refusedItems, withItems } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
+import { IssueTrackers } from "./issue-trackers.ts";
 import { KeptAssets } from "./kept-assets.ts";
 import { replyFiles } from "./reply-files.ts";
 import { SmallerImages } from "./smaller-images.ts";
@@ -300,6 +301,7 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly workflows: Workflows;
   readonly antigravity: AntigravityAuthManager;
   readonly projectSettings: ProjectSettings;
+  readonly issueTrackers: IssueTrackers;
 
   constructor(
     readonly store: Store,
@@ -328,6 +330,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.workflows = new Workflows(this);
     this.antigravity = new AntigravityAuthManager(this);
     this.projectSettings = new ProjectSettings(this);
+    this.issueTrackers = new IssueTrackers(this);
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
     fleet.load = (vm) => this.load(vm);
@@ -342,6 +345,7 @@ export class Hub extends EventEmitter<HubEvents> {
       if (backend) void this.previewProfiles.send(backend).catch(() => {});
       if (backend && this.feedbackModes.get(vmId) !== settings.get("agentFeedback")) void this.applyAgentFeedback(vmId, backend);
       if (backend) void this.applyFleetSettings(vmId, backend);
+      void this.issueTrackers.sync(vmId);
       void this.replayHeld(vmId);
     });
     fleet.on("reclaiming", (vmId) => void this.saveBeforeReclaim(vmId));
@@ -642,6 +646,7 @@ export class Hub extends EventEmitter<HubEvents> {
     }
     this.store.deleteProject(project.id);
     this.projectSettings.forget(project.id);
+    this.issueTrackers.forgetProject(project.id);
     this.fleet.emit("changed");
     this.bump();
     this.emit("shell");
@@ -655,7 +660,9 @@ export class Hub extends EventEmitter<HubEvents> {
   private forgetProjects(projects: Row[]) {
     for (const { id } of projects) {
       const elsewhere = [...this.reported.values()].some((shell) => shell.projects?.some((project) => project.id === id));
-      if (!elsewhere && !this.store.project(id)) this.projectSettings.forget(id);
+      if (elsewhere || this.store.project(id)) continue;
+      this.projectSettings.forget(id);
+      this.issueTrackers.forgetProject(id);
     }
   }
 
@@ -717,6 +724,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private forget(vmId: string) {
     this.antigravity.forgetVm(vmId);
     this.previewProfiles.forget(vmId);
+    this.issueTrackers.forgetVm(vmId);
     this.settings.set("approvalRevokes", this.settings.get("approvalRevokes").filter((entry) => entry.vmId !== vmId));
     const projects = this.reported.get(vmId)?.projects ?? [];
     this.reported.delete(vmId);
@@ -1269,6 +1277,8 @@ export class Hub extends EventEmitter<HubEvents> {
         ...relayedCapabilities(configs),
         // VM Bridge merges these edits itself. See `ProjectSettings`.
         ...(configs.length && configs.every((config) => (config.environment?.capabilities as Wire | undefined)?.projectSettingsOverrides === true) ? { projectMcpServerEdits: true } : {}),
+        // VM Bridge keeps the accounts itself. One VM that can check a new key is enough. See `IssueTrackers`.
+        ...(configs.some((config) => (config.environment?.capabilities as Wire | undefined)?.issueTrackerAccounts === true) ? { issueTrackerAccounts: true } : {}),
         // VM Bridge signals linked thread changes itself, from every VM. See `Rpc.linkedThreadRefreshes`.
         linkedThreadRefreshes: true,
       },

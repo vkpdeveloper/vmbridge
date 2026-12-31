@@ -3,6 +3,7 @@
 import { once } from "node:events";
 import type { DeviceAccess } from "@vmbridge/contracts";
 import { bridgeScopes, type Hub } from "./hub.ts";
+import { trackersOf } from "./issue-trackers.ts";
 import { isPathKey, projectForPath, vmForPath } from "./paths.ts";
 import { str, threadsOf, type Row, type Shell, type Wire } from "./types.ts";
 
@@ -77,7 +78,8 @@ const rules = new Map<string, Rule>([
     ...payload,
     scopes: ((payload.scopes ?? []) as Wire[]).filter((scope) => (scope.cwd === undefined || view.path(scope.cwd)) && (scope.threadId === undefined || view.thread(scope.threadId))),
   }) }),
-  ...tags("server.probe server.discoverSourceControl pullRequests.subscribeRefreshes pullRequests.subscribeLinkedThreadRefreshes pullRequests.routingIdentity issueTrackers.list", { read: true }),
+  ...tags("server.probe server.discoverSourceControl pullRequests.subscribeRefreshes pullRequests.subscribeLinkedThreadRefreshes pullRequests.routingIdentity", { read: true }),
+  ...tags("issueTrackers.list", { read: true, answer: (list, view) => (view.access.projects ? trackersOf(list, (id) => view.project(id)) : list) }),
   ...tags("sourceControl.lookupRepository mcpGateway.serverIcons", { read: true, allProjects: true }),
   // Without a project it lists the environment's. Signing in is not here: T3 shares a sign-in with other projects' servers
   // of the same name and address.
@@ -345,7 +347,9 @@ export class DeviceFence {
     if (!device.access.projects) return;
 
     for (const id of names.projects) found.add(id);
-    for (const name of names.repositories) if (!view.repository(name)) throw new NotAllowed(refusedProject);
+    const ownTeam = tag.startsWith("issues.") ? this.hub.issueTrackers.keepsToProject(payload) : undefined;
+    if (ownTeam === false) throw new NotAllowed(refusedProject);
+    for (const name of names.repositories) if (!ownTeam && !view.repository(name)) throw new NotAllowed(refusedProject);
     if (names.runs.size) {
       const run = threadsOf(this.hub.shell()).find((row) => names.runs.has(String(row.latestRunId)) || names.runs.has(String(row.activeRunId)));
       if (run) names.threads.add(run.id);

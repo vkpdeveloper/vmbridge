@@ -30,6 +30,7 @@ import { refusedGroupChange } from "./thread-groups.ts";
 import { tokenUsageHandlers } from "./token-usage.ts";
 import { bridgeScopes, type Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
+import { trackerError } from "./issue-trackers.ts";
 import { KeptAssets } from "./kept-assets.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { LocalServers } from "./local-servers.ts";
@@ -368,8 +369,13 @@ export class Rpc {
       "issues.summaries": (call) => this.issueSummaries(call),
       "issues.linkedThreads": (call) =>
         this.linkedThreads(call, "issues", (link) => ["tracker", "host", "scope", "key"].every((part) => folded(link[part]) === folded(call.payload[part]))),
-      // Trackers with a sign-in of their own, such as Linear, connect to one T3 server, which VM Bridge does not pass on.
-      "issueTrackers.list": (call) => this.reply(call, { trackers: [], bindings: {} }),
+      // Trackers with a sign-in of their own, such as Linear, which every VM's T3 gets. See `IssueTrackers`.
+      "issueTrackers.list": async (call) => this.reply(call, await hub.issueTrackers.list()),
+      "issueTrackers.connect": async (call) => this.reply(call, await hub.issueTrackers.connect(call.payload)),
+      "issueTrackers.bindProject": (call) => {
+        hub.issueTrackers.bind(call.payload);
+        this.reply(call, null);
+      },
       "pullRequests.listStats": (call) => this.pullRequestStats(call),
       "pullRequests.filterOptions": (call) => this.filterOptions(call),
       "pullRequests.routingIdentity": (call) => this.routingIdentity(call),
@@ -580,6 +586,8 @@ export class Rpc {
       client.send(tagged(id, { _tag: "WorkflowRequestError", message: text }));
     } else if (tag.startsWith("issues.")) {
       client.send(tagged(id, { _tag: "IssueOperationError", operation: tag.slice("issues.".length), detail: text }));
+    } else if (tag.startsWith("issueTrackers.")) {
+      client.send(tagged(id, trackerError(payload, error)));
     } else if (tag === "orchestration.subscribeCommandOutput" && typeof payload.threadId === "string") {
       client.send(tagged(id, { _tag: "OrchestrationV2CommandOutputError", threadId: payload.threadId, message: text }));
     } else if (tag === "orchestration.forceStopThread" && typeof payload.threadId === "string") {
@@ -1768,14 +1776,18 @@ export class Rpc {
     const from = payload.from as Wire | undefined;
     const { byVm, unread } = this.projectReaders(from ? { projectId: str(from.projectId) ?? "" } : payload);
     const projectIds = (this.hub.shell().projects ?? []).map((project) => project.id);
+    const { issueTrackers } = this.hub;
+    await Promise.all([...byVm.keys()].map((vmId) => issueTrackers.ready(vmId)));
     const answers = await this.awakeAnswers<IssueList>(call.tag, (vmId) => {
       const read = byVm.get(vmId)?.map((project) => project.id);
-      if (!read || from || typeof payload.projectId === "string") return read ? payload : null;
+      if (!read) return null;
+      const asked = payload.cursors ? { ...payload, cursors: issueTrackers.accountKeys(payload.cursors as Record<string, string>, vmId, "in") } : payload;
+      if (from || typeof payload.projectId === "string") return asked;
       // T3 takes the projects to leave out, not the ones to read. A project on two VMs is read on its primary only.
-      return { ...payload, excludeProjectIds: projectIds.filter((id) => !read.includes(id)) };
+      return { ...asked, excludeProjectIds: projectIds.filter((id) => !read.includes(id)) };
     });
     const merged: IssueList = { viewers: {}, trackers: [], entries: [], errors: unread.map(notAwake), nextCursors: {} };
-    // A fork and its source list the same issues, and can be on different VMs.
+    // A fork and its source list the same issues, as do projects of one Linear team, and can be on different VMs.
     const entries = new Map<string, IssueList["entries"][number]>();
     const scopes = new Map<string, Wire>();
     for (const { vmId, value } of answers) {
@@ -1784,11 +1796,15 @@ export class Rpc {
         merged.errors.push(...projects.map((project) => unlisted(project, "Its issues could not be read.")));
         continue;
       }
-      merged.viewers = { ...merged.viewers, ...value.viewers };
-      merged.nextCursors = { ...merged.nextCursors, ...value.nextCursors };
+      merged.viewers = { ...merged.viewers, ...issueTrackers.accountKeys(value.viewers, vmId, "out") };
+      merged.nextCursors = { ...merged.nextCursors, ...issueTrackers.accountKeys(value.nextCursors, vmId, "out") };
       merged.errors.push(...value.errors);
+      for (const project of projects) {
+        const problem = issueTrackers.problem(vmId, project.id);
+        if (problem) merged.errors.push(unlisted(project, problem));
+      }
       for (const entry of value.entries) {
-        const key = JSON.stringify([entry.tracker, entry.host, entry.scope, entry.key]);
+        const key = JSON.stringify([entry.tracker, entry.host, entry.scope, entry.key, issueTrackers.accountOf(entry.projectId, entry.tracker)]);
         if (!entries.has(key) && projects.some((project) => project.id === entry.projectId)) entries.set(key, entry);
       }
       for (const scope of value.scopes ?? []) {
@@ -2096,6 +2112,10 @@ export class Rpc {
       if (!awake && preview) preview = this.hub.readPreview(vmId, payload, routed.payload);
       const refused = refusal(tag, payload, this.hub.nativeConfig(vmId));
       if (refused) throw new Error(refused);
+      if (tag.startsWith("issues.") || payload.type === "thread.issue.link") {
+        await this.hub.issueTrackers.ready(vmId);
+        check();
+      }
       progress("Preparing the workspace");
       let outgoing = routed.payload;
       let first: { threadId: string; command: Wire; signInTo: string | undefined; kept: boolean } | undefined;
