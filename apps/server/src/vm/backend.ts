@@ -276,7 +276,7 @@ export class Backend {
           const { exit } = frame as Exit;
           if (exit._tag === "Success") resolve(exit.value as T);
           // A closed socket fails its open requests too; that is not T3's answer.
-          else reject(this.open ? new T3Rejected(tag, this.vmId) : new Error(`VM ${this.vmId} disconnected during T3 ${tag}.`));
+          else reject(this.open ? new T3Rejected(tag, this.vmId, failureReason(exit.cause)) : new Error(`VM ${this.vmId} disconnected during T3 ${tag}.`));
         });
       } catch (error) {
         finish();
@@ -309,8 +309,16 @@ export class Backend {
   }
 }
 
+/** What T3 says about a request it failed: its error's message, or for one it could not read, what was wrong with it. */
+function failureReason(cause: unknown) {
+  const [first] = Array.isArray(cause) ? (cause as { error?: { message?: unknown }; defect?: unknown }[]) : [];
+  const said = first?.error?.message ?? first?.defect;
+  return typeof said === "string" ? said : undefined;
+}
+
 export class T3Rejected extends Error {
-  constructor(tag: string, vmId: string) {
+  /** `reason` is T3's own, when it gave one. */
+  constructor(tag: string, vmId: string, readonly reason?: string) {
     super(`T3 ${tag} failed on VM ${vmId}.`);
   }
 }

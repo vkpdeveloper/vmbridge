@@ -1122,6 +1122,35 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     this.db.run("DELETE FROM held_commands WHERE id = ?", id);
   }
 
+  /**
+   * Turns a held message into one its VM refused. Does nothing when it is no longer held, as its thread was deleted. It
+   * can stay for as long as its thread, so it is sealed as saved threads are.
+   */
+  refuseHeldMessage(id: string, threadId: string, payload: unknown, reason: string | undefined, refusedAt: number) {
+    this.db.transaction(() => {
+      this.db.run(
+        "INSERT OR REPLACE INTO refused_messages (id, thread_id, payload, created_at, reason, refused_at) SELECT id, ?, ?, created_at, ?, ? FROM held_commands WHERE id = ?",
+        threadId, this.encryption.seal(JSON.stringify(payload), `refused:${id}`), reason ?? null, refusedAt, id,
+      );
+      this.dropHeldCommand(id);
+    });
+  }
+
+  /** The messages to a thread its VM refused, oldest first. */
+  refusedMessages(threadId: string) {
+    return this.db
+      .all<{ id: string; payload: string; createdAt: number; reason: string | null; refusedAt: number }>(
+        "SELECT id, payload, created_at AS createdAt, reason, refused_at AS refusedAt FROM refused_messages WHERE thread_id = ? ORDER BY refused_at, rowid",
+        threadId,
+      )
+      .map((row) => ({ ...row, payload: JSON.parse(this.encryption.open(row.payload, `refused:${row.id}`)) as Record<string, unknown> }));
+  }
+
+  /** Forgets the messages to a thread refused up to a time. Returns whether there were any. */
+  dropRefusedMessages(threadId: string, until: number) {
+    return this.db.run("DELETE FROM refused_messages WHERE thread_id = ? AND refused_at <= ?", threadId, until) > 0;
+  }
+
   /** Raises a VM's highest readings of the day. Writes only when this one is higher, which is soon rare. */
   raisePeak(vmId: string, memory: Usage | null, cpu: number | null, now = Date.now()) {
     const day = Math.floor(now / dayMs);

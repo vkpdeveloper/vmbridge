@@ -25,7 +25,7 @@ import { codexApprovals, revokeApprovals, sendRevokes } from "./codex-approvals.
 import { apartKeys, applyModelEdits, completed, hasSettings, mergeSettings, refusedSettings, reshapedKeys, settingsFor, shownSettings } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import type { FleetLinks } from "./fleet-links.ts";
-import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
+import { applyHeldCommand, nextTurnCommandTypes, refusedItems, withItems } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
 import { KeptAssets } from "./kept-assets.ts";
 import { replyFiles } from "./reply-files.ts";
@@ -77,6 +77,8 @@ type HubEvents = {
   setup: [threadId: string];
   /** The "waking the VM" notice changed for a VM's threads. */
   wake: [vmId: string];
+  /** What VM Bridge adds to a thread changed (see `overlayProjection`). */
+  overlay: [threadId: string];
   /** A project's placement progressed (VM creation, clone). */
   placement: [projectId: string, detail: string];
   awake: [vmId: string];
@@ -227,8 +229,11 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly launches = new Map<string, { vmId: string; at: number }>();
   /** The notice a VM's threads show from the start of its wake until it connects, or after the wake failed until the next. */
   private readonly wakeNotices = new Map<string, WakeNotice>();
-  /** Next-turn settings a VM refused, by thread and command type, until the thread's next message or a newer one accepted. */
-  private readonly refusedSettings = new Map<string, Set<string>>();
+  /**
+   * Next-turn settings a VM refused, by thread and command type, until the thread's next message or a newer one accepted,
+   * with T3's reason, or "" when it gave none.
+   */
+  private readonly refusedSettings = new Map<string, Map<string, string>>();
   /** Each VM's latest T3 settings send, which the next waits for. */
   private readonly settingsSends = new Map<string, Promise<void>>();
   /** VMs whose latest T3 settings send failed, which the next sends to again whatever they report. */
@@ -750,6 +755,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const commandId = str(normalized.commandId) ?? crypto.randomUUID();
     if (normalized.type === "thread.delete" && threadId) {
       this.antigravity.clearPendingForThread(threadId);
+      this.store.dropRefusedMessages(threadId, Date.now());
       this.firstLaunches.delete(threadId);
       for (const existing of this.store.heldCommands(vm.id)) {
         if (existing.payload.type === "message.dispatch" && str(existing.payload.threadId) === threadId) {
@@ -804,9 +810,10 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * Sends held commands to a connected VM, one at a time and in the order they were given. A command the VM rejects
-   * is dropped, so the thread shows the VM's own state again. One the VM accepted stays laid over its shell until
-   * the shell shows it, so the thread does not flicker back in between. One that did not get an answer (the socket
-   * dropped, a timeout) stays, with those after it, for the next try. Resolves once none is left to send.
+   * is dropped, so the thread shows the VM's own state again. A message it rejects stays in its thread as not sent (see
+   * `refuseMessage`). One the VM accepted stays laid over its shell until the shell shows it, so the thread does not
+   * flicker back in between. One that did not get an answer (the socket dropped, a timeout) stays, with those after it,
+   * for the next try. Resolves once none is left to send.
    */
   replayHeld(vmId: string): Promise<void> {
     const running = this.replaying.get(vmId);
@@ -961,12 +968,14 @@ export class Hub extends EventEmitter<HubEvents> {
         }
       }
       // As a message sent now would fail after a setting refused for its thread (see `afterHeld`).
-      if (isMessage && threadId && this.refusedSettings.delete(threadId)) {
-        this.store.dropHeldCommand(held.id);
-        this.traffic.record({ kind: "system", operation: "replay message.dispatch", vmId, status: "error", reason: "the VM refused a change to the thread's settings sent before it, so it was dropped" });
+      const refusedSetting = isMessage && threadId ? this.takeRefusedSettings(threadId) : undefined;
+      if (threadId && refusedSetting) {
+        this.refuseMessage(threadId, held.id, held.payload, refusedSetting);
+        this.traffic.record({ kind: "system", operation: "replay message.dispatch", vmId, status: "error", reason: "the VM refused a change to the thread's settings sent before it, so it was not sent" });
         continue;
       }
       let reason = "";
+      let refusal: string | undefined;
       const cleanPayload = normalizeAntigravityPayload(held.payload);
       // A held message's files go to the VM first, as they would have when it was sent.
       const payload = isMessage ? await this.attachments.handOver(cleanPayload, vmId, backend).catch((error: unknown) => ((reason = message(error)), null)) : cleanPayload;
@@ -980,20 +989,25 @@ export class Hub extends EventEmitter<HubEvents> {
         (result) => result?.sequence ?? 0,
         (error) => {
           reason = message(error);
-          return error instanceof T3Rejected ? ("rejected" as const) : ("unanswered" as const);
+          if (!(error instanceof T3Rejected)) return "unanswered" as const;
+          refusal = error.reason;
+          return "rejected" as const;
         },
       );
       const replayed = `replay ${String(held.payload.type)}`;
       if (typeof outcome === "number") this.traffic.record({ kind: "system", operation: replayed, vmId, status: "ok" });
       else {
-        const what = outcome === "rejected" ? "the VM refused it, so it was dropped" : "no answer from the VM, tried again later";
+        const what = outcome === "rejected" ? `the VM refused it, so it was ${isMessage ? "not sent" : "dropped"}` : "no answer from the VM, tried again later";
         this.traffic.record({ kind: "system", operation: replayed, vmId, status: "error", reason: `${what}: ${reason}` });
       }
       if (outcome === "unanswered") return;
       if (isFirst && threadId) this.firstLaunches.delete(threadId);
-      this.noteSetting(held.payload, outcome === "rejected");
-      if (outcome === "rejected") this.store.dropHeldCommand(held.id);
-      else this.answered.set(held.id, outcome);
+      this.noteSetting(held.payload, outcome === "rejected" ? (refusal ?? "") : undefined);
+      if (outcome !== "rejected") {
+        this.answered.set(held.id, outcome);
+        if (isMessage && threadId) this.messageAccepted(threadId, held.createdAt);
+      } else if (isMessage && threadId) this.refuseMessage(threadId, held.id, payload, refusal);
+      else this.store.dropHeldCommand(held.id);
       if (outcome === "rejected" || this.dropShown(vmId)) {
         this.overlay(vmId);
         this.bump();
@@ -1013,17 +1027,40 @@ export class Hub extends EventEmitter<HubEvents> {
     await this.replayHeld(vmId);
     signal?.throwIfAborted();
     const threadId = str(payload.threadId);
-    if (payload.type !== "message.dispatch" || !threadId || !this.refusedSettings.delete(threadId)) return;
-    throw new Error("This thread's VM refused the change to its settings, so the message was not sent. Check them and send it again.");
+    const refused = payload.type === "message.dispatch" && threadId ? this.takeRefusedSettings(threadId) : undefined;
+    if (refused) throw new Error(refused);
   }
 
-  /** Remembers a next-turn setting the VM refused for its thread, or forgets an older refusal one it accepted replaces. */
-  private noteSetting(command: Wire, refused: boolean) {
+  /** Why a thread's next message cannot go out, when its VM refused a setting changed before it. The one after it can. */
+  private takeRefusedSettings(threadId: string) {
+    const refused = this.refusedSettings.get(threadId);
+    if (!refused) return undefined;
+    this.refusedSettings.delete(threadId);
+    const what = "This thread's VM refused the change to its settings, so the message was not sent. Check them and send it again.";
+    return [what, ...new Set(refused.values())].filter(Boolean).join(" ");
+  }
+
+  /** Keeps a held message the VM refused in its thread, as not sent, until the VM accepts one sent after that. */
+  private refuseMessage(threadId: string, heldId: string, payload: Wire, reason: string | undefined) {
+    this.store.refuseHeldMessage(heldId, threadId, payload, reason, Date.now());
+    this.overlayChanged(threadId);
+  }
+
+  /**
+   * A thread's VM accepted a message the user sent at `sentAt`, so the refused ones they could see by then are dealt
+   * with. One refused later stays, as the user has not seen it yet.
+   */
+  messageAccepted(threadId: string, sentAt: number) {
+    if (this.store.dropRefusedMessages(threadId, sentAt)) this.overlayChanged(threadId);
+  }
+
+  /** Remembers a next-turn setting the VM refused for its thread, and why, or forgets an older refusal one it accepted replaces. */
+  private noteSetting(command: Wire, refused: string | undefined) {
     const threadId = str(command.threadId);
     const type = String(command.type);
     if (!threadId || !nextTurnCommandTypes.has(type)) return;
-    const types = this.refusedSettings.get(threadId) ?? new Set<string>();
-    if (refused) types.add(type);
+    const types = this.refusedSettings.get(threadId) ?? new Map<string, string>();
+    if (refused !== undefined) types.set(type, refused);
     else types.delete(type);
     if (types.size) this.refusedSettings.set(threadId, types);
     else this.refusedSettings.delete(threadId);
@@ -2439,7 +2476,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * The cached projection of a thread on a sleeping VM, with its VM's waking notice when one is showing, and a notice
-   * for each message held for the thread until its VM is back (see `holdsMessage`).
+   * for each message held for the thread until its VM is back (see `holdsMessage`), after those the VM refused before.
    */
   sleepingProjection(threadId: string, vmId: string): Projection | null {
     const projection = this.store.projection<Projection>(threadId, vmId);
@@ -2459,31 +2496,8 @@ export class Hub extends EventEmitter<HubEvents> {
         notices.push({ id: held.id, level: "info", status: "completed", message, startedAt: at, completedAt: at });
       }
     }
-    let result = projection;
-    if (notices.length) {
-      const turnItems = [...(projection.turnItems ?? [])];
-      const visible = [...(projection.visibleTurnItems ?? [])];
-      for (const notice of notices) {
-        const item = {
-          ...notice,
-          threadId,
-          type: "system_notice",
-          runId: null,
-          nodeId: null,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: Math.max(0, ...turnItems.map((entry) => entry.ordinal ?? 0)) + 1,
-          title: null,
-          updatedAt: notice.completedAt ?? notice.startedAt,
-        };
-        turnItems.push(item);
-        visible.push({ position: (visible.at(-1)?.position ?? -1) + 1, visibility: "synthetic", sourceThreadId: threadId, sourceItemId: item.id, item });
-      }
-      result = { ...projection, turnItems, visibleTurnItems: visible };
-    }
-    return this.antigravity.overlayProjection(threadId, vmId, result);
+    const added = notices.map((notice) => ({ ...notice, type: "system_notice", updatedAt: notice.completedAt ?? notice.startedAt }));
+    return this.antigravity.overlayProjection(threadId, vmId, withItems(this.withRefused(threadId, projection), threadId, added));
   }
 
   /** Notes a sequence of the thread a device got from its VM while awake (see `liveThreads`). */
@@ -2499,12 +2513,22 @@ export class Hub extends EventEmitter<HubEvents> {
     this.liveThreads.delete(`${clientId}\n${threadId}`);
   }
 
-  /** Invalidates delta resume cursors for `threadId` across all devices when a synthetic overlay changes. */
-  invalidateLiveThread(threadId: string) {
+  /** A thread as its VM or the saved copy has it, with what only VM Bridge knows: messages the VM refused, and the sign-in card. */
+  overlayProjection(threadId: string, vmId: string, projection: Projection): Projection {
+    return this.antigravity.overlayProjection(threadId, vmId, this.withRefused(threadId, projection));
+  }
+
+  private withRefused(threadId: string, projection: Projection) {
+    return withItems(projection, threadId, this.store.refusedMessages(threadId).flatMap(refusedItems));
+  }
+
+  /** Has every device that shows a thread load it whole again, as what `overlayProjection` adds to it changed. */
+  overlayChanged(threadId: string) {
     const suffix = `\n${threadId}`;
     for (const key of [...this.liveThreads.keys()]) {
       if (key.endsWith(suffix)) this.liveThreads.delete(key);
     }
+    this.emit("overlay", threadId);
   }
 
   /** The `afterSequence` a device may resume the thread's stream from, if it holds the thread as its VM sent it. */

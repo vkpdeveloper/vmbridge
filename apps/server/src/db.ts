@@ -756,6 +756,18 @@ export const migrations = [
   `ALTER TABLE clients ADD COLUMN rex_enabled INTEGER NOT NULL DEFAULT 0;`,
   // Threads waiting for per-VM Google Antigravity sign-in (synthetic MCP sign-in card), persisted across restarts.
   `ALTER TABLE vm_snapshots ADD COLUMN antigravity_pending TEXT;`,
+  // Held messages a VM refused, which their threads show as not sent.
+  `
+  CREATE TABLE IF NOT EXISTS refused_messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    reason TEXT,
+    refused_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS refused_messages_thread ON refused_messages (thread_id);
+  `,
 ];
 
 /**

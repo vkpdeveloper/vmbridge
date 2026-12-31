@@ -94,3 +94,27 @@ test("an address that never reaches T3 is given up, saying what it answers", asy
   using vm = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 502 }) });
   await expect(previewAnswers({ url: vm.url.origin }, 0)).rejects.toThrow("T3 runs on the VM, but the VM's address answers 502.");
 });
+
+test("a request T3 refuses carries T3's own reason", async () => {
+  // As T3 0.1.18 answers: a command it refused, then one it could not read.
+  const causes = [
+    { _tag: "Fail", error: { _tag: "OrchestrationV2DispatchCommandError", message: "The model is not available." } },
+    { _tag: "Die", defect: 'Expected string\n  at ["text"]' },
+  ];
+  using vm = Bun.serve({
+    port: 0,
+    fetch: (request, server) => (server.upgrade(request) ? undefined : Response.json({ ticket: "ticket" })),
+    websocket: {
+      message(socket, raw) {
+        const { _tag, id } = JSON.parse(String(raw)) as { _tag: string; id: string };
+        if (_tag === "Request") socket.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Failure", cause: [causes.shift()] } }));
+      },
+    },
+  });
+  const backend = new Backend("vm1", { url: vm.url.origin }, "t3-token", openSocket);
+  await backend.connect();
+  const refusal = () => backend.call("orchestration.dispatchCommand", {}).catch((error: unknown) => error);
+  expect(await refusal()).toMatchObject({ reason: "The model is not available." });
+  expect(await refusal()).toMatchObject({ reason: 'Expected string\n  at ["text"]' });
+  await backend.close();
+});

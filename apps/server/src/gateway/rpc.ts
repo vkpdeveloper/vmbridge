@@ -1063,7 +1063,7 @@ export class Rpc {
               if (whole) this.hub.cacheProjection(threadId, vmId, item.projection);
               lastRawProjection = item.projection as Projection;
               if (typeof item.snapshotSequence === "number") lastSnapshotSequence = item.snapshotSequence;
-              const projected = this.hub.antigravity.overlayProjection(threadId, vmId, item.projection as Projection);
+              const projected = this.hub.overlayProjection(threadId, vmId, item.projection as Projection);
               if (projected !== item.projection) {
                 changed = true;
                 return { ...item, projection: projected };
@@ -1090,7 +1090,7 @@ export class Rpc {
       this.chunk(call, { kind: "snapshot", snapshotSequence: this.hub.shellSequence(vmId), projection: this.hub.out(projection, vmId) });
       return true;
     };
-    /** Sends the thread as the VM has it now, with the sign-in card added or gone. */
+    /** Sends the thread as the VM has it now, with what VM Bridge adds to it as that is now (see `Hub.overlayProjection`). */
     const sendOverlay = async () => {
       const generation = ++overlayGeneration;
       const path = `/api/orchestration/threads/${encodeURIComponent(threadId)}${call.payload.acceptBoundedSnapshot === true ? "/bounded" : ""}`;
@@ -1111,7 +1111,7 @@ export class Rpc {
         }
         const sequence = lastSnapshotSequence ?? after ?? this.hub.shellSequence(vmId);
         if (lastRawProjection && (after === undefined || sequence >= after)) {
-          const projection = this.hub.antigravity.overlayProjection(threadId, vmId, lastRawProjection);
+          const projection = this.hub.overlayProjection(threadId, vmId, lastRawProjection);
           overlaySequence = lastSnapshotSequence;
           return this.chunk(call, { kind: "snapshot", snapshotSequence: sequence, projection: this.hub.out(projection, vmId) });
         }
@@ -1122,16 +1122,14 @@ export class Rpc {
     };
     const onAwake = (id: string) => id === vmId && attach();
     const onWake = (id: string) => id === vmId && !this.hub.fleet.backend(vmId) && sleepingSnapshot();
-    const stopOverlay = this.hub.antigravity.onOverlay((id) => {
-      if (id !== threadId || closed || !call.client.open()) return;
-      void sendOverlay();
-    });
+    const onOverlay = (id: string) => id === threadId && !closed && call.client.open() && void sendOverlay();
+    this.hub.on("overlay", onOverlay);
     this.hub.on("awake", onAwake);
     this.hub.on("wake", onWake);
     const cancel = () => {
       closed = true;
       end?.();
-      stopOverlay();
+      this.hub.off("overlay", onOverlay);
       this.hub.off("awake", onAwake);
       this.hub.off("wake", onWake);
     };
@@ -2000,6 +1998,7 @@ export class Rpc {
 
   private async sendToVm(call: Call, signal: AbortSignal, detach: () => void) {
     const { tag, payload, client } = call;
+    const sentAt = Date.now();
     const check = () => {
       signal.throwIfAborted();
       if (!client.open()) throw new Error("Client disconnected.");
@@ -2031,7 +2030,7 @@ export class Rpc {
       // The composer's @ file search: a message to this VM is likely next.
       if (tag === "projects.searchEntries" && client.access?.level !== "view") this.hub.prewake(vmId, "@ file search");
       const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection<Projection>(String(payload.threadId), vmId) : null;
-      if (cached) return this.reply(call, this.hub.out(this.hub.antigravity.overlayProjection(String(payload.threadId), vmId, cached), vmId));
+      if (cached) return this.reply(call, this.hub.out(this.hub.overlayProjection(String(payload.threadId), vmId, cached), vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
       check();
       if (found) return this.reply(call, found);
@@ -2157,13 +2156,13 @@ export class Rpc {
             const value = (exit.value ?? {}) as Wire;
             const threadId = str(value.threadId) ?? first.threadId;
             if (value.projection) {
-              const overlaid = this.hub.antigravity.overlayProjection(threadId, vmId, value.projection as Projection);
+              const overlaid = this.hub.overlayProjection(threadId, vmId, value.projection as Projection);
               outgoingFrame = { ...frame, exit: { ...exit, value: { ...value, projection: overlaid } } };
             }
           } else if (exit?._tag === "Success" && tag === "orchestration.getThreadProjection" && exit.value) {
             const threadId = str(payload.threadId);
             if (threadId) {
-              const overlaid = this.hub.antigravity.overlayProjection(threadId, vmId, exit.value as Projection);
+              const overlaid = this.hub.overlayProjection(threadId, vmId, exit.value as Projection);
               if (overlaid !== exit.value) outgoingFrame = { ...frame, exit: { ...exit, value: overlaid } };
             }
           }
@@ -2177,6 +2176,7 @@ export class Rpc {
         const exit = frame.exit as Wire | undefined;
         const ok = exit?._tag === "Success";
         if (preview) this.hub.assets.keepPreview(vmId, preview.key, ok ? (exit.value as Wire) : undefined);
+        if (ok && tag === "orchestration.dispatchCommand" && payload.type === "message.dispatch") this.hub.messageAccepted(String(payload.threadId), sentAt);
         this.traffic.record({ kind: "rpc", operation: tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
         if (launching) this.hub.reportSetup(launching, ok ? "Workspace handed to T3" : "T3 could not start the thread.", ok ? "done" : "failed");
       };

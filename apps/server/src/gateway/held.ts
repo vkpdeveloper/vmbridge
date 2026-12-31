@@ -1,4 +1,5 @@
-import { str, threadsOf, type Row, type Shell, type Wire } from "./types.ts";
+import type { Store } from "../store.ts";
+import { str, threadsOf, type Projection, type Row, type Shell, type Wire } from "./types.ts";
 
 /**
  * Commands that only change how T3 shows or files a thread, or settings it reads at the thread's next turn. VM Bridge
@@ -203,4 +204,68 @@ function changed(thread: Row, command: Wire, at: string): Row {
     default:
       return thread;
   }
+}
+
+/** Adds items only VM Bridge knows of to the end of a thread, each with the fields T3 clients need of any item. */
+export function withItems(projection: Projection, threadId: string, added: (Wire & { id: string })[]): Projection {
+  if (!added.length) return projection;
+  const turnItems = [...(projection.turnItems ?? [])];
+  const visible = [...(projection.visibleTurnItems ?? [])];
+  let ordinal = Math.max(0, ...turnItems.map((entry) => entry.ordinal ?? 0));
+  for (const fields of added) {
+    const item = {
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      title: null,
+      ...fields,
+      threadId,
+      ordinal: ++ordinal,
+    };
+    turnItems.push(item);
+    visible.push({ position: (visible.at(-1)?.position ?? -1) + 1, visibility: "synthetic", sourceThreadId: threadId, sourceItemId: item.id, item });
+  }
+  return { ...projection, turnItems, visibleTurnItems: visible };
+}
+
+/** The longest reason T3 clients take. With a longer one they could not read the thread at all. */
+const longestReason = 4_096;
+
+/**
+ * A message its VM refused, as T3 clients show it: the message, then a failed error with the reason. Neither has a run,
+ * as none started. The message keeps its ID, so the client that sent it shows it once.
+ */
+export function refusedItems({ id, payload, createdAt, reason, refusedAt }: ReturnType<Store["refusedMessages"]>[number]) {
+  const sent = new Date(createdAt).toISOString();
+  const refused = new Date(refusedAt).toISOString();
+  return [
+    {
+      id: `${id}:message`,
+      type: "user_message",
+      status: "completed",
+      messageId: str(payload.messageId) ?? id,
+      inputIntent: "turn_start",
+      text: str(payload.text) ?? "",
+      attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+      ...(payload.context !== undefined && { context: payload.context }),
+      createdBy: str(payload.createdBy) ?? "user",
+      creationSource: str(payload.creationSource) ?? "web",
+      startedAt: sent,
+      completedAt: sent,
+      updatedAt: sent,
+    },
+    {
+      id: `${id}:refused`,
+      type: "error",
+      status: "failed",
+      title: "Message not sent",
+      failure: { class: "unknown", message: reason?.trim().slice(0, longestReason).trim() || "The VM refused it without saying why.", code: null, retryable: null },
+      startedAt: refused,
+      completedAt: refused,
+      updatedAt: refused,
+    },
+  ];
 }

@@ -5,7 +5,7 @@ import type { Fleet } from "../src/fleet.ts";
 import { applyHeldCommand, isHeldCommand } from "../src/gateway/held.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
-import type { ProviderEntry, ServerConfig, Shell, Wire } from "../src/gateway/types.ts";
+import type { Projection, ProviderEntry, ServerConfig, Shell, Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
@@ -61,7 +61,17 @@ function setup() {
   const client: RpcClient = { clientId: "c1", cancels: new Map(), send: (frame) => sent.push(frame as (typeof sent)[number]), open: () => true };
   const dispatch = (payload: object) =>
     rpc.handle(client, { _tag: "Request", id: sent.length, tag: "orchestration.dispatchCommand", payload: { commandId: crypto.randomUUID(), ...payload } });
-  return { store, fleet, hub, backends, traffic, sent, dispatch, thread, woken, away };
+  /** Opens the thread on another device. Returns what the device shows in it, now and after each update. */
+  const open = async () => {
+    let shown: unknown[] = [];
+    const show = (frame: { values?: { projection?: Projection }[] }) => {
+      for (const { projection } of frame.values ?? []) if (projection) shown = (projection.visibleTurnItems ?? []).map((row) => row.item);
+    };
+    const device: RpcClient = { clientId: crypto.randomUUID(), cancels: new Map(), send: (frame) => show(frame as object), open: () => true };
+    await rpc.handle(device, { _tag: "Request", id: 1, tag: "orchestration.subscribeThread", payload: { threadId: "t1" } });
+    return () => shown;
+  };
+  return { store, fleet, hub, backends, traffic, sent, dispatch, open, thread, woken, away };
 }
 
 /**
@@ -69,6 +79,8 @@ function setup() {
  * Its first shell is `thread` at sequence 10.
  */
 async function connect({ fleet, backends, thread }: ReturnType<typeof setup>) {
+  /** The thread as this T3 has it: with no messages, so all a device sees in it is VM Bridge's. */
+  const empty = { thread, turnItems: [], visibleTurnItems: [] };
   const dispatched: { payload: Wire; answer: (sequence: number) => void; reject: (error: Error) => void }[] = [];
   /** Commands forwarded to the VM as they are, such as messages, answered at once. */
   const forwarded: Wire[] = [];
@@ -79,8 +91,10 @@ async function connect({ fleet, backends, thread }: ReturnType<typeof setup>) {
       if (tag !== "orchestration.dispatchCommand") return Promise.resolve(null);
       return new Promise((resolve, reject) => dispatched.push({ payload, answer: (sequence) => resolve({ sequence }), reject }));
     },
+    json: async () => ({ snapshotSequence: 10, projection: empty }),
     request: (tag: string, payload: Wire, handler: (frame: unknown) => void) => {
       if (tag === "orchestration.subscribeShell") shellStream = handler;
+      if (tag === "orchestration.subscribeThread") handler({ _tag: "Chunk", values: [{ kind: "snapshot", snapshotSequence: 10, projection: empty }] });
       if (tag === "orchestration.dispatchCommand") {
         forwarded.push(payload);
         handler({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: { sequence: 20 } } });
@@ -322,21 +336,105 @@ describe("opening, renaming, pickers and deleting", () => {
     expect(forwarded).toEqual([]);
   });
 
-  test("a message held while AWS has the VM is dropped if a picker change before it was refused", async () => {
+  test("a message held while AWS has the VM is not sent, and shows why, if a picker change before it was refused", async () => {
     const context = setup();
     const { dispatched } = await connect(context);
     await context.dispatch({ type: "thread.runtime-mode.set", threadId: "t1", runtimeMode: "full-access" });
-    dispatched[0]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1"));
+    dispatched[0]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1", "Full access is off."));
     await Bun.sleep(0);
     context.backends.delete("vm1");
     context.away.add("vm1");
-    await context.dispatch({ type: "message.dispatch", threadId: "t1", message: { text: "Go" } });
+    await context.dispatch({ type: "message.dispatch", threadId: "t1", text: "Go" });
     expect(context.store.heldCommands("vm1")).toHaveLength(1);
 
     const back = await connect(context);
     await Bun.sleep(0);
     expect(back.dispatched).toEqual([]);
     expect(context.store.heldCommands("vm1")).toEqual([]);
+    expect((await context.open())()).toMatchObject([
+      { type: "user_message", text: "Go" },
+      { type: "error", failure: { message: expect.stringContaining("Full access is off.") } },
+    ]);
+  });
+
+  describe("a held message the VM refuses", () => {
+    const send = (commandId: string, text: string) => ({ type: "message.dispatch", commandId, threadId: "t1", messageId: `${commandId}-message`, text, attachments: [], creationSource: "mobile" });
+    /** Holds a message for the sleeping VM, which then refuses it, with the thread open on a device throughout. */
+    async function refuse() {
+      const context = setup();
+      context.store.saveProjection("t1", "vm1", null, null, { thread: { id: "t1" }, turnItems: [], visibleTurnItems: [] });
+      const shown = await context.open();
+      await context.dispatch(send("m1", "Fix the login page"));
+      const vm = await connect(context);
+      while (!vm.dispatched.length) await Bun.sleep(0);
+      vm.dispatched[0]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1", "The model is not available."));
+      await Bun.sleep(5);
+      return { ...context, vm, shown };
+    }
+    const notSent = [
+      { type: "user_message", messageId: "m1-message", text: "Fix the login page", attachments: [], createdBy: "user", creationSource: "mobile", runId: null },
+      { type: "error", status: "failed", title: "Message not sent", failure: { message: "The model is not available." }, runId: null },
+    ];
+
+    test("shows in its thread as not sent, with T3's reason, also after a restart", async () => {
+      const { store, traffic, open, shown } = await refuse();
+      expect(shown()).toMatchObject(notSent);
+      expect((await open())()).toMatchObject(notSent);
+
+      const restarted = Object.assign(new EventEmitter(), { backend: () => undefined, touch: () => {} }) as unknown as Fleet;
+      const after = new Hub(store, new Settings(store.db), restarted, traffic, unmeasured);
+      expect(after.sleepingProjection("t1", "vm1")?.visibleTurnItems?.map((row) => row.item)).toMatchObject(notSent);
+    });
+
+    test("is not sent again by itself, and nothing waits for it", async () => {
+      const context = await refuse();
+      expect(context.store.heldCommands("vm1")).toEqual([]);
+      context.backends.delete("vm1");
+      const { dispatched } = await connect(context);
+      await context.dispatch({ type: "thread.pin", threadId: "t1" });
+      expect(dispatched.map((entry) => entry.payload.type)).toEqual(["thread.pin"]);
+      expect((await context.open())()).toMatchObject(notSent);
+    });
+
+    test("shows once when a client that lost the answer sends it again and it is refused again", async () => {
+      const context = await refuse();
+      context.backends.delete("vm1");
+      await context.dispatch(send("m1", "Fix the login page"));
+      const { dispatched } = await connect(context);
+      while (!dispatched.length) await Bun.sleep(0);
+      dispatched[0]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1", "The model is not available."));
+      await Bun.sleep(5);
+      expect((await context.open())()).toMatchObject(notSent);
+      expect(context.store.heldCommands("vm1")).toEqual([]);
+    });
+
+    test("goes once the VM accepts a message sent after it, not one that already waited behind it", async () => {
+      const context = setup();
+      await context.dispatch(send("m1", "Fix the login page"));
+      await context.dispatch(send("m2", "And the footer"));
+      const { dispatched, forwarded } = await connect(context);
+      const shown = await context.open();
+      await Bun.sleep(5);
+      dispatched[0]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1", "The model is not available."));
+      while (dispatched.length < 2) await Bun.sleep(0);
+      dispatched[1]!.answer(11);
+      await Bun.sleep(5);
+      expect(shown()).toMatchObject(notSent);
+
+      await context.dispatch(send("m3", "Fix the login page"));
+      await Bun.sleep(0);
+      expect(forwarded.map((command) => command.commandId)).toEqual(["m3"]);
+      expect(shown()).toEqual([]);
+    });
+
+    test("goes when its thread is deleted", async () => {
+      const { dispatch, vm, open } = await refuse();
+      await dispatch({ type: "thread.delete", threadId: "t1" });
+      // Refused as well, so the thread is back.
+      vm.dispatched[1]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1"));
+      await Bun.sleep(0);
+      expect((await open())()).toEqual([]);
+    });
   });
 
   test("a message right after a picker change the VM refuses is not sent", async () => {
