@@ -248,7 +248,7 @@ const bitbucketHeaders = (email: string | undefined, token: string | undefined):
 /** What T3 is told about a repository on `kind`, from its URL. Null for a host whose service is not known. */
 export function hostRepository(url: string, kind: GitHostKind | "github" | null) {
   if (kind !== "gitlab" && kind !== "bitbucket") return null;
-  const { host, hostname, port, pathname } = new URL(normalizeRemote(url));
+  const { host, hostname, port, pathname } = new URL(normalizeRemote(url, () => kind));
   const nameWithOwner = pathname.slice(1).replace(/\/+$/, "").replace(/\.git$/, "");
   const page = `https://${host}/${nameWithOwner}`;
   // T3 clones these over SSH by default, and VM Bridge turns that back into HTTPS. SSH has no place for the web port.

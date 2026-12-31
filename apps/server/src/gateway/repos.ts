@@ -44,8 +44,11 @@ function overHttps(reference: string) {
   return host ? `https://${host.replace(/^(?:alt)?ssh\.(?=(?:gitlab\.com|bitbucket\.org)$)/i, "")}/${path}` : reference;
 }
 
-/** Accepts only plain HTTPS remotes on public hosts, so nothing odd reaches `git clone` on a VM. */
-export function normalizeRemote(reference: string): string {
+/**
+ * Accepts only plain HTTPS remotes on public hosts, so nothing odd reaches `git clone` on a VM. `kindOf` can know more of
+ * hosts than their name says, such as a connected GitLab.
+ */
+export function normalizeRemote(reference: string, kindOf: (host: string) => ReturnType<typeof hostKind> = hostKind): string {
   const github = githubName(reference);
   if (github) return `https://github.com/${github}.git`;
   const url = URL.parse(overHttps(reference.trim()));
@@ -53,12 +56,10 @@ export function normalizeRemote(reference: string): string {
     throw new Error("Use an HTTPS repository URL, such as https://github.com/owner/repo.");
   }
   if (!publicHost(url.hostname)) throw notPublic();
-  // GitLab has a project's pages below this, also at an address that does not say it is GitLab's.
-  url.pathname = url.pathname.replace(/(?<=[^/])\/-\/.*$/, "");
-  const kind = hostKind(url.host);
+  const kind = kindOf(url.host);
   if (kind !== "gitlab" && kind !== "bitbucket") return url.href;
   // One address for each repository, from that of any of its pages too. Without the suffix GitLab answers git with a redirect.
-  const path = url.pathname.split("/").filter(Boolean);
+  const path = url.pathname.replace(/\/-\/.*$/, "").split("/").filter(Boolean);
   if (path.length < 2) throw new Error(`Use the repository's address, such as https://${url.host}/${kind === "gitlab" ? "group/project" : "workspace/repository"}.`);
   return `https://${url.host}/${(kind === "gitlab" ? path : path.slice(0, 2)).join("/").replace(/\.git$/, "")}.git`;
 }
@@ -67,12 +68,13 @@ export function normalizeRemote(reference: string): string {
  * What a repository is called in rules and in what VM Bridge saves about it: `owner/name` on GitHub, else `host/path`.
  * Takes an address, or that name itself. Undefined for anything VMs would not clone.
  */
-export function repoKey(reference: string): string | undefined {
-  const github = githubName(reference);
-  if (github) return github;
+export function repoKey(reference: string, kindOf?: Parameters<typeof normalizeRemote>[1]): string | undefined {
   const typed = reference.trim();
+  const address = /^(?:[\w-]+(?:\.[\w-]+)+\.?|\[[\da-f:]+\])(?::\d+)?\//i.test(typed) ? `https://${typed}` : typed;
+  const github = githubName(address);
+  if (github) return github;
   try {
-    const { host, pathname } = new URL(normalizeRemote(/^(?:[\w-]+(?:\.[\w-]+)+\.?|\[[\da-f:]+\])(?::\d+)?\//i.test(typed) ? `https://${typed}` : typed));
+    const { host, pathname } = new URL(normalizeRemote(address, kindOf));
     return host + pathname.replace(/\/{2,}/g, "/").replace(/\/$/, "").replace(/\.git$/, "");
   } catch {
     return undefined;

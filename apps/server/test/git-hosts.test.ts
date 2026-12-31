@@ -46,8 +46,8 @@ afterEach(() => {
 
 describe("a repository's name", () => {
   test("is owner/name on GitHub and host/path elsewhere, however its address is written", () => {
-    const same = (key: string, ...spellings: string[]) => expect(spellings.map(repoKey)).toEqual(spellings.map(() => key));
-    same("acme/app", "acme/app", "https://github.com/acme/app.git", "git@github.com:acme/app.git");
+    const same = (key: string, ...spellings: string[]) => expect(spellings.map((spelling) => repoKey(spelling))).toEqual(spellings.map(() => key));
+    same("acme/app", "acme/app", "github.com/acme/app", "https://github.com/acme/app.git", "git@github.com:acme/app.git");
     same("gitlab.com/group/sub/app", "gitlab.com/group/sub/app", "https://gitlab.com/group/sub/app", "https://gitlab.com/group/sub/app.git/", "git@gitlab.com:group/sub/app.git", "ssh://git@altssh.gitlab.com:443/group/sub/app.git", "https://gitlab.com/group/sub/app/-/tree/main");
     same("bitbucket.org/acme/web", "https://bitbucket.org/acme/web/src/main/", "git@bitbucket.org:acme/web.git");
     // One folder deep, it is still not a GitHub owner and name.
@@ -57,8 +57,10 @@ describe("a repository's name", () => {
       expect(repoKey(url)).toBeString();
       expect(repoKey(repoKey(url)!)).toBe(repoKey(url)!);
     }
-    // As copied from a page of a GitLab whose address does not say so.
-    same("git.example.com/team/site", "https://git.example.com/team/site/-/tree/main", "https://git.example.com/team/site.git");
+    // As copied from a page of a connected GitLab whose address does not say so. Elsewhere that can be the repository's own path.
+    expect(repoKey("https://git.example.com/team/site/-/tree/main", () => "gitlab")).toBe("git.example.com/team/site");
+    expect(normalizeRemote("https://code.example.com/team/-/app.git")).toBe("https://code.example.com/team/-/app.git");
+    same("code.example.com/team/-/app", "https://code.example.com/team/-/app.git");
     expect(["acme/app", "gitlab.com/group/sub/app"].map(repoUrl)).toEqual(["https://github.com/acme/app.git", "https://gitlab.com/group/sub/app.git"]);
   });
 
@@ -298,6 +300,43 @@ describe("on a VM", () => {
     expect(held()).toEqual(["bitbucket.org"]);
   });
 
+  onLinux("an account disconnected while a VM is being prepared leaves no token there", async () => {
+    await b.dashboard("PUT", "/git-hosts", { kind: "gitlab", host: "gitlab.com", token: gitlab });
+    const vmId = await b.place("https://gitlab.com/group/tool");
+    await b.fleet.sleep(vmId);
+    const { driver } = b.vms;
+    const [preparing, go] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const wake: typeof driver.wake = async (vm) => {
+      const box = await driver.wake(vm);
+      const run = box.run.bind(box);
+      box.run = (async (command: string, options?: { stdin?: string }) => {
+        if (options?.stdin?.includes("setup.sh")) {
+          preparing.resolve();
+          await go.promise;
+        }
+        return run(command, options);
+      }) as typeof box.run;
+      return box;
+    };
+    b.fleet.driver = () => ({ ...driver, wake });
+    const waking = b.fleet.ensure(vmId);
+    await preparing.promise;
+    await b.dashboard("DELETE", "/git-hosts", { host: "gitlab.com" });
+    go.resolve();
+    await waking;
+    await b.fleet.renewGitHubTokens();
+    expect([b.file(1, ".vmbridge/git-hosts/credentials"), b.file(1, ".vmbridge/github-bin/glab")]).toEqual([null, null]);
+  });
+
+  onLinux("a VM that VM Bridge picks a provider for has Bitbucket's account from its first wake too", async () => {
+    await b.connect();
+    b.settings.set("providers", ["boxd", "daytona"]);
+    b.settings.set("pickVms", true);
+    await b.place("https://bitbucket.org/acme/web");
+    expect(b.file(1, "web/README.md")).toBe("hello\n");
+    expect(b.file(1, ".vmbridge/env")).toContain("export T3CODE_BITBUCKET_API_TOKEN=");
+  });
+
   onLinux("T3 finds Bitbucket's account in its environment from its first start, on VMs with a repository there only", async () => {
     await b.connect();
     const vmId = await b.place("https://bitbucket.org/acme/web");
@@ -430,12 +469,17 @@ describe("on a VM", () => {
 
   test("T3 is told a project's host is GitLab as soon as its account is connected", async () => {
     b.clones.add("https://git.example.com/team/site.git");
+    const added = b.clones.add("https://code.example.com/team/-/app.git");
+    expect(added.url).toBe("https://code.example.com/team/-/app.git");
     const provider = () => (b.hub.shell().projects![0]!.repositoryIdentity as { provider?: string }).provider;
     expect(provider()).toBeUndefined();
     let told = 0;
     b.hub.on("shell", () => told++);
     await b.dashboard("PUT", "/git-hosts", { kind: "gitlab", host: "git.example.com", token: own });
     expect([provider(), told > 0]).toEqual(["gitlab", true]);
+    // And its pages lead to the project.
+    expect(b.clones.add("https://git.example.com/team/site/-/tree/main").url).toBe("https://git.example.com/team/site.git");
+    expect((await b.dashboard<RepoRule[]>("PUT", "/repo-rules", { rules: [{ repo: "https://git.example.com/team/site/-/issues", provider: null, size: null }] })).value).toMatchObject([{ repo: "git.example.com/team/site" }]);
     await b.dashboard("DELETE", "/git-hosts", { host: "git.example.com" });
     expect(provider()).toBeUndefined();
   });

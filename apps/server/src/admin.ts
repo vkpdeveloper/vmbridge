@@ -675,7 +675,7 @@ export class Admin {
       if (!Array.isArray(rules)) throw new BadRequest("Send the repository rules.");
       const seen = new Set<string>();
       const parsed = rules.map((rule): RepoRule => {
-        const repo = typeof rule?.repo === "string" ? repoKey(rule.repo) : undefined;
+        const repo = typeof rule?.repo === "string" ? repoKey(rule.repo, (host) => fleet.gitHosts.kind(host)) : undefined;
         if (!repo) throw new BadRequest(nameRepository);
         if (seen.has(repoId(repo))) throw new BadRequest(`${repo} is listed twice.`);
         seen.add(repoId(repo));

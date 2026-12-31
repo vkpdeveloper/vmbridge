@@ -3159,6 +3159,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let vmId: string | undefined;
       try {
         vmId = await create(target, true);
+        // For the first wake alone, which would lack the sign-ins of the repository's host: the caller goes on from there.
+        if (project) this.cloning.set(vmId, new Set([project.url]));
         // No other repository joins it before the caller has set it up (see `mayShare`).
         if (project && made.init) this.settingUpFor.set(vmId, project.id);
         // Register our interest before publishing progress, which can synchronously cancel this wake.
@@ -3175,6 +3177,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
         // Made a moment ago and never up, so it holds nothing. Unless something else already waits for it.
         if (vmId && !this.leased(vmId) && !this.projectsOn(vmId).length) await this.discard(vmId, target.provider);
         this.traffic.record({ kind: "system", operation: `${target.at?.name ?? providers[target.provider].label} could not start a VM, trying the next choice`, status: "error" });
+      } finally {
+        if (vmId) this.cloning.delete(vmId);
       }
     }
     if (!last) throw failure;
@@ -4402,7 +4406,8 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
   }
 
   private async writeGitTokens(vmId: string, box: Box) {
-    if (!this.githubApps.active && !this.gitHosts.list().length) return;
+    // Nothing to give, nor anything there from before, as on a VM that was being prepared when the last account went.
+    if (!this.githubApps.active && !this.gitHosts.list().length && this.gitWritten.get(box) === gitTokens({})) return;
     const credentials = await this.credentialsFor(vmId);
     const written = gitTokens(credentials);
     if (this.gitWritten.get(box) === written) return;
@@ -4418,7 +4423,6 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
    * GitLab and Bitbucket from a VM that no longer holds a repository there. Restarts nothing.
    */
   async renewGitHubTokens() {
-    if (!this.githubApps.active && !this.gitHosts.list().length) return;
     await Promise.all(
       [...this.prepared].map((vmId) =>
         this.exclusive(vmId, async () => {
