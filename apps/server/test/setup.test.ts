@@ -7,12 +7,15 @@ import agents from "../src/vm/agents/package.json" with { type: "json" };
 import { clearCaches, partialClone, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, writeCredentials, writeGitHubTokens, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
-// and only when GH_DOWNLOADS is set, and nodejs.org from the folder NODE_DIST. Everything else fails, as GitHub's API
+// and only when GH_DOWNLOADS is set, nodejs.org from the folder NODE_DIST, and Google's from AGY_DIST. Everything else fails, as GitHub's API
 // does for anonymous calls from boxd.
 const fakeCurl = `#!/bin/bash
-for url; do :; done
+out=/dev/stdout
+for url; do [ "\${last:-}" != -o ] || out="$url"; last="$url"; done
 echo "$url" >> "$CURL_LOG"
 case "$url" in
+  https://antigravity-cli-auto-updater-*/manifests/linux_*.json) cat "\${AGY_DIST:-/missing}/manifest.json" 2>/dev/null || exit 22 ;;
+  https://storage.googleapis.com/antigravity-public/antigravity-cli/*) cat "\${AGY_DIST:-/missing}/\${url##*/}" > "$out" ;;
   https://nodejs.org/dist/latest-v22.x/*) cat "\${NODE_DIST:-/missing}/\${url##*/}" 2>/dev/null || exit 22 ;;
   https://github.com/cli/cli/releases/download/*)
     [ -n "\${GH_DOWNLOADS:-}" ] || exit 22
@@ -149,7 +152,8 @@ describe("VM setup", () => {
   test("installs the pinned GitHub CLI from its release download, without GitHub's API, once", async () => {
     env.GH_DOWNLOADS = "1";
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    const urls = log("curl.log");
+    const downloads = () => log("curl.log").filter((url) => url.startsWith("https://github.com/"));
+    const urls = downloads();
     expect(urls).toHaveLength(1);
     expect(urls[0]).toMatch(/^https:\/\/github\.com\/cli\/cli\/releases\/download\/v[\d.]+\/gh_[\d.]+_linux_(amd64|arm64)\.tar\.gz$/);
     expect(Bun.spawnSync([vmFile("gh/bin/gh"), "--version"]).stdout.toString()).toStartWith("gh version ");
@@ -157,7 +161,53 @@ describe("VM setup", () => {
     // Setup runs again, and finds the pinned gh already there.
     rmSync(vmFile("setup-stamp"));
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    expect(log("curl.log")).toHaveLength(1);
+    expect(downloads()).toHaveLength(1);
+  });
+
+  describe("the Antigravity CLI", () => {
+    const settingsPath = () => vmFile("t3/userdata/settings.json");
+    /** Google's release, whose manifest names `sha512`, or the archive's own. */
+    const release = (sha512?: string) => {
+      const dist = (env.AGY_DIST = join(dir, "agy-dist"));
+      mkdirSync(dist);
+      writeFileSync(join(dist, "antigravity"), "#!/bin/sh\necho agy 1.0.0\n", { mode: 0o755 });
+      Bun.spawnSync(["tar", "-czf", join(dist, "agy.tar.gz"), "-C", dist, "antigravity"]);
+      const url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/agy.tar.gz";
+      writeFileSync(join(dist, "manifest.json"), JSON.stringify({ url, sha512: sha512 ?? new Bun.CryptoHasher("sha512").update(readFileSync(join(dist, "agy.tar.gz"))).digest("hex") }));
+    };
+
+    test("is installed from Google's release and switched on in T3's settings, however they are written", async () => {
+      release();
+      await prepareVm(box, "1.0.0", {}, "fingerprint");
+      expect(Bun.spawnSync([vmFile("antigravity/bin/agy")]).stdout.toString()).toBe("agy 1.0.0\n");
+      const on = { antigravity: { driver: "antigravity", enabled: true } };
+      expect(JSON.parse(readFileSync(settingsPath(), "utf8"))).toEqual({ providerInstances: on });
+
+      // Edited by hand, and kept elsewhere behind a link.
+      const elsewhere = join(dir, "settings.jsonc");
+      writeFileSync(elsewhere, '\uFEFF// mine, see https://t3.example\n{ "defaultThreadEnvMode": "worktree", /* later */ }');
+      rmSync(settingsPath());
+      symlinkSync(elsewhere, settingsPath());
+      await prepareVm(box, "1.0.0", {}, "fingerprint");
+      expect(readlinkSync(settingsPath())).toBe(elsewhere);
+      expect(JSON.parse(readFileSync(elsewhere, "utf8"))).toEqual({ defaultThreadEnvMode: "worktree", providerInstances: on });
+
+      const off = { providerInstances: { antigravity: { driver: "antigravity", enabled: false } } };
+      writeFileSync(elsewhere, JSON.stringify(off));
+      await prepareVm(box, "1.0.0", {}, "fingerprint");
+      expect(JSON.parse(readFileSync(elsewhere, "utf8"))).toEqual(off);
+    });
+
+    test("is left out when its checksum is wrong, and is not downloaded again on every connect", async () => {
+      release("0".repeat(128));
+      await prepareVm(box, "1.0.0", {}, "fingerprint");
+      expect(runs.at(-1)!.stderr).toContain("Could not install the Antigravity CLI");
+      expect(readdirSync(vmFile("")).filter((name) => name.startsWith("antigravity"))).toEqual([]);
+      expect(existsSync(settingsPath())).toBe(false);
+      const asked = log("curl.log").length;
+      await prepareVm(box, "1.0.0", {}, "fingerprint");
+      expect(log("curl.log")).toHaveLength(asked);
+    });
   });
 
   test("installs only what is missing, then skips setup until the T3 version changes", async () => {
@@ -167,9 +217,10 @@ describe("VM setup", () => {
     expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.0$/), expect.stringMatching(new RegExp(` ${claudePackage}$`))]);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
 
+    const downloads = log("curl.log").length;
     await prepareVm(box, "1.0.0", {}, "fingerprint");
     expect(installs()).toHaveLength(2);
-    expect(log("curl.log")).toHaveLength(1);
+    expect(log("curl.log")).toHaveLength(downloads);
 
     await prepareVm(box, "1.0.1", {}, "fingerprint");
     // Claude Code went in with the first setup and still runs, so only T3 is installed.

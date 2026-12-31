@@ -754,6 +754,8 @@ export const migrations = [
   // What VM Bridge woke a VM for on its agents' behalf, which a restart must not forget (see `WaitingAgents`).
   `ALTER TABLE vm_snapshots ADD COLUMN agent_wakes TEXT;`,
   `ALTER TABLE clients ADD COLUMN rex_enabled INTEGER NOT NULL DEFAULT 0;`,
+  // Threads waiting for per-VM Google Antigravity sign-in (synthetic MCP sign-in card), persisted across restarts.
+  `ALTER TABLE vm_snapshots ADD COLUMN antigravity_pending TEXT;`,
 ];
 
 /**

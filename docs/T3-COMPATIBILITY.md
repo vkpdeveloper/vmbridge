@@ -350,8 +350,8 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `mcpGateway.signIn.start` | Partial | Wakes the owner of the selected server. Ambiguous unqualified names are refused. |
 | `mcpGateway.signIn.complete` | Partial | Requires the original device and VM connection. Restart sign-in after a reconnect. |
 | `mcpGateway.signOut` | Partial | Wakes the selected owner. Removal from a project uses that project’s owner. |
-| `provider.mcpSignIn.start` | Partial | Uses the thread owner and requires provider thread context. |
-| `provider.mcpSignIn.complete` | Partial | Only the initiating device and original connection can complete the sign-in. |
+| `provider.mcpSignIn.start` | Partial | Uses the thread owner and requires provider thread context. Also handles bridge-owned per-VM Antigravity sign-in cards with `providers:manage`. |
+| `provider.mcpSignIn.complete` | Partial | Only the initiating device and original connection can complete the sign-in. Also completes bridge-owned per-VM Antigravity sign-in cards. |
 
 ### Linked environments
 

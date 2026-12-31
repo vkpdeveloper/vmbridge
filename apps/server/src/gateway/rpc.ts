@@ -3,9 +3,11 @@ import type { Traffic } from "../traffic.ts";
 import { message, NoProvider } from "../fleet.ts";
 import { primaryVm } from "../store.ts";
 import { ThreadHandoffs } from "./handoff.ts";
+import { sleep } from "../runtime.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import { PeerLinks, type PeerRoutes } from "./peer-links.ts";
 import { McpGateway } from "./mcp-gateway.ts";
+import { firstMessageSuffix, holdsForSignIn, normalizeAntigravityPayload } from "./antigravity.ts";
 import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
@@ -76,6 +78,9 @@ const sharedValues = new WeakMap<object, string | undefined>();
 
 /** The least time between two sends of the merged shell: working agents change it many times a second. */
 export const shellEveryMs = 200;
+
+/** Before a thread is read again to add or remove its sign-in card, when an event overtook the last copy. Doubles up to the longest. */
+const overlayRetryMs = { first: 250, longest: 10_000 };
 
 /** The shell stream's snapshot of each merged shell, one value for every client following it. */
 const shellSnapshots = new WeakMap<object, Wire>();
@@ -1017,10 +1022,19 @@ export class Rpc {
     // Where the client holds the thread up to, as the VM sent it: the VM sends only what came after, rather than the
     // whole thread. Unset while the client holds the saved copy, which the VM's sequence does not describe.
     let after = this.hub.resumable(clientId, vmId, threadId, call.payload.afterSequence);
+    let lastRawProjection: Projection | undefined;
+    let lastSnapshotSequence: number | undefined;
+    let overlayGeneration = 0;
+    // What `sendOverlay` last sent on this connection. A snapshot from before it can still be on its way from the VM.
+    let overlaySequence: number | undefined;
     const attach = () => {
       const backend = this.hub.fleet.backend(vmId);
       if (!backend || closed) return;
       end?.();
+      // Copies from an earlier connection say nothing about this one, whose sequence can even start over.
+      lastRawProjection = undefined;
+      lastSnapshotSequence = undefined;
+      overlaySequence = undefined;
       // The client's own forms but for those VM Bridge cannot rewrite paths in: compact IDs, turn items and bodies.
       const input: Wire = { ...call.payload, acceptCompactIds: false, acceptCompactTurnItems: false, acceptDedupedBodies: false };
       if (after === undefined) delete input.afterSequence;
@@ -1030,32 +1044,94 @@ export class Rpc {
       end = backend.request(call.tag, input, (frame) => {
         // The VM going to sleep ends the native stream; keep the client's stream open on the cache.
         if (frame._tag === "Exit" && this.hub.store.vm(vmId)?.state !== "ready") return;
-        for (const item of (frame.values ?? []) as Wire[]) {
-          if (item.kind === "snapshot" && whole) this.hub.cacheProjection(threadId, vmId, item.projection);
-          else if (item.kind === "event" && call.client.access?.level !== "view") this.hub.refreshProjectionSoon(vmId, threadId);
-          const sequence = item.kind === "snapshot" ? item.snapshotSequence : item.kind === "event" ? item.sequence : undefined;
-          if (typeof sequence !== "number") continue;
-          after = Math.max(after ?? sequence, sequence);
-          this.hub.sawLive(clientId, vmId, threadId, sequence);
+        let outgoingFrame: Wire = frame;
+        if (frame._tag === "Chunk" && Array.isArray(frame.values)) {
+          let changed = false;
+          const values = (frame.values as Wire[]).flatMap((item) => {
+            const sequence = item.kind === "snapshot" ? item.snapshotSequence : item.kind === "event" ? item.sequence : undefined;
+            if (item.kind === "snapshot" && typeof sequence === "number" && overlaySequence !== undefined && sequence < overlaySequence) {
+              changed = true;
+              return [];
+            }
+            if (typeof sequence === "number") {
+              after = Math.max(after ?? sequence, sequence);
+              this.hub.sawLive(clientId, vmId, threadId, sequence);
+            }
+            if (item.kind === "snapshot" && item.projection) {
+              // It has the card as it is now, so a copy still being read for that is not needed.
+              overlayGeneration++;
+              if (whole) this.hub.cacheProjection(threadId, vmId, item.projection);
+              lastRawProjection = item.projection as Projection;
+              if (typeof item.snapshotSequence === "number") lastSnapshotSequence = item.snapshotSequence;
+              const projected = this.hub.antigravity.overlayProjection(threadId, vmId, item.projection as Projection);
+              if (projected !== item.projection) {
+                changed = true;
+                return { ...item, projection: projected };
+              }
+            } else if (item.kind === "event" && call.client.access?.level !== "view") {
+              this.hub.refreshProjectionSoon(vmId, threadId);
+            }
+            return item;
+          });
+          if (!values.length) return;
+          if (changed) outgoingFrame = { ...frame, values };
         }
-        call.client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
+        call.client.send({ ...(this.hub.out(outgoingFrame, vmId) as Wire), requestId: call.id });
       });
     };
     const sleepingSnapshot = () => {
       const projection = this.hub.sleepingProjection(threadId, vmId);
       if (!projection) return false;
       after = undefined;
+      overlaySequence = undefined;
+      // The saved copy has the card as it is now, and can be newer than one still being read from the VM.
+      overlayGeneration++;
       this.hub.sawSaved(clientId, threadId);
       this.chunk(call, { kind: "snapshot", snapshotSequence: this.hub.shellSequence(vmId), projection: this.hub.out(projection, vmId) });
       return true;
     };
+    /** Sends the thread as the VM has it now, with the sign-in card added or gone. */
+    const sendOverlay = async () => {
+      const generation = ++overlayGeneration;
+      const path = `/api/orchestration/threads/${encodeURIComponent(threadId)}${call.payload.acceptBoundedSnapshot === true ? "/bounded" : ""}`;
+      for (let wait = overlayRetryMs.first; ; wait = Math.min(wait * 2, overlayRetryMs.longest)) {
+        const backend = this.hub.fleet.backend(vmId);
+        if (!backend) {
+          // Without a saved copy, the next connection sends the whole thread, with the card as it is then.
+          if (!sleepingSnapshot()) after = undefined;
+          return;
+        }
+        const fresh = await backend.json<{ projection?: Projection; snapshotSequence?: number }>(path).catch(() => undefined);
+        if (closed || !call.client.open() || generation !== overlayGeneration) return;
+        // Read over a connection that ended since.
+        if (this.hub.fleet.backend(vmId) !== backend) continue;
+        if (fresh?.projection) {
+          lastRawProjection = fresh.projection;
+          if (typeof fresh.snapshotSequence === "number") lastSnapshotSequence = fresh.snapshotSequence;
+        }
+        const sequence = lastSnapshotSequence ?? after ?? this.hub.shellSequence(vmId);
+        if (lastRawProjection && (after === undefined || sequence >= after)) {
+          const projection = this.hub.antigravity.overlayProjection(threadId, vmId, lastRawProjection);
+          overlaySequence = lastSnapshotSequence;
+          return this.chunk(call, { kind: "snapshot", snapshotSequence: sequence, projection: this.hub.out(projection, vmId) });
+        }
+        // The client already has a later event than this copy, which would take it back.
+        await sleep(wait);
+        if (closed || !call.client.open() || generation !== overlayGeneration) return;
+      }
+    };
     const onAwake = (id: string) => id === vmId && attach();
     const onWake = (id: string) => id === vmId && !this.hub.fleet.backend(vmId) && sleepingSnapshot();
+    const stopOverlay = this.hub.antigravity.onOverlay((id) => {
+      if (id !== threadId || closed || !call.client.open()) return;
+      void sendOverlay();
+    });
     this.hub.on("awake", onAwake);
     this.hub.on("wake", onWake);
     const cancel = () => {
       closed = true;
       end?.();
+      stopOverlay();
       this.hub.off("awake", onAwake);
       this.hub.off("wake", onWake);
     };
@@ -1838,6 +1914,7 @@ export class Rpc {
    * Any other project is its VM's own.
    */
   private async mutateProject(call: Call) {
+    call.payload = normalizeAntigravityPayload(call.payload);
     const { payload } = call;
     const project = this.hub.store.project(str(payload.projectId) ?? "");
     try {
@@ -1853,6 +1930,7 @@ export class Rpc {
 
   /** Routes a request to its VM, waking the VM only for requests that change something. */
   private async forward(call: Call) {
+    call.payload = normalizeAntigravityPayload(call.payload);
     const { tag, payload, client } = call;
     const scheduled = scheduleMutations.has(tag) || webhookLog.has(tag);
     if (
@@ -1952,8 +2030,8 @@ export class Rpc {
       }
       // The composer's @ file search: a message to this VM is likely next.
       if (tag === "projects.searchEntries" && client.access?.level !== "view") this.hub.prewake(vmId, "@ file search");
-      const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection(String(payload.threadId), vmId) : null;
-      if (cached) return this.reply(call, this.hub.out(cached, vmId));
+      const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection<Projection>(String(payload.threadId), vmId) : null;
+      if (cached) return this.reply(call, this.hub.out(this.hub.antigravity.overlayProjection(String(payload.threadId), vmId, cached), vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
       check();
       if (found) return this.reply(call, found);
@@ -1966,6 +2044,8 @@ export class Rpc {
     signal.addEventListener("abort", release, { once: true });
     let done = false;
     let stop: () => void;
+    /** The thread launched without its first message, whose launch this follows. */
+    let unsettled: string | undefined;
     try {
       progress(awake ? "Preparing the workspace" : "Starting the VM");
       check();
@@ -1977,6 +2057,7 @@ export class Rpc {
       if (refused) throw new Error(refused);
       progress("Preparing the workspace");
       let outgoing = routed.payload;
+      let first: { threadId: string; command: Wire; signInTo: string | undefined; kept: boolean } | undefined;
       if (mutating) {
         await this.hub.fetchBase(vmId, tag, payload);
         check();
@@ -1984,14 +2065,110 @@ export class Rpc {
         check();
         await this.hub.afterHeld(vmId, payload, signal);
         check();
+        if (tag === "orchestration.launchThread" && outgoing.initialMessage !== undefined) {
+          const agInstance = this.hub.antigravity.targetInstance(outgoing, vmId);
+          if (agInstance) {
+            const auth = await this.hub.antigravity.verifyVmAuth(vmId, backend, agInstance, signal);
+            check();
+            // Kept by an earlier try whose end nobody saw. T3 may have that launch, which this message would not join.
+            const kept = this.hub.firstMessages(vmId, str(outgoing.threadId) ?? "").length > 0;
+            if (holdsForSignIn(auth) || kept) {
+              const { initialMessage, ...withoutMessage } = outgoing;
+              const launchCommandId = str(payload.commandId) ?? crypto.randomUUID();
+              const msgCommandId = `${launchCommandId}${firstMessageSuffix}`;
+              const threadId = str(withoutMessage.threadId) ?? crypto.randomUUID();
+              withoutMessage.threadId = threadId;
+              const init = initialMessage as Wire;
+              const messageCommand: Wire = {
+                type: "message.dispatch",
+                commandId: msgCommandId,
+                threadId,
+                messageId: str(init.messageId) ?? crypto.randomUUID(),
+                text: typeof init.text === "string" ? init.text : "",
+                attachments: Array.isArray(init.attachments) ? init.attachments : [],
+                ...(init.context !== undefined ? { context: init.context } : {}),
+                modelSelection: outgoing.modelSelection,
+                createdBy: str(outgoing.createdBy) ?? "user",
+                creationSource: str(outgoing.creationSource) ?? "web",
+                dispatchMode: { type: "start_immediately" },
+              };
+              outgoing = withoutMessage;
+              first = { threadId, command: messageCommand, signInTo: holdsForSignIn(auth) ? agInstance : undefined, kept };
+            }
+          } else {
+            // Launched again with another agent, which gets the message now.
+            this.hub.dropFirstMessage(vmId, str(outgoing.threadId) ?? "");
+          }
+        } else if (tag === "orchestration.dispatchCommand" && outgoing.type === "message.dispatch") {
+          const threadId = str(outgoing.threadId);
+          // Held before the VM is asked anything, as the thread's model can change and later messages can come meanwhile.
+          // The replay asks, then sends it or shows the sign-in card. Later messages queue behind it.
+          if (threadId && (this.hub.waitsBehindHeld(vmId, threadId) || this.hub.antigravity.mustHold(outgoing, vmId, backend))) {
+            routed.claim?.();
+            detach();
+            const sequence = this.hub.holdCommand(outgoing, "antigravity", true);
+            void this.hub.replayHeld(vmId);
+            release();
+            return this.reply(call, { sequence });
+          }
+        }
       }
       routed.claim?.();
+      // Persist the held initial message and pending card BEFORE dispatching the stripped launchThread so a
+      // client disconnect or bridge restart mid-launch never loses the first prompt. Dropped below if launch fails or already ran.
+      if (first) {
+        this.hub.holdFirstMessage(first.command, vmId);
+        if (first.signInTo) this.hub.antigravity.ensurePendingThread(first.threadId, vmId, first.signInTo, str(first.command.commandId));
+      }
       detach();
       const started = performance.now();
-      stop = backend.request(tag, outgoing, (frame) => {
+      const onFrame = (frame: Frame) => {
+        if (frame._tag === "Exit" && first) {
+          const exit = frame.exit as Wire | undefined;
+          const value = (exit?._tag === "Success" ? (exit.value ?? {}) : {}) as Wire;
+          const proj = value.projection as Wire | undefined;
+          const alreadyAccepted =
+            value.resumed === true &&
+            ((Array.isArray(proj?.runs) && proj.runs.length > 0) ||
+              (Array.isArray(proj?.messages) && proj.messages.length > 0) ||
+              (Array.isArray(proj?.turnItems) && proj.turnItems.length > 0));
+          if (exit?._tag !== "Success" && !backend.open) {
+            // The connection dropped, which is not T3's answer: it may well have started the thread.
+            this.hub.settleFirstLaunch(vmId, first.threadId, false);
+          } else if (exit?._tag !== "Success" || alreadyAccepted) {
+            // Launch failed, or a prior launch attempt had already accepted the first turn before auth expired.
+            this.hub.dropFirstMessage(vmId, first.threadId);
+          } else {
+            const threadId = str(value.threadId) ?? first.threadId;
+            if (threadId !== first.threadId) {
+              this.hub.dropFirstMessage(vmId, first.threadId);
+              this.hub.holdFirstMessage({ ...first.command, threadId }, vmId);
+              if (first.signInTo) this.hub.antigravity.ensurePendingThread(threadId, vmId, first.signInTo, str(first.command.commandId));
+            }
+            this.hub.settleFirstLaunch(vmId, threadId, true);
+          }
+        }
         if (done) return;
         const allowed = canRead();
-        if (allowed) client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
+        let outgoingFrame: Frame = frame;
+        if (frame._tag === "Exit") {
+          const exit = frame.exit as Wire | undefined;
+          if (exit?._tag === "Success" && first) {
+            const value = (exit.value ?? {}) as Wire;
+            const threadId = str(value.threadId) ?? first.threadId;
+            if (value.projection) {
+              const overlaid = this.hub.antigravity.overlayProjection(threadId, vmId, value.projection as Projection);
+              outgoingFrame = { ...frame, exit: { ...exit, value: { ...value, projection: overlaid } } };
+            }
+          } else if (exit?._tag === "Success" && tag === "orchestration.getThreadProjection" && exit.value) {
+            const threadId = str(payload.threadId);
+            if (threadId) {
+              const overlaid = this.hub.antigravity.overlayProjection(threadId, vmId, exit.value as Projection);
+              if (overlaid !== exit.value) outgoingFrame = { ...frame, exit: { ...exit, value: overlaid } };
+            }
+          }
+        }
+        if (allowed) client.send({ ...(this.hub.out(outgoingFrame, vmId) as Wire), requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
         release();
@@ -2002,7 +2179,16 @@ export class Rpc {
         if (preview) this.hub.assets.keepPreview(vmId, preview.key, ok ? (exit.value as Wire) : undefined);
         this.traffic.record({ kind: "rpc", operation: tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
         if (launching) this.hub.reportSetup(launching, ok ? "Workspace handed to T3" : "T3 could not start the thread.", ok ? "done" : "failed");
-      });
+      };
+      try {
+        stop = backend.request(tag, outgoing, onFrame);
+      } catch (error) {
+        // Nothing was sent, so only an earlier try can have started the thread.
+        if (first?.kept) this.hub.settleFirstLaunch(vmId, first.threadId, false);
+        else if (first) this.hub.dropFirstMessage(vmId, first.threadId);
+        throw error;
+      }
+      unsettled = first?.threadId;
     } catch (error) {
       if (!signal.aborted) release();
       throw error;
@@ -2016,6 +2202,7 @@ export class Rpc {
         release();
         // Interrupting the RPC after handoff does not confirm that T3 cancelled the worktree.
         stop();
+        if (unsettled) this.hub.settleFirstLaunch(vmId, unsettled, false);
         if (launching) this.hub.reportSetup(launching, "Workspace handed to T3", "done");
       });
       // A subscription opened during placement can now attach to the owning VM.

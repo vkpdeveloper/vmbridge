@@ -512,6 +512,9 @@ export class FleetLinks {
     try {
       await this.wake(call, vmId, "Nothing was sent.");
       await this.hub.afterHeld(vmId, { threadId: args.threadId }, call.signal);
+      if (this.hub.waitsBehindHeld(vmId, String(args.threadId))) {
+        throw new Refusal("An earlier message in that thread is still waiting to be sent, usually for the user to sign in there. Nothing was sent.", "orchestration_error");
+      }
       return await this.forward(call, vmId, "t3_thread_send", args);
     } finally {
       release();
