@@ -265,7 +265,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | Method | Status | Notes |
 | --- | --- | --- |
 | `issues.list` | Partial | Merged from the awake primary VMs. Projects on sleeping VMs are listed as errors. |
-| `issues.summaries` | Partial | Awake only. |
+| `issues.summaries` | Partial | Read by the project's VM while it is awake, or by another awake VM with a project on the same host. Wakes none, and fails when none can read it. |
 | `issues.detail` | Partial | Awake only, as T3 reads it for every linked issue its sidebar shows. A refresh someone asks for wakes. |
 | `issues.comments` | Compatible | Wakes. |
 | `issues.templates` | Compatible | Wakes. |
