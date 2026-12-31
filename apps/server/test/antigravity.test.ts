@@ -1324,6 +1324,35 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
       h.close();
     });
 
+    test("after a reconnect, a failed read does not bring back the old connection's copy or hide the VM's own", async () => {
+      const h = oneVm(signedOut);
+      h.store.setThreadVm("t-ag", "vm1");
+      h.hub.antigravity.ensurePendingThread("t-ag", "vm1", "antigravity");
+      const { id, promise } = h.device.send("orchestration.subscribeThread", { threadId: "t-ag" });
+      await promise;
+      await Bun.sleep(5);
+      const titles = () => h.device.chunksOf(id).filter((item) => item.kind === "snapshot").map((item) => (item.projection as Projection).thread!.title);
+      const seen = titles().length;
+      const titled = (title: string) => ({ ...baseProjection("t-ag"), thread: { id: "t-ag", title } });
+      h.store.saveProjection("t-ag", "vm1", "2026-12-31T00:01:00.000Z", null, titled("Saved"));
+      h.backends.vm1 = undefined;
+      h.hub.emit("wake", "vm1");
+
+      let native: (frame: Frame) => void = () => {};
+      const back = fakeVm({ providers: [signedOut] });
+      Object.assign(back.backend, {
+        json: async () => Promise.reject(new Error("timed out")),
+        request: (_tag: string, _payload: Wire, handler: (frame: Frame) => void) => ((native = handler), () => {}),
+      });
+      h.backends.vm1 = back.backend;
+      h.hub.emit("awake", "vm1");
+      h.hub.antigravity.clearPendingForThread("t-ag");
+      await Bun.sleep(5);
+      native({ _tag: "Chunk", requestId: "sub", values: [{ kind: "snapshot", snapshotSequence: 3, projection: titled("New") }] });
+      expect(titles().slice(seen)).toEqual(["Saved", "New"]);
+      h.close();
+    });
+
     test("a sign-in that fails as it starts gives no link", async () => {
       const state = { instanceId: "antigravity", phase: "waiting", flowId: "flow-1", authorizationUrl: "https://accounts.google.com/o/oauth2/auth?state=s1", expiresAt: null, message: null };
       const h = oneVm(signedOut, (tag) => {

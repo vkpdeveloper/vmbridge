@@ -1031,6 +1031,9 @@ export class Rpc {
       const backend = this.hub.fleet.backend(vmId);
       if (!backend || closed) return;
       end?.();
+      // Copies from an earlier connection say nothing about this one, whose sequence can even start over.
+      lastRawProjection = undefined;
+      lastSnapshotSequence = undefined;
       overlaySequence = undefined;
       // The client's own forms but for those VM Bridge cannot rewrite paths in: compact IDs, turn items and bodies.
       const input: Wire = { ...call.payload, acceptCompactIds: false, acceptCompactTurnItems: false, acceptDedupedBodies: false };
