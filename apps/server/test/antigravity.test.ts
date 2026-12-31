@@ -80,6 +80,8 @@ interface FakeVmControls {
   emitAuth: (state: Wire) => void;
   /** Sends an item on every open thread stream. */
   emitThread: (item: Wire) => void;
+  /** Reports the setup of the launched thread's worktree. Before the first, T3 says it follows none. */
+  emitSetup: (setup: Wire) => void;
   /** Drops the socket: open requests end with a failure that is not T3's answer. */
   disconnect: () => void;
   setLastAuthSnapshot: (state: Wire | null) => void;
@@ -98,10 +100,13 @@ function fakeVm(options: {
   initialAuthSnapshot?: Wire | null;
   onRequest?: (tag: string, payload: Wire, controls: FakeVmControls) => unknown;
   projection?: (threadId: string) => Projection;
+  /** Whether it reports worktree setups, for `emitSetup`. */
+  reportsSetup?: boolean;
 }): FakeVmControls {
   const requests: { tag: string; payload: Wire }[] = [];
   const authListeners = new Set<(frame: Frame) => void>();
   const threadListeners = new Set<(frame: Frame) => void>();
+  const setupListeners = new Set<(frame: Frame) => void>();
   const openRequests = new Set<(frame: Frame) => void>();
   let open = true;
   const failure = (defect: string): Frame => ({ _tag: "Exit", requestId: "req", exit: { _tag: "Failure", cause: [{ _tag: "Die", defect }] } });
@@ -118,6 +123,9 @@ function fakeVm(options: {
     },
     emitThread: (item) => {
       for (const listener of [...threadListeners]) listener({ _tag: "Chunk", requestId: "sub", values: [item] });
+    },
+    emitSetup: (setup) => {
+      for (const listener of [...setupListeners]) listener({ _tag: "Chunk", requestId: "sub", values: [setup] });
     },
     disconnect: () => {
       open = false;
@@ -176,6 +184,11 @@ function fakeVm(options: {
           });
         }
         return () => authListeners.delete(handler);
+      }
+      if (tag === "subscribeWorktreeSetup" && options.reportsSetup) {
+        setupListeners.add(handler);
+        queueMicrotask(() => handler({ _tag: "Chunk", requestId: "sub", values: [null] }));
+        return () => setupListeners.delete(handler);
       }
       if (tag === "orchestration.subscribeThread") {
         const threadId = String(payload.threadId);
@@ -1011,10 +1024,11 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
     const onCodex = { instanceId: "codex", model: "gpt-6.3-astra" };
 
     /** One VM that is up, with the commands T3 got. `answer` answers what the test is about. */
-    function oneVm(reported: ProviderEntry, answer: (tag: string, payload: Wire) => unknown = () => undefined) {
+    function oneVm(reported: ProviderEntry, answer: (tag: string, payload: Wire) => unknown = () => undefined, reportsSetup = false) {
       const sent: string[] = [];
       const vm = fakeVm({
         providers: [reported],
+        reportsSetup,
         onRequest: (tag, payload) => {
           if (tag === "orchestration.dispatchCommand") sent.push(String(payload.commandId));
           return answer(tag, payload);
@@ -1030,8 +1044,8 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
     }
 
     /** `oneVm` with a repository, so threads can be launched on it. */
-    function launching(answer: (tag: string, payload: Wire) => unknown, reported = signedOut) {
-      const h = oneVm(reported, answer);
+    function launching(answer: (tag: string, payload: Wire) => unknown, reported = signedOut, reportsSetup = false) {
+      const h = oneVm(reported, answer, reportsSetup);
       h.store.insertProject({ id: "p1", url: "https://github.com/acme/repo.git", title: "Repo", branch: "main", createdAt: 1 });
       h.store.addProjectVm("p1", "vm1");
       h.store.setCheckout("p1", "vm1", "/workspace/repo");
@@ -1181,6 +1195,31 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
       h.close();
     });
 
+    test("the first message waits for the setup script, however it ends, and later ones wait behind it", async () => {
+      const setup = (phase: string, agent: string) => ({ threadId: "t-new", phase, stages: [{ id: "setup-script", status: "running" }, { id: "agent", status: agent }] });
+      const ways: { setups: Wire[]; waitMs: number }[] = [
+        // A script that goes on in the background.
+        { setups: [setup("running", "done")], waitMs: 20 },
+        { setups: [setup("done", "done")], waitMs: 20 },
+        { setups: [setup("failed", "failed")], waitMs: 1_100 },
+        // T3 follows no setup, as for a thread in the checkout itself.
+        { setups: [], waitMs: 2_100 },
+      ];
+      await Promise.all(ways.map(async ({ setups, waitMs }) => {
+        const h = launching(() => undefined, signedOut, true);
+        expect((await h.launch())._tag).toBe("Success");
+        if (setups.length) h.vm.emitSetup(setup("running", "pending"));
+        h.hub.mergeVmProviders("vm1", [signedIn]);
+        await h.device.call("orchestration.dispatchCommand", validMessage({ commandId: "second", threadId: "t-new", modelSelection: onAntigravity }));
+        await Bun.sleep(20);
+        expect(h.sent).toEqual([]);
+        for (const report of setups) h.vm.emitSetup(report);
+        await Bun.sleep(waitMs);
+        expect(h.sent).toEqual(["launch-1:initial-message", "second"]);
+        h.close();
+      }));
+    });
+
     test("a launch T3 refuses drops its first message", async () => {
       const h = launching((tag) => {
         if (tag === "orchestration.launchThread") throw new Error("No such branch.");
@@ -1260,6 +1299,28 @@ describe("Per-VM Google Antigravity sign-in (hybrid design)", () => {
       expect(cards()).toEqual([1, 0]);
       h.vm.emitThread({ kind: "snapshot", snapshotSequence: 7, projection: baseProjection("t-ag") });
       expect(cards()).toEqual([1, 0, 0]);
+      h.close();
+    });
+
+    test("a copy read before the VM went away does not replace the saved one", async () => {
+      const h = oneVm(signedOut);
+      h.store.setThreadVm("t-ag", "vm1");
+      h.hub.antigravity.ensurePendingThread("t-ag", "vm1", "antigravity");
+      const { id, promise } = h.device.send("orchestration.subscribeThread", { threadId: "t-ag" });
+      await promise;
+      await Bun.sleep(5);
+      const titles = () => h.device.chunksOf(id).filter((item) => item.kind === "snapshot").map((item) => (item.projection as Projection).thread!.title);
+      const seen = titles().length;
+
+      const old = Promise.withResolvers<Wire>();
+      Object.assign(h.vm.backend, { json: () => old.promise });
+      h.hub.antigravity.clearPendingForThread("t-ag");
+      h.store.saveProjection("t-ag", "vm1", "2026-12-31T00:01:00.000Z", null, { ...baseProjection("t-ag"), thread: { id: "t-ag", title: "Saved" } });
+      h.backends.vm1 = undefined;
+      h.hub.emit("wake", "vm1");
+      old.resolve({ projection: { ...baseProjection("t-ag"), thread: { id: "t-ag", title: "Old" } }, snapshotSequence: 9 });
+      await Bun.sleep(10);
+      expect(titles().slice(seen)).toEqual(["Saved"]);
       h.close();
     });
 

@@ -140,6 +140,11 @@ const moveReasons = {
 /** Saving the threads a VM changed while VM Bridge was not looking, once it connects, runs in the background. */
 const connectSaveMs = 5 * 60_000;
 
+/** T3 reports a new thread's setup a moment after its launch, and none for a thread that needs no worktree. */
+const setupReportMs = 2_000;
+/** T3 reports a failed setup just before it cleans up, and refuses messages until it has. */
+const setupCleanupMs = 1_000;
+
 /** A stored attachment's ID (T3's `ATTACHMENT_ID_PATTERN`): its thread's segment, a UUID, and maybe an extension. */
 const attachmentSegment = /^([a-z0-9_]+(?:-[a-z0-9_]+)*)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-[a-z0-9]{1,10})?$/i;
 
@@ -195,10 +200,11 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Held messages whose VM is being asked whether it is signed in to Antigravity. */
   private readonly authChecks = new Set<string>();
   /**
-   * Launches sent without their first message, by thread (see `holdFirstMessage`). A thread in neither state has a
-   * launch nobody saw the end of, as after a dropped connection or a restart: only its VM's list then says it exists.
+   * Launches sent without their first message, by thread (see `holdFirstMessage`), and whether T3 is ready for it. A
+   * thread that is not here has a launch nobody saw the end of, as after a dropped connection or a restart: only its
+   * VM's list then says it exists.
    */
-  private readonly firstLaunches = new Map<string, "running" | "done">();
+  private readonly firstLaunches = new Map<string, { ready: boolean }>();
   /** Moves of threads to another VM in progress (see `startMove`). */
   private readonly moves = new Set<{ threadId: string }>();
   private readonly configs: Map<string, ServerConfig>;
@@ -744,6 +750,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const commandId = str(normalized.commandId) ?? crypto.randomUUID();
     if (normalized.type === "thread.delete" && threadId) {
       this.antigravity.clearPendingForThread(threadId);
+      this.firstLaunches.delete(threadId);
       for (const existing of this.store.heldCommands(vm.id)) {
         if (existing.payload.type === "message.dispatch" && str(existing.payload.threadId) === threadId) {
           this.store.dropHeldCommand(existing.id);
@@ -824,7 +831,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const threadId = String(command.threadId);
     for (const held of this.firstMessages(vmId, threadId)) if (held.id !== command.commandId) this.store.dropHeldCommand(held.id);
     this.store.setThreadVm(threadId, vmId);
-    this.firstLaunches.set(threadId, "running");
+    this.firstLaunches.set(threadId, { ready: false });
     this.holdCommand(command, "antigravity", true);
   }
 
@@ -835,7 +842,20 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** The launch of a thread whose first message is held ended: T3 `started` it, or nobody can tell. */
   settleFirstLaunch(vmId: string, threadId: string, started: boolean) {
-    if (started) this.firstLaunches.set(threadId, "done");
+    this.firstLaunches.delete(threadId);
+    const backend = this.fleet.backend(vmId);
+    if (started && backend) void this.followSetup(vmId, backend, threadId);
+    else void this.replayHeld(vmId);
+  }
+
+  /** Sends a new thread's first message once T3 has set up its worktree (see `setupEnded`). */
+  private async followSetup(vmId: string, backend: Backend, threadId: string) {
+    const launch = { ready: false };
+    this.firstLaunches.set(threadId, launch);
+    await setupEnded(backend, threadId);
+    // Launched again meanwhile, or deleted.
+    if (this.firstLaunches.get(threadId) !== launch) return;
+    if (this.fleet.backend(vmId) === backend) launch.ready = true;
     else this.firstLaunches.delete(threadId);
     void this.replayHeld(vmId);
   }
@@ -847,11 +867,11 @@ export class Hub extends EventEmitter<HubEvents> {
     this.antigravity.clearPendingForThread(threadId);
   }
 
-  private awaitsLaunch(vmId: string, threadId: string) {
+  private awaitsLaunch(vmId: string, backend: Backend, threadId: string) {
     const launch = this.firstLaunches.get(threadId);
-    if (launch) return launch === "running";
     const reported = this.reported.get(vmId);
-    return !reported || !threadsOf(reported).some((row) => row.id === threadId);
+    if (!launch && reported && threadsOf(reported).some((row) => row.id === threadId)) void this.followSetup(vmId, backend, threadId);
+    return !launch?.ready;
   }
 
   /** Until the returned function is called, no message is held for the thread, as it would stay behind on the old VM. */
@@ -919,7 +939,7 @@ export class Hub extends EventEmitter<HubEvents> {
       const isMessage = held.payload.type === "message.dispatch";
       const isFirst = held.id.endsWith(firstMessageSuffix);
       if (isMessage && threadId) {
-        if (isFirst && this.awaitsLaunch(vmId, threadId)) {
+        if (isFirst && this.awaitsLaunch(vmId, backend, threadId)) {
           skipped.add(threadId);
           continue;
         }
@@ -3286,6 +3306,43 @@ function roughly(ms: number) {
 }
 
 /** The values of a stream chunk; nothing for other frames. */
+/**
+ * Resolves once T3 takes messages for a new thread whose worktree it sets up. It refuses them while the setup script
+ * runs, and remembers that: the same message sent again is refused too.
+ */
+function setupEnded(backend: Backend, threadId: string) {
+  return new Promise<void>((resolve) => {
+    let stop = () => {};
+    const end = (afterMs = 0) => {
+      clearTimeout(unreported);
+      stop();
+      setTimeout(resolve, afterMs);
+    };
+    const unreported = setTimeout(end, setupReportMs);
+    let reported = false;
+    try {
+      stop = backend.request("subscribeWorktreeSetup", { threadId }, (frame) => {
+        if (frame._tag === "Exit") return end();
+        // Null while T3 follows no setup of the thread.
+        for (const setup of chunks(frame) as (Wire | null)[]) {
+          if (!setup) {
+            if (reported) end();
+            continue;
+          }
+          reported = true;
+          clearTimeout(unreported);
+          // Its last step starts the agent, once messages are let in. A script in the background can still run then.
+          const agent = (setup.stages as Wire[] | undefined)?.find((stage) => stage.id === "agent");
+          if (setup.phase === "done" || agent?.status === "done") end();
+          else if (setup.phase !== "running") end(setupCleanupMs);
+        }
+      });
+    } catch {
+      end();
+    }
+  });
+}
+
 function chunks(frame: Frame): Wire[] {
   return frame._tag === "Chunk" && Array.isArray(frame.values) ? (frame.values as Wire[]) : [];
 }

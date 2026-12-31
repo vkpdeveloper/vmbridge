@@ -1081,6 +1081,8 @@ export class Rpc {
       if (!projection) return false;
       after = undefined;
       overlaySequence = undefined;
+      // The saved copy has the card as it is now, and can be newer than one still being read from the VM.
+      overlayGeneration++;
       this.hub.sawSaved(clientId, threadId);
       this.chunk(call, { kind: "snapshot", snapshotSequence: this.hub.shellSequence(vmId), projection: this.hub.out(projection, vmId) });
       return true;
@@ -1091,9 +1093,15 @@ export class Rpc {
       const path = `/api/orchestration/threads/${encodeURIComponent(threadId)}${call.payload.acceptBoundedSnapshot === true ? "/bounded" : ""}`;
       for (let wait = overlayRetryMs.first; ; wait = Math.min(wait * 2, overlayRetryMs.longest)) {
         const backend = this.hub.fleet.backend(vmId);
-        if (!backend) return void sleepingSnapshot();
+        if (!backend) {
+          // Without a saved copy, the next connection sends the whole thread, with the card as it is then.
+          if (!sleepingSnapshot()) after = undefined;
+          return;
+        }
         const fresh = await backend.json<{ projection?: Projection; snapshotSequence?: number }>(path).catch(() => undefined);
         if (closed || !call.client.open() || generation !== overlayGeneration) return;
+        // Read over a connection that ended since.
+        if (this.hub.fleet.backend(vmId) !== backend) continue;
         if (fresh?.projection) {
           lastRawProjection = fresh.projection;
           if (typeof fresh.snapshotSequence === "number") lastSnapshotSequence = fresh.snapshotSequence;
