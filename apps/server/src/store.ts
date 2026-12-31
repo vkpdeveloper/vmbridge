@@ -1149,9 +1149,9 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       .map((row) => ({ ...row, payload: JSON.parse(this.encryption.open(row.payload, `refused:${row.id}`)) as Record<string, unknown> }));
   }
 
-  /** Forgets the messages to a thread refused up to a time. Returns whether there were any. */
-  dropRefusedMessages(threadId: string, until: number) {
-    return this.db.run("DELETE FROM refused_messages WHERE thread_id = ? AND refused_at <= ?", threadId, until) > 0;
+  /** Forgets the messages to a thread that were refused, or only those refused before a time. Returns whether there were any. */
+  dropRefusedMessages(threadId: string, before = Number.MAX_SAFE_INTEGER) {
+    return this.db.run("DELETE FROM refused_messages WHERE thread_id = ? AND refused_at < ?", threadId, before) > 0;
   }
 
   /** Raises a VM's highest readings of the day. Writes only when this one is higher, which is soon rare. */

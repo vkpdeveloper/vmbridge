@@ -761,7 +761,7 @@ export class Hub extends EventEmitter<HubEvents> {
           this.store.dropHeldCommand(existing.id);
         }
       }
-      if (this.store.dropRefusedMessages(threadId, Date.now())) this.overlayChanged(threadId);
+      if (this.store.dropRefusedMessages(threadId)) this.overlayChanged(threadId);
     }
     if (normalized.type === "message.dispatch" && !native) this.attachments.checkQueuedUploads(normalized, vm.id);
     const agInstance = normalized.type === "message.dispatch" ? this.antigravity.targetInstance(normalized, vm.id) : null;
@@ -1048,7 +1048,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * A thread's VM accepted a message the user sent at `sentAt`, so the refused ones they could see by then are dealt
-   * with. One refused later stays, as the user has not seen it yet.
+   * with. One refused later, or in the same millisecond, stays, as the user had not seen it yet.
    */
   messageAccepted(threadId: string, sentAt: number) {
     if (this.store.dropRefusedMessages(threadId, sentAt)) this.overlayChanged(threadId);

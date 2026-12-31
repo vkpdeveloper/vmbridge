@@ -410,15 +410,17 @@ describe("opening, renaming, pickers and deleting", () => {
 
     test("goes once the VM accepts a message sent after it, not one that already waited behind it", async () => {
       const context = setup();
+      // All within one millisecond, which says nothing about which came first.
+      setSystemTime(new Date());
       await context.dispatch(send("m1", "Fix the login page"));
       await context.dispatch(send("m2", "And the footer"));
       const { dispatched, forwarded } = await connect(context);
       const shown = await context.open();
-      await Bun.sleep(5);
       dispatched[0]!.reject(new T3Rejected("orchestration.dispatchCommand", "vm1", "The model is not available."));
       while (dispatched.length < 2) await Bun.sleep(0);
       dispatched[1]!.answer(11);
       await Bun.sleep(5);
+      setSystemTime();
       expect(shown()).toMatchObject(notSent);
 
       await context.dispatch(send("m3", "Fix the login page"));
