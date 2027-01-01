@@ -184,6 +184,8 @@ describe("requests on a socket", () => {
       ["server.updateSettings", { patch: {} }, ["full"]],
       ["server.runStorageCleanup", {}, ["full"]],
       ["server.getProcessDiagnostics", {}, ["full"]],
+      ["server.getUsageSummary", { sinceDay: "2026-12-01", untilDay: "2026-12-07", timeZone: "UTC" }, ["full"]],
+      ["server.refreshUsageRates", {}, ["full"]],
       ["server.signalProcess", { pid: 1, startTimeMs: 1, signal: "SIGKILL" }, ["full"]],
       ["server.getStorageCleanupReport", {}, ["full"]],
       ["server.upsertKeybinding", { key: "x", command: "y" }, ["full"]],
