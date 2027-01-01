@@ -16,7 +16,7 @@ import type { Clones } from "./clones.ts";
 import { DeviceFence, isLimited, NotAllowed, refusedProject } from "./device-access.ts";
 import { Diagnostics } from "./diagnostics.ts";
 import type { FileTrees } from "./files.ts";
-import { threadStamp } from "./saved.ts";
+import { onlyFields, threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
 import { shellChanges } from "./shell-changes.ts";
 import { SleepingPullRequests, type PullRequestList } from "./sleeping-pull-requests.ts";
@@ -478,6 +478,7 @@ export class Rpc {
       ...mcp.handlers(),
       ...new AgentTools(hub, traffic).handlers(),
       ...workflowHandlers(hub),
+      "server.getWrappedHistory": (call) => hub.wrapped.answer(call),
       ...new Diagnostics(hub, (clientId) => this.visitedThreads.get(clientId)).handlers(),
       ...tokenUsageHandlers(hub),
     };
@@ -2102,7 +2103,7 @@ export class Rpc {
       // The composer's @ file search: a message to this VM is likely next.
       if (tag === "projects.searchEntries" && client.access?.level !== "view") this.hub.prewake(vmId, "@ file search");
       const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection<Projection>(String(payload.threadId), vmId) : null;
-      if (cached) return this.reply(call, this.hub.out(this.hub.overlayProjection(String(payload.threadId), vmId, cached), vmId));
+      if (cached) return this.reply(call, this.hub.out(onlyFields(this.hub.overlayProjection(String(payload.threadId), vmId, cached), payload.fields), vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
       check();
       if (found) return this.reply(call, found);

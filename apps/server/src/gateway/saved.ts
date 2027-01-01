@@ -9,6 +9,13 @@ export function threadStamp(row: Row): string {
   return JSON.stringify([row.updatedAt, row.itemCount, row.visibleItemCount, row.latestRunId, row.status, row.title, row.archivedAt]);
 }
 
+/** A saved thread with only the lists in `fields`, as T3's `getThreadProjection` answers. T3 never gives `visibleTurnItems` with them. */
+export function onlyFields(projection: Projection, fields: unknown): Projection {
+  if (!Array.isArray(fields)) return projection;
+  const isAsked = (key: string) => key !== "visibleTurnItems" && fields.includes(key);
+  return Object.fromEntries(Object.entries(projection).map(([key, value]) => [key, Array.isArray(value) && !isAsked(key) ? [] : value]));
+}
+
 /** The thread's latest item ordinal, as T3's `computeLatestLocalTurnOrdinal` reports it with a snapshot. */
 export function latestOrdinal(projection: Projection): number | null {
   const ordinals = (projection.turnItems ?? []).map((item) => item.ordinal ?? 0);
