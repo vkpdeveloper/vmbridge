@@ -17,13 +17,26 @@ const initialize = {
 };
 const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
 const invalid = () => new Response(null, { status: 400 });
-const missing = () => new Response(null, { status: 404 });
+/** T3 takes a 404 to mean its session was lost: it starts another, asks again and then marks the whole link as failing. Refuse a call with `refusal`. */
+const lostSession = () => new Response(null, { status: 404 });
 const unknownThread = () => Response.json({ error: "thread_not_found" }, { status: 404 });
 export const message = (data: Wire) => Response.json({ jsonrpc: "2.0", ...data });
 export const toolResult = (value: Wire): Wire & { structuredContent: Wire } => ({
   content: [{ type: "text", text: JSON.stringify(value) }],
   structuredContent: value,
 });
+
+const refusal = (id: unknown, reason: string, code = "invalid_request") =>
+  message({ id, result: { isError: true, content: [{ type: "text", text: JSON.stringify({ _tag: "OrchestratorMcpFailure", code, message: reason }) }] } });
+
+/** For a call `route` finds no VM for. It does not say whether what the call names exists on a VM the link does not cover. */
+const unrouted = (id: unknown, name: string, args: Wire) =>
+  refusal(id, args.threadId !== undefined || args.projectId !== undefined || args.runId !== undefined
+    ? "That thread, project or run was not found through this link. t3_project_list and t3_thread_list with this environmentId show what it reaches."
+    : `VM Bridge cannot run ${name} through this link without a threadId or projectId.`);
+
+/** The most of the user's writing instructions T3's `t3_environment_read` gives, in code points. */
+const shownInstructions = 4000;
 
 function matchesSender(pin: Pin, headers: Headers) {
   if (!pin.senderThreadId) return true;
@@ -99,7 +112,7 @@ export class PeerMcp {
       response.headers.set("mcp-session-id", sessionId);
       return response;
     }
-    if (request.headers.get("mcp-session-id") !== sessionId) return missing();
+    if (request.headers.get("mcp-session-id") !== sessionId) return lostSession();
     if (request.headers.get("mcp-protocol-version") !== protocol) return invalid();
     if (method === "notifications/initialized") return new Response(null, { status: 202 });
     const params = envelope.params as Wire;
@@ -111,6 +124,7 @@ export class PeerMcp {
       callNative(this.hub, target, () => this.bearer(grant, target), session.native, request.headers, tool, input, signal, { wake: !list, touch: true });
     const invoke = (target: Target, input: Wire) => call(target, name, input);
     if (list) return this.list(grant, id, name, args, invoke);
+    if (name === "t3_environment_read") return this.environment(id);
 
     const owner = "peer:" + grant.id;
     if (name === "t3_attachment_prepare_upload") {
@@ -121,11 +135,9 @@ export class PeerMcp {
 
     const target = this.route(grant, name, args, request.headers);
     if (target === "approval") {
-      const failure = { _tag: "OrchestratorMcpFailure", code: "invalid_request",
-        message: "This link does not cover the prepared VM. Call vmbridge_prepare_run again with the same runId for approval, then retry this launch." };
-      return message({ id, result: { isError: true, content: [{ type: "text", text: JSON.stringify(failure) }] } });
+      return refusal(id, "This link does not cover the prepared VM. Call vmbridge_prepare_run again with the same runId for approval, then retry this launch.");
     }
-    if (!target) return missing();
+    if (!target) return unrouted(id, name, args);
     if (name === "t3_thread_import" && args.bundle) {
       const bundle = args.bundle as Wire;
       const held = str(bundle.attachmentId);
@@ -142,7 +154,7 @@ export class PeerMcp {
         if (result.status !== 204) throw new Error();
         return attachment;
       });
-      if (!native) return missing();
+      if (!native) return refusal(id, "This bundle was not uploaded through this link, or it expired. Upload it again with t3_attachment_prepare_upload, then retry.");
       args.bundle = { ...bundle, attachmentId: native };
     }
     const result = await invoke(target, args);
@@ -150,12 +162,42 @@ export class PeerMcp {
     const value = result.result?.structuredContent;
     if (value && !result.result?.isError) {
       const thread = str(value.threadId);
-      if ((name === "t3_thread_launch" || name === "t3_thread_import") && thread && !this.hub.store.claimThread(thread, target.vmId)) return missing();
+      if ((name === "t3_thread_launch" || name === "t3_thread_import") && thread && !this.hub.store.claimThread(thread, target.vmId)) {
+        return refusal(id, "The VM answered with a thread that belongs to another VM.", "orchestration_error");
+      }
       if (thread && typeof value.runId === "string" && this.hub.store.threadVm(thread) === target.vmId) {
         this.hub.store.saveCommand("peer-run:" + hashToken(value.runId), target.vmId, "", thread);
       }
     }
     return message({ id, ...result });
+  }
+
+  /**
+   * What a client of VM Bridge sees as its identity and settings, in the shape T3 gives a linked caller of any access.
+   * No VM is asked, so none wakes. The machine's load is left out, which T3 allows: VM Bridge has many machines, so one
+   * VM's numbers would mislead an agent looking for the least loaded one.
+   */
+  private environment(id: unknown) {
+    const settings = this.hub.hasConfig() ? (this.hub.config().settings as Wire | undefined) : undefined;
+    if (!settings) return refusal(id, "VM Bridge is starting its first VM. Try again in a minute.", "orchestration_error");
+    const { environmentId, label, serverVersion, platform } = this.hub.descriptor();
+    const { environmentName, defaultThreadEnvMode, newWorktreesStartFromOrigin, enableProviderUpdateChecks } = settings;
+    const writing = settings.sourceControlWritingStyle as Wire;
+    const instructions = [...(str(writing.customInstructions) ?? "")];
+    const preferences = {
+      environmentName,
+      defaultThreadEnvMode,
+      newWorktreesStartFromOrigin,
+      enableProviderUpdateChecks,
+      backgroundActivity: { profile: (settings.backgroundActivity as Wire).profile },
+      sourceControlWritingStyle: {
+        mode: writing.mode,
+        followChangeRequestTemplates: writing.followChangeRequestTemplates,
+        customInstructions: instructions.slice(0, shownInstructions).join(""),
+        truncated: instructions.length > shownInstructions,
+      },
+    };
+    return message({ id, result: toolResult({ environmentId, label, serverVersion, platform, preferences }) });
   }
 
   private route(grant: Grant, name: string, args: Wire, headers: Headers) {
@@ -254,7 +296,7 @@ export class PeerMcp {
     if (!Number.isSafeInteger(cursor) || cursor < 0 || !Number.isSafeInteger(limit) || limit <= 0 || limit > 100) return invalid();
     const rows = new Map<string, Wire>();
     const projectId = projects || args.allProjects === true ? undefined : str(args.projectId);
-    if (!projects && !projectId && args.allProjects !== true) return invalid();
+    if (!projects && !projectId && args.allProjects !== true) return refusal(id, "Pass projectId, or allProjects: true. t3_project_list with this environmentId lists the projects.");
     const project = projectId ? this.hub.store.project(projectId) : undefined;
     let targets = grant.targets;
     if (project) {
@@ -263,7 +305,7 @@ export class PeerMcp {
       const owner = this.hub.routeOrNull({ projectId });
       targets = targets.filter((target) => target.vmId === owner);
     }
-    if (!targets.length) return missing();
+    if (!targets.length) return unrouted(id, name, args);
     let total = 0;
     let more = false;
     for (const target of targets) {
