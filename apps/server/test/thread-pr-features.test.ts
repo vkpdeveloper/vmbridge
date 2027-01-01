@@ -66,6 +66,7 @@ function setup({ awake = {}, asleep = {}, configs = {}, shells = {}, wake }: Opt
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => awake[id],
     connected: () => Object.keys(awake),
+    githubToken: async () => undefined,
     ensure: async (id: string) => {
       woken.push(id);
       await wake;

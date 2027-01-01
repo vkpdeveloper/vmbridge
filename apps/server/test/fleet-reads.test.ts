@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
@@ -19,9 +19,9 @@ const unmeasured = { get: () => null, lastDisk: () => null };
 
 /**
  * Three VMs: p1 on vm1, p2 on vm2, p3 on vm3, one thread each. p4 is on no VM yet. The test gives the fleet
- * whichever VMs are awake, and in `asleep` the backends sleeping ones wake to.
+ * whichever VMs are awake, in `asleep` the backends sleeping ones wake to, and in `github` VM Bridge's GitHub token.
  */
-function setup(backends: Record<string, Backend | undefined>, asleep: Record<string, Backend> = {}, shells: Record<string, Wire> = {}) {
+function setup(backends: Record<string, Backend | undefined>, asleep: Record<string, Backend> = {}, shells: Record<string, Wire> = {}, github?: string) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
   for (const [index, vmId] of ["vm1", "vm2", "vm3"].entries()) {
     const n = index + 1;
@@ -42,6 +42,7 @@ function setup(backends: Record<string, Backend | undefined>, asleep: Record<str
       return backends[id] ?? asleep[id];
     },
     lease: () => () => {},
+    githubToken: async () => github,
   }) as unknown as Fleet;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
   return { hub, fleet, woken, rpc: new Rpc(hub, {} as never, {} as never, traffic, () => false) };
@@ -81,6 +82,56 @@ function fakeVm(answer: (tag: string, payload: Wire) => unknown = (tag) => ({ fr
   } as unknown as Backend;
   return { backend, requests, push: (values: unknown[]) => streams.forEach((push) => push(values)) };
 }
+
+/** A pull request as GitHub's GraphQL API gives it. A higher number was updated later. */
+const pull = (number: number, more: Wire = {}) => ({
+  number,
+  title: `Change ${number}`,
+  url: `https://github.com/acme/app2/pull/${number}`,
+  state: "OPEN",
+  isDraft: false,
+  mergeable: "MERGEABLE",
+  reviewDecision: null,
+  createdAt: "2026-11-01T00:00:00Z",
+  updatedAt: new Date(Date.UTC(2026, 10, 1, 0, number)).toISOString(),
+  headRefName: `branch-${number}`,
+  baseRefName: "main",
+  author: { __typename: "User", login: "octo", name: "Octo", avatarUrl: "https://avatars.test/octo" },
+  labels: { nodes: [] },
+  reviewRequests: { nodes: [] },
+  latestOpinionatedReviews: { nodes: [] },
+  statusCheckRollup: null,
+  stack: null,
+  stackEntry: null,
+  ...more,
+});
+
+/** GitHub's GraphQL API with these repositories, read as `octo`, who may not read the field `denied`. It does not show any other. */
+function fakeGitHub(repositories: Record<string, ReturnType<typeof pull>[]>, denied?: string) {
+  const asked: { repository: string; states?: string[] }[] = [];
+  spyOn(globalThis, "fetch").mockImplementation((async (url: string, init: RequestInit) => {
+    expect(url).toBe("https://api.github.com/graphql");
+    expect(new Headers(init.headers).get("authorization")).toBe("Bearer token");
+    const { query, variables } = JSON.parse(String(init.body)) as { query: string; variables: { owner: string; name: string; states?: string[]; first: number; after: string | null } };
+    const repository = `${variables.owner}/${variables.name}`;
+    asked.push({ repository, ...(variables.states ? { states: variables.states } : {}) });
+    const pulls = repositories[repository];
+    if (!pulls) return Response.json({ data: { viewer: { login: "octo" }, repository: null }, errors: [{ type: "NOT_FOUND" }] });
+    if (!variables.states) {
+      const counts = [...query.matchAll(/(\w+): ?pullRequest\(number: ?(\d+)\)/g)].map(([, alias, number]) => [alias, pulls.some((entry) => entry.number === Number(number)) ? { additions: Number(number), deletions: 1 } : null]);
+      return Response.json({ data: { repository: Object.fromEntries(counts) } });
+    }
+    const found = pulls.filter((entry) => variables.states!.includes(entry.state)).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    // As GitHub's, a cursor is Base64 that names a row, with characters T3's cursors may not have.
+    const start = variables.after ? Number(atob(variables.after).slice(3)) : 0;
+    const edges = found.slice(start, start + variables.first).map((entry, index) => ({ cursor: btoa(`???${start + index + 1}`), node: denied ? { ...entry, [denied]: null } : entry }));
+    const errors = denied && edges.map((_, index) => ({ type: "FORBIDDEN", path: ["repository", "pullRequests", "edges", index, "node", denied], message: "Resource not accessible by integration" }));
+    const pageInfo = { hasNextPage: start + edges.length < found.length, endCursor: edges.at(-1)?.cursor ?? null };
+    return Response.json({ data: { viewer: { login: "octo" }, repository: { pullRequests: { pageInfo, edges } } }, ...(errors ? { errors } : {}) });
+  }) as unknown as typeof fetch);
+  return asked;
+}
+afterEach(() => mock.restore());
 
 const request = (id: number, tag: string, payload: Wire = {}) => ({ _tag: "Request" as const, id, tag, payload });
 const exitOf = (sent: Wire[], id: number) => sent.find((frame) => frame.requestId === id && frame._tag === "Exit")?.exit as Wire;
@@ -155,6 +206,197 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     expect(vm1.requests).toHaveLength(1);
     expect(vm2.requests.at(-1)?.payload).toEqual({ state: "open", limit: 5, projectIds: ["p2"] });
     expect(valueOf(sent, 2).errors).toEqual([]);
+    hub.close();
+  });
+
+  test("a sleeping VM's pull requests are read from GitHub as T3 lists them, without waking it", async () => {
+    const live = { projectId: "p1", number: 1, updatedAt: "2026-11-01T00:03:00.000Z" };
+    const provider = { host: "github.com", kind: "github", searchesOnHost: true, actions: ["merge"], projectCount: 1, configured: true, detail: null };
+    const vm1 = fakeVm(() => ({ viewers: { "github.com": "octo" }, providers: [provider], entries: [live], errors: [], truncated: false, nextCursors: {} }));
+    const asked = fakeGitHub({
+      "acme/app2": [
+        pull(2, { statusCheckRollup: { state: "PENDING" }, labels: { nodes: [{ name: "bug", color: "ff0000", description: null }] } }),
+        pull(4, { state: "MERGED", mergeable: "UNKNOWN" }),
+        pull(5, {
+          isDraft: true,
+          author: { __typename: "Bot", login: "robot", avatarUrl: "" },
+          reviewRequests: { nodes: [{ requestedReviewer: { __typename: "User", login: "Octo" } }] },
+          latestOpinionatedReviews: { nodes: [{ state: "APPROVED", isMinimized: false }] },
+          stack: { number: 9, size: 2, baseRefName: "main" },
+          stackEntry: { position: 1 },
+        }),
+      ],
+    });
+    const { hub, rpc, woken } = setup({ vm1: vm1.backend }, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "pullRequests.list", { state: "open", limit: 20 }));
+
+    const value = valueOf(sent, 1);
+    expect((value.entries as Wire[]).map((entry) => [entry.projectId, entry.number])).toEqual([["p2", 5], ["p1", 1], ["p2", 2]]);
+    expect((value.entries as Wire[])[2]).toEqual({
+      viewer: "octo", provider: "github", host: "github.com", projectId: "p2", projectTitle: "app2", repository: "acme/app2",
+      number: 2, title: "Change 2", url: "https://github.com/acme/app2/pull/2", author: { login: "octo", name: "Octo", avatarUrl: "https://avatars.test/octo" },
+      headBranch: "branch-2", baseBranch: "main", state: "open", isDraft: false, mergeability: "mergeable", additions: 0, deletions: 0,
+      createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:02:00.000Z", observedAt: expect.any(Number),
+      viewerReviewRequested: false, labels: [{ name: "bug", color: "ff0000", description: null }], checksState: "pending",
+    });
+    expect((value.entries as Wire[])[0]).toMatchObject({
+      author: { login: "robot", name: null, avatarUrl: null, isBot: true }, isDraft: true, viewerReviewRequested: true, reviewDecision: "approved",
+      stack: { number: 9, size: 2, base: "main", position: 1 },
+    });
+    expect(value).toMatchObject({ viewers: { "github.com": "octo" }, providers: [{ ...provider, projectCount: 3 }], truncated: false, nextCursors: {} });
+    // GitHub does not show VM Bridge app3, so its project stays as it was.
+    expect(value.errors).toEqual([
+      { projectId: "p3", projectTitle: "app3", message: "Its VM is asleep. Sending a message in one of its threads wakes it." },
+      { projectId: "p4", projectTitle: "app4", message: "This project is not on a VM yet." },
+    ]);
+    expect(asked.map(({ repository }) => repository)).toEqual(["acme/app2", "acme/app3"]);
+    expect(woken).toEqual([]);
+    hub.close();
+  });
+
+  test("a sleeping VM's list is filtered as asked, and a refresh shows what was merged since", async () => {
+    const pulls = [
+      pull(1),
+      pull(2, { author: null, labels: { nodes: [{ name: "Bug", color: null, description: null }] } }),
+      pull(3, { author: { __typename: "User", login: "mona", name: null, avatarUrl: "" }, reviewRequests: { nodes: [{ requestedReviewer: { __typename: "User", login: "octo" } }] } }),
+      pull(4, { isDraft: true, reviewDecision: "CHANGES_REQUESTED", statusCheckRollup: { state: "ERROR" } }),
+    ];
+    const asked = fakeGitHub({ "acme/app2": pulls });
+    const { hub, rpc } = setup({}, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    let id = 0;
+    const list = async (payload: Wire) => {
+      await rpc.handle(rpcClient, request(++id, "pullRequests.list", { state: "open", projectId: "p2", ...payload }));
+      return (valueOf(sent, id).entries as Wire[]).map((entry) => entry.number);
+    };
+    expect(await list({})).toEqual([4, 3, 2, 1]);
+    expect(await list({ involvement: "authored" })).toEqual([4, 1]);
+    expect(await list({ involvement: "reviewing" })).toEqual([3]);
+    expect(await list({ filters: { author: "@me", draft: "hide" } })).toEqual([1]);
+    expect(await list({ filters: { labels: [["bug", "ui"]] } })).toEqual([2]);
+    expect(await list({ filters: { excludedLabels: ["bug"], review: "none" } })).toEqual([3, 1]);
+    expect(await list({ filters: { review: "changes-requested", checks: "failing" } })).toEqual([4]);
+    expect(await list({ query: "CHANGE branch-2" })).toEqual([2]);
+    expect(await list({ host: "gitlab.com" })).toEqual([]);
+    // One read answers them all.
+    expect(asked).toEqual([{ repository: "acme/app2", states: ["OPEN"] }]);
+
+    pulls[3]!.state = "MERGED";
+    await rpc.handle(rpcClient, request(++id, "pullRequests.invalidate"));
+    expect(await list({})).toEqual([3, 2, 1]);
+    expect(await list({ state: "merged" })).toEqual([4]);
+    hub.close();
+  });
+
+  test("a long list on a sleeping VM goes on from the cursor T3 would give, and T3's own", async () => {
+    fakeGitHub({ "acme/app2": Array.from({ length: 120 }, (_, index) => pull(index + 1)), "acme/app3": [pull(1)] });
+    const { hub, rpc } = setup({}, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "pullRequests.list", { state: "open", limit: 99 }));
+    const first = valueOf(sent, 1);
+    const numbers = (value: Wire) => (value.entries as Wire[]).filter((entry) => entry.projectId === "p2").map((entry) => entry.number as number);
+    expect(numbers(first)).toHaveLength(99);
+    expect(first.truncated).toBe(true);
+    // Its last part is one T3 allows but does not use for GitHub.
+    expect((first.nextCursors as Record<string, string>)["github.com acme/app2"]).toMatch(/^2026-11-01T00:22:00\.000Z\|99\|22\|[\w.:~+-]{1,128}$/);
+
+    // app3 has no more, so only app2 goes on.
+    await rpc.handle(rpcClient, request(2, "pullRequests.list", { state: "open", limit: 99, cursors: first.nextCursors }));
+    const second = valueOf(sent, 2);
+    expect(second.entries).toHaveLength(21);
+    expect(new Set([...numbers(first), ...numbers(second)]).size).toBe(120);
+    expect(second).toMatchObject({ truncated: false, nextCursors: {}, errors: [{ projectId: "p4" }] });
+    hub.close();
+  });
+
+  test("a sleeping VM's list goes on from a T3 cursor within a second both write differently", async () => {
+    const updatedAt = "2026-11-01T00:01:00Z";
+    fakeGitHub({ "acme/app2": [pull(3, { updatedAt }), pull(2, { updatedAt }), pull(1, { updatedAt: "2026-11-01T00:00:00Z" })] });
+    const { rpc } = setup({}, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    // T3 writes GitHub's times with milliseconds. It has sent number 3 of that second, and not number 2.
+    await rpc.handle(rpcClient, request(1, "pullRequests.list", { state: "open", projectIds: ["p2"], cursors: { "github.com acme/app2": "2026-11-01T00:01:00.000Z|1|3" } }));
+    expect((valueOf(sent, 1).entries as Wire[]).map((entry) => entry.number)).toEqual([2, 1]);
+  });
+
+  test("a sleeping VM's list asked for again within the minute misses nothing", async () => {
+    fakeGitHub({ "acme/app2": Array.from({ length: 120 }, (_, index) => pull(index + 1)), "acme/app3": [] });
+    const { rpc } = setup({}, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    const list = async (id: number, payload: Wire) => {
+      await rpc.handle(rpcClient, request(id, "pullRequests.list", { state: "open", projectIds: ["p2"], ...payload }));
+      const value = valueOf(sent, id) as { entries: Wire[]; nextCursors: Wire };
+      return { numbers: value.entries.map((entry) => entry.number as number), cursors: value.nextCursors };
+    };
+    const first = await list(1, { limit: 10 });
+    const again = await list(2, { limit: 10 });
+    expect(again).toEqual(first);
+    const rest = await list(3, { limit: 500, cursors: again.cursors });
+    expect(new Set([...again.numbers, ...rest.numbers]).size).toBe(120);
+  });
+
+  test("a sleeping VM's list goes on past 1,000 pull requests, a few reads at a time, also for a filter and from T3's own cursor", async () => {
+    const pulls = Array.from({ length: 1_120 }, (_, index) => pull(index + 1));
+    pulls[4]!.isDraft = true;
+    const asked = fakeGitHub({ "acme/app2": pulls });
+    const { hub, rpc } = setup({}, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    let id = 0;
+    /** Loads more until there is no more. */
+    const all = async (payload: Wire, cursor?: string) => {
+      const numbers: number[] = [];
+      for (let cursors = cursor ? { "github.com acme/app2": cursor } : undefined, pages = 0; ; pages++) {
+        const before = asked.length;
+        await rpc.handle(rpcClient, request(++id, "pullRequests.list", { state: "open", projectId: "p2", limit: 99, ...payload, ...(cursors ? { cursors } : {}) }));
+        expect(asked.length - before).toBeLessThanOrEqual(10);
+        const value = valueOf(sent, id);
+        numbers.push(...(value.entries as Wire[]).map((entry) => entry.number as number));
+        cursors = value.nextCursors as { "github.com acme/app2": string };
+        expect(value.truncated).toBe("github.com acme/app2" in cursors);
+        if (!value.truncated || pages > 30) return numbers;
+      }
+    };
+    expect(await all({})).toEqual(pulls.map(({ number }) => number).reverse());
+    expect(await all({ filters: { draft: "only" } })).toEqual([5]);
+    // What a VM's T3 gave after 1,100, before the VM fell asleep.
+    expect(await all({}, `${pulls[20]!.updatedAt}|1100|21`)).toEqual(Array.from({ length: 20 }, (_, index) => 20 - index));
+    hub.close();
+  });
+
+  test("what GitHub does not let VM Bridge read of a sleeping VM's pull requests is left out, and no list goes by it", async () => {
+    for (const [denied, by] of [
+      ["statusCheckRollup", { filters: { checks: "failing" } }],
+      ["labels", { filters: { excludedLabels: ["bug"] } }],
+      ["reviewRequests", { involvement: "reviewing" }],
+    ] as const) {
+      fakeGitHub({ "acme/app2": [pull(1, { statusCheckRollup: { state: "FAILURE" } })] }, denied);
+      const { hub, rpc } = setup({}, {}, {}, "token");
+      const { sent, rpcClient } = client();
+      await rpc.handle(rpcClient, request(1, "pullRequests.list", { state: "open", projectId: "p2" }));
+      expect(valueOf(sent, 1)).toMatchObject({ entries: [{ number: 1, labels: [], viewerReviewRequested: false }], errors: [] });
+      expect("checksState" in (valueOf(sent, 1).entries as Wire[])[0]!).toBe(denied !== "statusCheckRollup");
+      await rpc.handle(rpcClient, request(2, "pullRequests.list", { state: "open", projectId: "p2", ...by }));
+      expect(valueOf(sent, 2)).toMatchObject({ entries: [], errors: [{ projectId: "p2" }] });
+      hub.close();
+      mock.restore();
+    }
+  });
+
+  test("line counts for a sleeping VM's pull requests come from GitHub, only for its project's own repository", async () => {
+    const asked = fakeGitHub({ "acme/app2": [pull(2), pull(5)], "acme/secret": [pull(1)] });
+    const { hub, rpc, woken } = setup({}, {}, {}, "token");
+    const { sent, rpcClient } = client();
+    const refs = [
+      { projectId: "p2", host: "github.com", repository: "Acme/app2", number: 5 },
+      { projectId: "p2", repository: "acme/app2", number: 77 },
+      { projectId: "p2", repository: "acme/secret", number: 1 },
+      { projectId: "p3", repository: "acme/app3", number: 1 },
+    ];
+    await rpc.handle(rpcClient, request(1, "pullRequests.listStats", { refs }));
+    expect(valueOf(sent, 1)).toEqual({ stats: [{ projectId: "p2", host: "github.com", repository: "acme/app2", number: 5, additions: 5, deletions: 1 }] });
+    expect(asked.map(({ repository }) => repository)).toEqual(["acme/app2", "acme/app3"]);
+    expect(woken).toEqual([]);
     hub.close();
   });
 
