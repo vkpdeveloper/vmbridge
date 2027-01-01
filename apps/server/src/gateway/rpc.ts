@@ -1973,7 +1973,7 @@ export class Rpc {
   /**
    * T3's `projects.mutate`. A repository VM Bridge placed changes on its primary VM, which its other VMs follow (see
    * `Hub.followPrimaries`), and is removed from all of them (see `Clones.remove`). Its folder is VM Bridge's to keep.
-   * Any other project is its VM's own.
+   * Any other project is its VM's own. VM Bridge pins and archives both itself (see `ProjectMarks`).
    */
   private async mutateProject(call: Call) {
     call.payload = normalizeAntigravityPayload(call.payload);
@@ -1986,6 +1986,14 @@ export class Rpc {
       }
     } catch (error) {
       return call.client.send(tagged(call.id, { _tag: "ProjectMutationError", commandId: str(payload.commandId) ?? "", message: message(error) }));
+    }
+    const asked = this.hub.marks.asked(payload);
+    const marked = asked.marks ? this.hub.markProject(String(payload.projectId), payload) : undefined;
+    if (marked && asked.only) return this.reply(call, marked);
+    if (marked) {
+      // The VM is told of those on their own. Here they could reach it after a newer change, and undo it.
+      const { pinned: _, archived: __, ...rest } = payload;
+      call.payload = rest;
     }
     return this.forward(call);
   }
@@ -2235,6 +2243,10 @@ export class Rpc {
               const overlaid = this.hub.overlayProjection(threadId, vmId, exit.value as Projection);
               if (overlaid !== exit.value) outgoingFrame = { ...frame, exit: { ...exit, value: overlaid } };
             }
+          } else if (exit?._tag === "Success" && tag === "projects.mutate") {
+            // The VM may not have them, or not yet.
+            const marks = this.hub.marks.of(str(payload.projectId) ?? "");
+            outgoingFrame = { ...frame, exit: { ...exit, value: { ...(exit.value as Wire), ...marks } } };
           }
         }
         if (allowed) client.send({ ...(this.hub.out(outgoingFrame, vmId) as Wire), requestId: call.id });

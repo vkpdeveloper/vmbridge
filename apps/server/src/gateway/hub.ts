@@ -36,6 +36,7 @@ import { mcpServers } from "./mcp-gateway.ts";
 import { managedPolicy } from "./managed-policy.ts";
 import { eagerMcpServers } from "./mcp-routing.ts";
 import { PreviewProfiles } from "./preview-profiles.ts";
+import { ProjectMarks } from "./project-marks.ts";
 import { ProjectSettings } from "./project-settings.ts";
 import { tunnelScope } from "./preview.ts";
 import { supported as supportsInbound } from "./peer-target.ts";
@@ -225,6 +226,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly setupProgress = new Map<string, Wire>();
   /** The agent feedback mode each connected VM's T3 last reported or was sent. */
   private readonly feedbackModes = new Map<string, unknown>();
+  /** VMs that listed their projects before the fleet counted them as awake, as while it still sets up their MCP servers. */
+  private readonly listedEarly = new Set<string>();
   /** Threads placed on a VM without room or on another provider than usual, with the notice their setup shows. */
   private readonly busyNotices = new Map<string, string>();
   /** Top-level threads placed on a VM, by thread ID, counted toward its load until T3 lists them. */
@@ -302,6 +305,7 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly antigravity: AntigravityAuthManager;
   readonly projectSettings: ProjectSettings;
   readonly issueTrackers: IssueTrackers;
+  readonly marks: ProjectMarks;
 
   constructor(
     readonly store: Store,
@@ -331,6 +335,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.antigravity = new AntigravityAuthManager(this);
     this.projectSettings = new ProjectSettings(this);
     this.issueTrackers = new IssueTrackers(this);
+    this.marks = new ProjectMarks(this);
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
     fleet.load = (vm) => this.load(vm);
@@ -343,6 +348,7 @@ export class Hub extends EventEmitter<HubEvents> {
       // A save while the VM connected reached neither it (not yet awake) nor the mode it was sent.
       const backend = fleet.backend(vmId);
       if (backend) void this.previewProfiles.send(backend).catch(() => {});
+      if (this.listedEarly.delete(vmId)) this.marks.listed(vmId, this.reported.get(vmId)?.projects ?? []);
       if (backend && this.feedbackModes.get(vmId) !== settings.get("agentFeedback")) void this.applyAgentFeedback(vmId, backend);
       if (backend) void this.applyFleetSettings(vmId, backend);
       void this.issueTrackers.sync(vmId);
@@ -469,6 +475,8 @@ export class Hub extends EventEmitter<HubEvents> {
         this.emit("config");
       },
     );
+    // From a connection that failed.
+    this.listedEarly.delete(vmId);
     backend.request("orchestration.subscribeShell", { requestCompletionMarker: true }, (frame) => {
       for (const item of chunks(frame)) this.applyShell(vmId, item as ShellItem);
     });
@@ -550,10 +558,13 @@ export class Hub extends EventEmitter<HubEvents> {
     if (told.some((thread) => !before?.has(thread.id)) && this.firstMessages(vmId).length) void this.replayHeld(vmId);
     const backend = this.fleet.backend(vmId);
     if (item.kind === "snapshot" && !enrichment && backend) void this.saveThreads(vmId, backend, reported, connectSaveMs);
+    if (item.kind === "snapshot" && !enrichment && !backend) this.listedEarly.add(vmId);
     if (backend && ((item.kind === "snapshot" && !enrichment) || item.kind === "project.updated")) {
       const only = item.kind === "project.updated" ? item.project?.id : undefined;
       this.refreshIcons(vmId, backend, only);
       this.followPrimaries(vmId, only);
+      if (item.kind === "project.updated" && item.project) this.marks.changed(vmId, item.project, projects.find(({ id }) => id === only));
+      else this.marks.listed(vmId, reported.projects ?? []);
       // The VM may just have got a project with settings of its own.
       void this.applyFleetSettings(vmId, backend);
     }
@@ -647,6 +658,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.store.deleteProject(project.id);
     this.projectSettings.forget(project.id);
     this.issueTrackers.forgetProject(project.id);
+    this.marks.forget(project.id);
     this.fleet.emit("changed");
     this.bump();
     this.emit("shell");
@@ -663,7 +675,32 @@ export class Hub extends EventEmitter<HubEvents> {
       if (elsewhere || this.store.project(id)) continue;
       this.projectSettings.forget(id);
       this.issueTrackers.forgetProject(id);
+      this.marks.forget(id);
     }
+  }
+
+  /** The VMs that last reported having a project. */
+  projectVms(projectId: string) {
+    return [...this.reported].flatMap(([vmId, shell]) => (shell.projects?.some(({ id }) => id === projectId) ? [vmId] : []));
+  }
+
+  /**
+   * Pins or archives a project for every client, or undoes it, as a `project.update` asks (see `ProjectMarks`). Wakes
+   * no VM. Returns the project as T3 answers with it, or undefined when there is none.
+   */
+  markProject(projectId: string, update: Wire): Row | undefined {
+    const find = () => this.shell().projects?.find((row) => row.id === projectId);
+    const row = find();
+    if (!row) return undefined;
+    this.marks.set(row, update);
+    this.showMarks();
+    return { ...find()!, deletedAt: null };
+  }
+
+  /** Shows clients pins and archives that changed. */
+  showMarks() {
+    this.bump();
+    this.emit("shell");
   }
 
   /** The icon picked for a project in T3, from the shell a VM holding it last reported. */
@@ -1209,7 +1246,8 @@ export class Hub extends EventEmitter<HubEvents> {
       const merged = (held.get(project.id) ?? []).reduce(merge, projects[index]!);
       projects[index] = { ...merged, title: project.title };
     });
-    return { schemaVersion: 1, snapshotSequence: this.sequence, projects, threads, archivedThreads };
+    const marked = projects.map((project) => ({ ...project, ...this.marks.of(project.id) }));
+    return { schemaVersion: 1, snapshotSequence: this.sequence, projects: marked, threads, archivedThreads };
   }
 
   catalogProject(project: ProjectRow): Row {
@@ -1225,6 +1263,7 @@ export class Hub extends EventEmitter<HubEvents> {
       repositoryIdentity: repositoryIdentity(project, root),
       createdAt: at,
       updatedAt: at,
+      ...this.marks.of(project.id),
     };
   }
 
@@ -1258,6 +1297,8 @@ export class Hub extends EventEmitter<HubEvents> {
         environmentName: true,
         // Phones start a lock screen activity unless this is false, and VM Bridge has no T3 Connect link to update it through.
         agentActivityPublishing: false,
+        // VM Bridge pins and archives projects itself, whatever T3 the VMs run. See `ProjectMarks`.
+        projectOrganization: true,
         ...(configs.some((config) => supportsInbound(config.environment)) ? {
           mcpModeLimitHeader: true, linkFence: true, linkThreadStream: true, peerLinkPairingCodes: true,
           runScopedThreadWait: configs.every((config) => (config.environment?.capabilities as Wire)?.runScopedThreadWait === true),
