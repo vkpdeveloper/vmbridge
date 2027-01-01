@@ -255,9 +255,13 @@ export class TokenUsage {
     const names = new Intl.ListFormat("en").format(unsaved.map(({ vm }) => vm.name));
     unsaved[0]?.notes.push(this.note(unsaved[0].vm, "failed", `Not counted yet: ${names}. No usage from there is saved, so it counts once the VM wakes.`));
 
-    const summaries = accountsOnce(parts.flatMap(({ summary }) => summary ?? []));
+    // As the user allows it now. They can say no while a slow VM is waited for, and a VM may not have been told yet.
+    const denied = this.denied();
+    const preferences = hub.settings.get("agentPreferences");
+    const summaries = accountsOnce(parts.flatMap(({ summary }) => (summary ? [without(summary, denied)] : [])));
     const buckets = summaries.flatMap((summary) => summary.buckets);
-    const requests = new Map(summaries.flatMap((summary) => summary.accessRequests ?? []).map((request) => [request.instanceId, request]));
+    const unanswered = summaries.flatMap((summary) => summary.accessRequests ?? []).filter(({ instanceId }) => !preferences[instanceId]?.usageAccess);
+    const requests = new Map(unanswered.map((request) => [request.instanceId, request]));
     const { sinceDay, untilDay, timeZone, modelFilter } = input;
     const revision = createHash("sha256").update(JSON.stringify([version, input.resolution, input.sinceTime, input.untilTime, sinceDay, untilDay, timeZone, modelFilter, buckets])).digest("base64url");
     const same = ifRevision === revision;
@@ -307,11 +311,8 @@ export class TokenUsage {
    * them for one machine and count one, so each VM's folders get its ID for a host. It keeps that in a move.
    */
   private shown(vm: VmRow, native: Summary, before: string, after: string): Part {
-    // Saved before the user said no to an agent, or by a VM that was not told yet.
-    const summary = without(this.hub.out(native, vm.id) as Summary, this.denied());
+    const summary = this.hub.out(native, vm.id) as Summary;
     const preferences = this.hub.settings.get("agentPreferences");
-    const requests = summary.accessRequests ?? [];
-    const answerTo = ({ instanceId }: AccessRequest) => preferences[instanceId]?.usageAccess;
     return {
       vm,
       summary: {
@@ -321,10 +322,9 @@ export class TokenUsage {
           const { physicalSourceId: _, ...fingerprint } = source.fingerprint;
           return { ...source, fingerprint: { ...fingerprint, hostId: vm.id } };
         }),
-        accessRequests: requests.filter((request) => !answerTo(request)),
       },
-      notes: requests
-        .filter((request) => answerTo(request) === "allowed")
+      notes: (summary.accessRequests ?? [])
+        .filter(({ instanceId }) => preferences[instanceId]?.usageAccess === "allowed")
         .map(({ driver, instanceId, provider }) => this.note(vm, "failed", `${before} ${agentName(driver)} ${after}`, instanceId, provider)),
     };
   }

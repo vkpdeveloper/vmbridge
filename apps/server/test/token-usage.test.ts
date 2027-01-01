@@ -350,6 +350,21 @@ test("allowing an agent's usage in T3 reaches every VM, and denying it hides wha
   hub.close();
 });
 
+test("usage denied while a slow VM is waited for is left out of that answer too", async () => {
+  const uses = [{ ago: hourMs, session: "a", tokens: 7 }];
+  const [quick, slow] = [fakeT3(uses), fakeT3(uses)];
+  const { usage, ask, hub } = setup({ quick, slow });
+  let release = () => {};
+  slow.vm.slow = new Promise((resolve) => (release = resolve));
+  const waiting = usage(page(7));
+  await Bun.sleep(5);
+  expect(quick.asked.some(({ tag }) => tag === "server.getUsageSummary")).toBe(true);
+  await ask("server.updateSettings", { patch: {}, providerInstanceMutation: { operation: "upsert", instanceId: "claudeAgent", instance: { driver: "claudeAgent", enabled: true, usageAccess: "denied" } } });
+  release();
+  expect(await waiting).toMatchObject({ buckets: [], sources: [], accessRequests: [] });
+  hub.close();
+});
+
 test("a denied agent's usage is not saved, also by a VM that was not told, and is named as missing once allowed again", async () => {
   const uses = [{ ago: hourMs, session: "a", tokens: 7 }];
   const [told, untold] = [fakeT3(uses), fakeT3(uses)];
