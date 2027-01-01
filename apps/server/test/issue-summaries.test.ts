@@ -6,7 +6,7 @@ import type { Fleet } from "../src/fleet.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import type { ServerConfig, Wire } from "../src/gateway/types.ts";
-import { Settings } from "../src/settings.ts";
+import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import type { Backend } from "../src/vm/backend.ts";
@@ -35,11 +35,13 @@ interface Options {
   sees?: Partial<Record<VmName, string[]>>;
   /** Awake VMs that take a while to answer, unless the request is cancelled. */
   slow?: VmName[];
+  /** Trackers with a sign-in of their own that VM Bridge shares with every VM. */
+  trackers?: string[];
   configs?: Partial<Record<VmName, ServerConfig>>;
 }
 
 /** The VMs that are not `awake` sleep. */
-function setup(awake: VmName[], { failing = [], sees = {}, slow = [], configs = {} }: Options = {}) {
+function setup(awake: VmName[], { failing = [], sees = {}, slow = [], trackers = [], configs = {} }: Options = {}) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
   const asked: { vmId: string; projectId: unknown; keys: unknown }[] = [];
   const woken: string[] = [];
@@ -85,6 +87,7 @@ function setup(awake: VmName[], { failing = [], sees = {}, slow = [], configs = 
     refusal: () => null,
   }) as unknown as Fleet;
   const settings = new Settings(store.db);
+  if (trackers.length) new Secrets(store.db, testEncryption).set("t3.issueTrackers", JSON.stringify({ trackers: trackers.map((tracker) => ({ tracker })), accounts: [], bindings: {}, given: {} }));
   const hub = new Hub(store, settings, fleet, traffic, { get: () => null, lastDisk: () => null });
   const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false);
   const start = (payload: Wire = {}, access?: DeviceAccess) => {
@@ -118,6 +121,12 @@ describe("the live state of linked issues", () => {
     const { asked, read } = setup(["other", "asleep"]);
     expect(await read()).toEqual({ titles: ["Issue 7 from asleep"] });
     expect(asked).toEqual([{ vmId: "asleep", projectId: "p-asleep", keys: ["7"] }]);
+  });
+
+  test("a Linear issue is never read through another project, whose team can be in another workspace", async () => {
+    const { asked, woken, read } = setup(["old", "other"], { trackers: ["linear"] });
+    expect(await read({ tracker: "linear", host: "linear.app", scope: "ENG", keys: ["ENG-7"] })).toHaveProperty("error");
+    expect([asked, woken]).toEqual([[], []]);
   });
 
   test("comes from another awake VM that reads the same host while the project's VM sleeps", async () => {

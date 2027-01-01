@@ -21,10 +21,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 93 | 94 | 88 | 275 |
+| RPC methods | 96 | 93 | 86 | 275 |
 | HTTP and media routes | 13 | 21 | 66 | 100 |
 
-- RPC methods: 93 of 275 compatible (34%), 187 of 275 at least partly (68%).
+- RPC methods: 96 of 275 compatible (35%), 189 of 275 at least partly (69%).
 - HTTP and media routes: 13 of 100 compatible (13%), 34 of 100 at least partly (34%).
 <!-- t3-compat:totals:end -->
 
@@ -276,7 +276,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `issues.update` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
 | `issues.setState` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
 | `issues.react` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
-| `issueTrackers.list` | Partial | Answers with none: trackers with their own sign-in, such as Linear, cannot be connected through VM Bridge. |
+| `issueTrackers.list` | Compatible | One sign-in for every VM. Checked by an awake VM's T3, or as last checked while every VM sleeps. A device for some projects sees only their teams. |
 
 ### Preview
 
@@ -393,8 +393,8 @@ The gateway refuses the methods below, including device management and workflow 
 | `device.detail` | Unsupported | Refused. |
 | `device.action` | Unsupported | Refused. |
 | `guestShare.create` | Unsupported | Refused. |
-| `issueTrackers.connect` | Unsupported | Refused. |
-| `issueTrackers.bindProject` | Unsupported | Refused. |
+| `issueTrackers.connect` | Compatible | VM Bridge keeps the key encrypted and gives it to each VM as it connects. A new key is checked by an awake VM's T3, or by waking one. A VM kept separate, or on a T3 without `issueTrackerAccounts`, gets none. |
+| `issueTrackers.bindProject` | Compatible | Saved by VM Bridge and given to each VM as it connects. Never wakes. |
 | `provider.consumeResetCredit` | Unsupported | Refused. |
 | `provider.auth.start` | Unsupported | Refused. |
 | `provider.auth.complete` | Unsupported | Refused. |
