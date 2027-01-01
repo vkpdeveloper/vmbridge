@@ -1950,22 +1950,34 @@ export class Hub extends EventEmitter<HubEvents> {
     return [this.nextRun(vmId), this.workflows.nextRun(vmId), ...this.vmThreads(vmId).map(resumesAt)].some((next) => next !== null && now >= next - scheduleLeadMs && now < next + scheduleLeadMs);
   }
 
-  /** The VM owning a scheduled task request. A new task goes with its thread or project. */
+  /** The VM owning a scheduled task request. A new task goes with its thread, its worktree or its project. */
   async scheduleTarget(tag: string, payload: Wire, signal?: AbortSignal): Promise<string> {
     const taskId = str(payload.id);
+    // T3 leaves the thread out of an automation that starts a new one for every run.
+    const threadId = payload.threadMode === "new_thread" ? undefined : str(payload.threadId);
     if (taskId) {
       const owners = [...this.schedules].filter(([, value]) => value.tasks.some((task) => task.id === taskId));
       if (owners.length !== 1) throw new Error("Could not find the VM that owns this automation.");
       const [vmId, { tasks }] = owners[0]!;
+      const task = tasks.find((task) => task.id === taskId);
       const moved = str(payload.projectId);
-      const project = moved && tasks.find((task) => task.id === taskId)?.projectId !== moved ? this.store.project(moved) : null;
+      const project = moved && task?.projectId !== moved ? this.store.project(moved) : null;
       if (project && !this.mayHold(project, vmId)) throw new Error(`This automation's VM cannot run ${project.title}. Make a new automation for it.`);
+      // T3 there would say the thread is gone. One the automation already has may have moved since, which T3 lets it keep.
+      if (threadId && threadId !== task?.threadId && (this.store.threadVm(threadId) ?? vmId) !== vmId) {
+        throw new Error("This automation runs on another VM than that thread, so it cannot continue it. Make a new automation for that thread.");
+      }
       return vmId;
     }
     if (tag !== "scheduledTasks.upsert") throw new Error("An automation ID is required.");
-    const projectId = str(payload.projectId);
-    if (!payload.threadId && projectId && this.store.project(projectId)) return this.fleet.place(projectId, undefined, { signal });
-    return this.route(payload);
+    const project = this.store.project(str(payload.projectId) ?? "");
+    if (!threadId && project && !this.targets(payload.workspaceStrategy).vms.size) return this.fleet.place(project.id, undefined, { signal });
+    const vmId = this.route({ ...payload, threadId });
+    // Its runs are new threads, which `prepare` refuses there too. One that goes on in a thread stays with that.
+    if (!threadId && !this.mayHold(project, vmId)) {
+      throw new Error(`New automations${project ? ` of ${project.title}` : ""} cannot run on ${this.store.vm(vmId)?.name ?? "this VM"}. Use a new worktree instead.`);
+    }
+    return vmId;
   }
 
   // Routing
