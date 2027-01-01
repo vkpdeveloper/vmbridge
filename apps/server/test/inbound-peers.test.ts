@@ -243,6 +243,7 @@ function setup() {
     wakes,
     pauseToken,
     store,
+    hub,
     restart() {
       gateway.close();
       gateway = open();
@@ -290,7 +291,7 @@ test("a sender's next launch, retry, run and linked reads stay on its prepared V
   expect((await value(await launch("pinned"))).vm).toBe("two");
   expect((await value(await launch("next"))).vm).toBe("one");
   expect((await value(await call("t3_thread_wait", { threadId: "thread-pinned", runId: "run-pinned" }))).vm).toBe("two");
-  expect((await call("t3_thread_wait", { threadId: "thread-next", runId: "run-pinned" })).status).toBe(404);
+  await notReachable(await call("t3_thread_wait", { threadId: "thread-next", runId: "run-pinned" }));
   for (const read of ["item", "history", "stream"]) {
     const reply = await t.send("/api/links/thread/" + read + "?thread=thread-pinned", undefined, token);
     expect(await reply.json()).toEqual({ vm: "two" });
@@ -369,7 +370,7 @@ test("an inbound Git handoff waits for the destination project and keeps each up
   }));
   expect((await t.upload(String(slot.relativeUrl)))?.status).toBe(204);
   const input = { source: { handoffId: "move-1" }, projectId: "shared", bundle: { attachmentId: slot.attachmentId } };
-  expect((await other.call("t3_thread_import", input)).status).toBe(404);
+  expect((await failure(await other.call("t3_thread_import", input))).code).toBe("invalid_request");
   expect((await t.send("/api/vmbridge/peer-links/pin", { ...pin, id: first.id }, t.manager)).status).toBe(200);
   expect(await value(await first.call("t3_thread_import", input))).toMatchObject({ vm: "two", attachment: "native-two" });
   t.restart();
@@ -417,7 +418,7 @@ test("a prepared sleeper outside the snapshot needs a manager's approval at the 
   t.sleep("two");
   t.store.claimThread("new", "two");
   const read = () => call("t3_thread_read", { threadId: "new" });
-  expect((await read()).status).toBe(404);
+  await notReachable(await read());
   const add = (manager: string, extra: Wire = {}) => t.send("/api/vmbridge/peer-links/pin", { ...pin, id, ...extra }, manager);
   expect((await add(t.device)).status).toBe(403);
   expect((await add(t.manager, { access: "full-access" })).status).toBe(400);
@@ -536,21 +537,21 @@ test("agent reservations bind overlapping launches to the sender and survive ret
   expect(await prepare("first")).toBe(a);
   const launch = (projectId: string, clientRequestId: string, from = sender) =>
     call("t3_thread_launch", { projectId, clientRequestId }, { "t3-sender-thread": from });
-  expect((await launch(a, "one", "mac/another/title")).ok).toBeFalse();
+  await notReachable(await launch(a, "one", "mac/another/title"));
   expect((await value(await launch("shared", "ordinary"))).vm).toBe("one");
   expect((await value(await launch(b, "two"))).vm).toBe("two");
   t.restart();
   expect((await value(await launch(a, "one"))).vm).toBe("two");
   expect((await value(await launch(a, "one"))).vm).toBe("two");
-  expect((await launch(a, "unrelated")).ok).toBeFalse();
-  expect((await launch(b, "one")).ok).toBeFalse();
+  await notReachable(await launch(a, "unrelated"));
+  await notReachable(await launch(b, "one"));
   expect(t.calls.filter((r) => r.body.includes('"t3_thread_launch"')).every((r) => r.body.includes('"projectId":"shared"'))).toBeTrue();
   const expired = await prepare("expired");
   t.settings.set("incomingRuns", t.settings.get("incomingRuns").map((row) => ({ ...row, expiresAt: 1 })));
-  expect((await launch(expired, "expired")).ok).toBeFalse();
+  await notReachable(await launch(expired, "expired"));
   const denied = await prepare("denied");
   t.clients.setManageLinks(t.clients.authenticate(t.manager)!.id, false);
-  expect((await launch(denied, "denied")).ok).toBeFalse();
+  await notReachable(await launch(denied, "denied"));
 });
 
 test("a prepared VM needs explicit approval for the exact link that tried to use it", async () => {
@@ -581,4 +582,84 @@ test("a prepared VM needs explicit approval for the exact link that tried to use
   expect((await prepare()).extension).toBeUndefined();
   expect((await value(await call("t3_thread_launch", { projectId: "shared", clientRequestId: "ordinary" }))).vm).toBe("one");
   expect((await value(await launch())).vm).toBe("two");
+});
+
+const failure = async (response: Response) => {
+  expect(response.status).toBe(200);
+  const { result } = (await response.json()) as { result: { isError: boolean; content: { text: string }[] } };
+  expect(result.isError).toBe(true);
+  return JSON.parse(result.content[0]!.text) as { code: string; message: string };
+};
+const notReachable = async (response: Response) =>
+  expect(await failure(response)).toMatchObject({ code: "invalid_request", message: expect.stringContaining("not found through this link") });
+
+test("a linked T3 reads VM Bridge's identity and preferences, without waking a VM", async () => {
+  const t = setup();
+  const { call } = await t.link();
+  const read = () => call("t3_environment_read", {});
+  // No VM has reported T3's settings yet.
+  expect(await failure(await read())).toMatchObject({ code: "orchestration_error" });
+  const writing = { mode: "custom", followChangeRequestTemplates: true, customInstructions: "é".repeat(4001) };
+  for (const vm of ["one", "two"]) {
+    const { environment } = t.hub.nativeConfig(vm)!;
+    t.hub["configs"].set(vm, {
+      environment: { ...environment, label: vm, serverVersion: "0.1.18" },
+      settings: {
+        environmentName: vm,
+        defaultThreadEnvMode: "worktree",
+        newWorktreesStartFromOrigin: true,
+        enableProviderUpdateChecks: false,
+        backgroundActivity: { profile: "balanced", overrides: {} },
+        sourceControlWritingStyle: writing,
+        mcpServers: { private: { enabled: true } },
+      },
+    } as never);
+  }
+  t.settings.set("machineName", "VM Bridge");
+  t.sleep("one");
+  t.sleep("two");
+  const before = t.calls.length;
+  const answer = await value(await read());
+  expect(answer).toMatchObject({
+    environmentId: t.settings.get("bridgeId"),
+    label: "VM Bridge",
+    serverVersion: "0.1.18",
+    platform: { os: "linux", arch: "x64" },
+  });
+  // Exactly the fields T3 reads, never the rest of the settings.
+  expect(answer.preferences).toMatchObject({
+    defaultThreadEnvMode: "worktree",
+    newWorktreesStartFromOrigin: true,
+    enableProviderUpdateChecks: false,
+    backgroundActivity: { profile: "balanced" },
+    sourceControlWritingStyle: { mode: "custom", followChangeRequestTemplates: true, customInstructions: "é".repeat(4000), truncated: true },
+  });
+  expect(Object.keys(answer.preferences as Wire).sort()).toEqual([
+    "backgroundActivity", "defaultThreadEnvMode", "enableProviderUpdateChecks", "environmentName", "newWorktreesStartFromOrigin", "sourceControlWritingStyle",
+  ]);
+  expect(t.calls).toHaveLength(before);
+  expect(t.wakes).toEqual([]);
+});
+
+test("a call VM Bridge cannot route is refused in words and reaches no VM, so the linked T3 keeps its session", async () => {
+  const t = setup();
+  const { call } = await t.link();
+  const before = t.calls.length;
+  for (const tool of ["t3_environment_preferences_update", "t3_theme_read", "t3_thread_search", "t3_mcp_servers_read"]) {
+    const refused = await failure(await call(tool, {}));
+    expect(refused.code).toBe("invalid_request");
+    expect(refused.message).toContain(tool);
+  }
+  await notReachable(await call("t3_thread_read", { threadId: "missing" }));
+  await notReachable(await call("t3_thread_list", { projectId: "missing" }));
+  expect((await failure(await call("t3_thread_list", {}))).message).toContain("projectId");
+  expect(t.calls).toHaveLength(before);
+});
+
+test("only a lost session or link is an HTTP error, which T3 answers by reconnecting or asking to link again", async () => {
+  const t = setup();
+  const { call, token } = await t.link();
+  expect((await call("t3_environment_read", {}, { "mcp-session-id": "lost" })).status).toBe(404);
+  await t.send("/oauth/mcp/revoke", new URLSearchParams({ token }));
+  expect((await call("t3_environment_read", {})).status).toBe(401);
 });

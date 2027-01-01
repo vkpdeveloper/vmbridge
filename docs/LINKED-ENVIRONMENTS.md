@@ -50,6 +50,8 @@ The result names the environment and says whether the source VM already has a re
 
 Choose VM Bridge in T3 on the other computer. A device with **Manage linked environments** can approve a code at the chosen access level. One link covers the compatible connected VMs and known sleeping VMs when the code was issued. Lists show connected VMs only. The first targeted call to a sleeping VM checks its identity and obtains its own credential. Pairing does not start a machine. Calls can later wake a linked VM. A new VM or a replacement with a different T3 identity never inherits the old credential.
 
+`t3_environment_read` answers for VM Bridge as a whole, without waking a VM. It leaves out `machine`, the load figures, because VM Bridge has many machines. A call that VM Bridge cannot route to a VM the link covers is refused with the reason, and the link stays healthy.
+
 ### Mac mini to Daytona
 
 Choose **VM Bridge** in T3. VM Bridge selects the VM for the job. The T3 picker still shows one destination.
