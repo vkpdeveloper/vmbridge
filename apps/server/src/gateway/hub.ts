@@ -1306,6 +1306,10 @@ export class Hub extends EventEmitter<HubEvents> {
         ...this.workspaceCapabilities(),
         peerLinks: configs.some(offersHandoff),
         agentMcpServerUpdates: true,
+        // VM Bridge sends recordings to the speech provider itself. See `Voice`.
+        cloudVoiceTranscription: true,
+        voicePcm16: true,
+        voiceM4a: "passthrough",
         // Renames VM Bridge. See `updateFleetSettings`.
         environmentName: true,
         // Phones start a lock screen activity unless this is false, and VM Bridge has no T3 Connect link to update it through.

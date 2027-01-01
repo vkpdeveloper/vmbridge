@@ -22,10 +22,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
 | RPC methods | 96 | 94 | 85 | 275 |
-| HTTP and media routes | 13 | 21 | 66 | 100 |
+| HTTP and media routes | 20 | 22 | 58 | 100 |
 
 - RPC methods: 96 of 275 compatible (35%), 190 of 275 at least partly (69%).
-- HTTP and media routes: 13 of 100 compatible (13%), 34 of 100 at least partly (34%).
+- HTTP and media routes: 20 of 100 compatible (20%), 42 of 100 at least partly (42%).
 <!-- t3-compat:totals:end -->
 
 The first percentage counts compatible methods or routes. The second includes partial support. Every entry has the same weight, so the score does not measure how much of a typical session works.
@@ -447,6 +447,14 @@ Unrecognized routes handled by the T3 gateway return 404 (`unsupported_bridge_ro
 | `POST /api/pull-requests/diff` | Compatible | Wakes. |
 | `POST /api/attachments/upload/*` | Compatible | VM Bridge holds the upload until a message sends it to a VM. |
 | `GET /api/assets/*` | Partial | Saved files support downloads and video seeking during sleep. A missing link returns 404 without waking a VM. Clients can request a fresh URL with `assets.createUrl`. |
+| `GET /api/voice/cloud/keys` | Compatible | Which providers have a key. Never a key itself. |
+| `POST /api/voice/cloud/:provider/key` | Partial | Takes a key and saves it encrypted. A reference to a password manager is refused. |
+| `POST /api/voice/cloud/:provider/transcribe` | Compatible | VM Bridge asks OpenAI, xAI, OpenRouter or ElevenLabs itself, so no VM wakes. Up to 20 MB, nearly 11 minutes from T3's web app. |
+| `POST /api/voice/cloud/openrouter/sign-in` | Compatible | |
+| `POST /api/voice/cloud/openrouter/sign-in/code` | Compatible | |
+| `POST /api/voice/cloud/openrouter/sign-in/status` | Compatible | |
+| `GET /api/voice/cloud/openrouter/callback` | Compatible | |
+| `GET /api/voice/cloud/openrouter/models` | Compatible | |
 | `GET /api/preview-stream/*` | Partial | Only a tab's stream (`/api/preview-stream/ws`) is relayed, to the VM that owns the tab's thread. |
 | `GET /api/preview/tunnel` | Partial | Requires `terminal:operate` and a media ticket. Routes only to ports currently reported by connected VMs. An unreachable listed service can produce 503. |
 | `POST /api/auth/pairing-token` | Partial | Managers can approve compatible connected and known sleeping VMs. Credentials for sleepers are issued on first use. |
@@ -478,7 +486,7 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `GET /.well-known/oauth-authorization-server` | Unsupported | MCP sign-in. |
 | `GET /oauth/mcp/authorize` | Unsupported | MCP sign-in. |
 | `POST /oauth/mcp/approval` | Unsupported | MCP sign-in. |
-| `GET /api/voice/synthesis/:provider/models` | Unsupported | Voice. |
+| `GET /api/voice/synthesis/:provider/models` | Unsupported | Lists no models and says that VM Bridge cannot read replies aloud. |
 | `POST /api/voice/synthesis/:provider/stream` | Unsupported | Voice. |
 | `POST /api/voice/synthesis/timings` | Unsupported | Voice. |
 | `POST /api/voice/synthesis/math` | Unsupported | Voice. |
@@ -488,16 +496,8 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `POST /api/voice/synthesis/local/models/link` | Unsupported | Voice. |
 | `POST /api/voice/synthesis/local/models/remove` | Unsupported | Voice. |
 | `GET /api/voice/synthesis/audio` | Unsupported | Voice. |
-| `GET /api/voice/cloud/keys` | Unsupported | Voice. |
-| `POST /api/voice/cloud/:provider/key` | Unsupported | Voice. |
-| `POST /api/voice/cloud/:provider/transcribe` | Unsupported | Voice. |
-| `POST /api/voice/cloud/openrouter/sign-in` | Unsupported | Voice. |
-| `POST /api/voice/cloud/openrouter/sign-in/code` | Unsupported | Voice. |
-| `POST /api/voice/cloud/openrouter/sign-in/status` | Unsupported | Voice. |
-| `GET /api/voice/cloud/openrouter/callback` | Unsupported | Voice. |
-| `GET /api/voice/cloud/openrouter/models` | Unsupported | Voice. |
-| `GET /api/voice/status` | Unsupported | Voice. |
-| `GET /api/voice/models` | Unsupported | Voice. |
+| `GET /api/voice/status` | Unsupported | Says that VM Bridge has no speech model of its own. |
+| `GET /api/voice/models` | Unsupported | An empty list. |
 | `POST /api/voice/models/prepare` | Unsupported | Voice. |
 | `POST /api/voice/models/unload` | Unsupported | Voice. |
 | `POST /api/voice/models/download` | Unsupported | Voice. |
@@ -508,7 +508,7 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `POST /api/voice/acceleration` | Unsupported | Voice. |
 | `POST /api/voice/model-unload-timeout` | Unsupported | Voice. |
 | `POST /api/voice/transcribe` | Unsupported | Voice. |
-| `POST /api/voice/post-process` | Unsupported | Voice. |
+| `POST /api/voice/post-process` | Unsupported | Says that VM Bridge cannot clean up transcripts. The app keeps the original. |
 | `GET /ws/voice` | Unsupported | Voice. |
 | `POST /api/connect/link-proof` | Unsupported | T3 Connect. |
 | `POST /api/connect/relay-config` | Unsupported | T3 Connect. |
