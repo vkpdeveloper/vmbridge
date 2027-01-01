@@ -76,7 +76,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | Method | Status | Notes |
 | --- | --- | --- |
 | `orchestration.dispatchCommand` | Partial | Side chats follow their source VM. Fresh context, side chats and watching a pull request require support there. Ordinary stop is advertised when the fleet supports it. VM Bridge can acknowledge metadata changes and messages before replaying them on wake. A later rejection can appear as a reverted change. A message the VM then refuses stays in its thread as not sent, with T3's reason, until the VM accepts a later one. |
-| `orchestration.launchThread` | Partial | Honors root on the primary VM. A managed repository defaults to a worktree when no strategy is supplied. Scratch threads stay on the home VM. |
+| `orchestration.launchThread` | Partial | Honors root on the primary VM. A managed repository defaults to a worktree when no strategy is supplied. Scratch threads stay on the home VM. One prompt to several models is a launch for each, all at once, offered while every VM's T3 has `requiredWorktreeBootstrap`. |
 | `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged: a full snapshot, then only what changed, at most five times a second. Resume cursors are not used. |
 | `orchestration.subscribeThread` | Compatible | Live from the VM while it is awake, the saved copy while it sleeps. |
 | `orchestration.getThreadProjection` | Partial | Asleep: the saved copy, which ignores `fields` and `subagentId`. |
@@ -296,7 +296,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `attachments.createUploadUrl` | Compatible | VM Bridge takes the upload and hands it to the VM with the message that sends it. |
+| `attachments.createUploadUrl` | Compatible | VM Bridge takes the upload and hands it to the VM with the message that sends it. Threads launched together can use one upload on several VMs. |
 | `attachments.delete` | Compatible | |
 | `assets.createUrl` | Partial | Saves attachments and eligible local file links when a reply finishes, even with no viewers. Serves saved files, held uploads and project icons during sleep. A request or retry for a missing thread or workspace file wakes its VM unless the device is view-only. An authorized request for a live MCP app document can also wake the VM. |
 | `assets.persistChatAttachments` | Compatible | Persists inline images on the owner or holds them under native IDs for up to 24 hours until a message assigns them to a VM. |

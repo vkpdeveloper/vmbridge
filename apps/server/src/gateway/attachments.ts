@@ -55,13 +55,15 @@ const columns =
 /**
  * Attachments a T3 client uploads before sending them. T3 asks for an upload URL without saying which thread the
  * file is for, so VM Bridge keeps the bytes itself and hands them to the thread's VM when a message names them,
- * under the ID that VM gives them. The bytes are dropped once the VM has them.
+ * under the ID that VM gives them. The bytes are dropped once the VM has them, except after a launch (see `handOver`).
  */
 export class Attachments {
   /** Images sent inline rather than uploaded, held the same way. */
   readonly chat: ChatAttachments;
   /** Keys pasted into a thread before its first message, given to its VM with that message. */
   readonly draftKeys = new DraftKeys();
+  /** Uploads on their way to a VM, by upload and VM. */
+  private readonly sending = new Map<string, Promise<string>>();
 
   constructor(private readonly db: Sql) {
     this.chat = new ChatAttachments(db);
@@ -221,9 +223,10 @@ export class Attachments {
   /**
    * Gives the VM every upload, held image and draft's key `payload` names, and returns the payload with each one's ID or
    * path replaced by the one the VM gave it. One already given to this VM keeps its ID there, so a retried message does
-   * not send it again.
+   * not send it again. With `keep`, an upload stays here for other VMs until the client deletes it or its day is over: a
+   * prompt to several models launches a thread for each, on any of the project's VMs, and all of them name its uploads.
    */
-  async handOver<T>(payload: T, vmId: string, backend: Backend, signal?: AbortSignal): Promise<T> {
+  async handOver<T>(payload: T, vmId: string, backend: Backend, signal?: AbortSignal, keep = false): Promise<T> {
     const ids = new Set<string>();
     const images = new Set<string>();
     const keys = new Set<string>();
@@ -237,10 +240,20 @@ export class Attachments {
     collect(payload);
     const replaced = new Map<string, string>();
     for (const id of ids) {
+      const key = `${id} ${vmId}`;
+      // Launches at once take turns, so the first sends it for all. Each still tries itself when the one before failed.
+      while (this.sending.has(key)) await this.sending.get(key)!.catch(() => {});
       signal?.throwIfAborted();
       const upload = this.db.one<Upload>(`SELECT ${columns} FROM attachment_uploads WHERE id = ? AND expires_at > ? AND coalesce(client_id, '') NOT LIKE 'peer:%'`, id, Date.now());
       // Not one of VM Bridge's: the VM answers for it as for any unknown attachment.
-      if (upload) replaced.set(id, await this.send(upload, vmId, backend, signal));
+      if (!upload) continue;
+      const sending = this.send(upload, vmId, backend, keep, signal);
+      this.sending.set(key, sending);
+      try {
+        replaced.set(id, await sending);
+      } finally {
+        this.sending.delete(key);
+      }
     }
     // Only the message's own thread's: an image held for another thread is not this message's to send.
     const threadId = str((payload as Wire | null)?.threadId);
@@ -258,7 +271,9 @@ export class Attachments {
     return replace(payload) as T;
   }
 
-  private async send(upload: Upload, vmId: string, backend: Backend, signal?: AbortSignal): Promise<string> {
+  private async send(upload: Upload, vmId: string, backend: Backend, keep: boolean, signal?: AbortSignal): Promise<string> {
+    const copy = this.db.one<{ id: string }>("SELECT vm_attachment_id AS id FROM attachment_copies WHERE upload_id = ? AND vm_id = ?", upload.id, vmId);
+    if (copy) return copy.id;
     if (upload.state === "sent") {
       if (upload.vmId === vmId && upload.vmAttachmentId) return upload.vmAttachmentId;
       throw new Error(`Attachment '${upload.name}' went to another VM. Attach it again.`);
@@ -288,6 +303,12 @@ export class Attachments {
     });
     if (!response.ok) throw new Error(`The T3 server on VM ${vmId} refused attachment '${upload.name}' (${response.status}).`);
     signal?.throwIfAborted();
+    // One that a launch had kept stays for the other launches, whatever else sends it.
+    if (keep || this.db.one("SELECT 1 FROM attachment_copies WHERE upload_id = ?", upload.id)) {
+      // Nothing to note once the client has deleted the upload meanwhile.
+      this.db.run("INSERT INTO attachment_copies (upload_id, vm_id, vm_attachment_id) SELECT id, ?, ? FROM attachment_uploads WHERE id = ?", vmId, attachmentId, upload.id);
+      return attachmentId;
+    }
     this.db.transaction(() => {
       this.db.run("UPDATE attachment_uploads SET state = 'sent', vm_id = ?, vm_attachment_id = ? WHERE id = ?", vmId, attachmentId, upload.id);
       this.db.run("DELETE FROM attachment_chunks WHERE upload_id = ?", upload.id);

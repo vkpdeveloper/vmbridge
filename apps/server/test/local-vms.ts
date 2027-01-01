@@ -25,6 +25,11 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
   /** What each VM's T3 lists as its threads. */
   const threads = new Map<string, object[]>();
   const faults = { wake: null as Error | null, wakeMs: 0, destroy: null as Error | null, /** T3 answers nobody. */ t3: false, /** Output comes all at once at the end, as from boxd on Workers. */ atOnce: false, /** Runs before each file write. */ write: async () => {} };
+  /** What a test's T3 answers itself: a request, undefined for one it leaves alone, and the bytes of an upload. */
+  const answers = {
+    request: (_vm: string, _tag: string, _payload: Record<string, unknown>): Promise<object> | undefined => undefined,
+    upload: async (_vm: string, _path: string, _request: Request) => new Response(null, { status: 404 }),
+  };
   let made = 0;
 
   const home = (id: string) => join(dir, id);
@@ -52,6 +57,7 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
       if (path === "/api/orchestration/shell") return Response.json({ threads: threads.get(vm) ?? [], archivedThreads: [], projects: [] });
       if (path === "/api/projects") return Response.json({ projects: [] });
       if (path === "/api/projects/mutate") return Response.json({});
+      if (path.startsWith("/api/attachments/upload/")) return answers.upload(vm, path, request);
       if (path === "/ws" && server.upgrade(request, { data: { vm } })) return undefined;
       const answer = await native.fetch(request, server, vm);
       return answer === null ? new Response(null, { status: 404 }) : answer;
@@ -65,6 +71,8 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
         if ("tcp" in socket.data) return void socket.data.tcp.write(raw);
         const { _tag, id, tag, payload } = JSON.parse(String(raw)) as { _tag: string; id: string; tag: string; payload: Record<string, unknown> };
         if (_tag !== "Request" || native.request(socket, id, tag, payload)) return;
+        const exit = answers.request(socket.data.vm, tag, payload);
+        if (exit) return void exit.then((answer) => socket.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: answer })));
         if (tag === "orchestration.subscribeShell") {
           const snapshot = { threads: threads.get(socket.data.vm) ?? [], archivedThreads: [], projects: [], snapshotSequence: 1 };
           socket.send(JSON.stringify({ _tag: "Chunk", requestId: id, values: [{ kind: "snapshot", snapshot }] }));
@@ -218,5 +226,5 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
     keepAlive: async (box) => void events.push(`keep alive ${box.id}`),
   };
 
-  return { driver, events, vms, running, threads, servers: native.servers, terminals: native.terminals, forgetMemory: native.forget, faults, home, stop: () => (native.stop(), t3.stop(true)) };
+  return { driver, events, vms, running, threads, answers, servers: native.servers, terminals: native.terminals, forgetMemory: native.forget, faults, home, stop: () => (native.stop(), t3.stop(true)) };
 }

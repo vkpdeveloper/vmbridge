@@ -778,6 +778,15 @@ export const migrations = [
     PRIMARY KEY (vm_id, seq)
   );
   `,
+  // The ID each VM gave an upload that VM Bridge still holds, as threads on several VMs can start with it.
+  `
+  CREATE TABLE IF NOT EXISTS attachment_copies (
+    upload_id TEXT NOT NULL REFERENCES attachment_uploads(id) ON DELETE CASCADE,
+    vm_id TEXT NOT NULL,
+    vm_attachment_id TEXT NOT NULL,
+    PRIMARY KEY (upload_id, vm_id)
+  );
+  `,
 ];
 
 /**
