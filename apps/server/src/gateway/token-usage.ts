@@ -76,6 +76,8 @@ interface Part {
   summary: Summary | null;
   /** Lines about what the VM is missing, as sources of their own: T3 shows the message of one that failed or is partial. */
   notes: Source[];
+  /** What to say of an agent whose usage `summary` lacks, as the VM was not allowed to read it then. */
+  unread?: (agent: string) => string;
   /** It is away, and nothing it used is saved. */
   unsaved?: true;
 }
@@ -255,9 +257,17 @@ export class TokenUsage {
     const names = new Intl.ListFormat("en").format(unsaved.map(({ vm }) => vm.name));
     unsaved[0]?.notes.push(this.note(unsaved[0].vm, "failed", `Not counted yet: ${names}. No usage from there is saved, so it counts once the VM wakes.`));
 
-    const summaries = accountsOnce(parts.flatMap(({ summary }) => summary ?? []));
+    // As the user allows it now. They can say no while a slow VM is waited for, and a VM may not have been told yet.
+    const denied = this.denied();
+    const preferences = hub.settings.get("agentPreferences");
+    const summaries = accountsOnce(parts.flatMap(({ summary }) => (summary ? [without(summary, denied)] : [])));
     const buckets = summaries.flatMap((summary) => summary.buckets);
-    const requests = new Map(summaries.flatMap((summary) => summary.accessRequests ?? []).map((request) => [request.instanceId, request]));
+    const unanswered = summaries.flatMap((summary) => summary.accessRequests ?? []).filter(({ instanceId }) => !preferences[instanceId]?.usageAccess);
+    for (const { vm, summary, notes, unread } of parts) {
+      const allowed = summary?.accessRequests?.filter(({ instanceId }) => preferences[instanceId]?.usageAccess === "allowed") ?? [];
+      for (const { driver, instanceId, provider } of allowed) if (unread) notes.push(this.note(vm, "failed", unread(agentName(driver)), instanceId, provider));
+    }
+    const requests = new Map(unanswered.map((request) => [request.instanceId, request]));
     const { sinceDay, untilDay, timeZone, modelFilter } = input;
     const revision = createHash("sha256").update(JSON.stringify([version, input.resolution, input.sinceTime, input.untilTime, sinceDay, untilDay, timeZone, modelFilter, buckets])).digest("base64url");
     const same = ifRevision === revision;
@@ -285,7 +295,7 @@ export class TokenUsage {
       const deadline = Date.now() + (input.awaitRefresh ? this.finalMs : this.answerMs);
       await this.sendAccess(vm.id, backend, deadline);
       const summary = await backend.call<Summary>(summaryTag, input, Math.max(deadline - Date.now(), 1)).catch(() => null);
-      if (summary) return this.shown(vm, summary, `${vm.name} could not read what`, "used.");
+      if (summary) return this.shown(vm, summary, (agent) => `${vm.name} could not read what ${agent} used.`);
     }
     const why = `${vm.name} ${backend ? "did not answer" : vm.state === "sleeping" ? "is asleep" : "is not connected"}`;
     // T3 asks again for a source that is refreshing, and waits longer then.
@@ -297,7 +307,7 @@ export class TokenUsage {
     const saved = copy && fromCopy(copy, input);
     if (!saved) return backend ? { vm, summary: null, notes: [note("failed", `${why}, and none of its usage is saved yet.`)] } : { vm, summary: null, notes: [], unsaved: true };
     const limits = [...(backend || (vm.lastActivityAt ?? 0) > saved.savedAt ? ["What it used most recently may be missing."] : []), ...saved.gaps];
-    const part = this.shown(vm, saved.summary, `${why}, and what`, "used there was never read. It counts once the VM is back.");
+    const part = this.shown(vm, saved.summary, (agent) => `${why}, and what ${agent} used there was never read. It counts once the VM is back.`);
     if (pending && part.summary) part.summary.sources = part.summary.sources.map((source) => ({ ...source, refreshing: true }));
     return { ...part, notes: [...part.notes, ...(limits.length ? [note("partial", [`${why}.`, ...limits].join(" "))] : [])] };
   }
@@ -306,12 +316,8 @@ export class TokenUsage {
    * A VM's summary as clients see it. VMs share a host name, folders and even device numbers, by which T3 would take
    * them for one machine and count one, so each VM's folders get its ID for a host. It keeps that in a move.
    */
-  private shown(vm: VmRow, native: Summary, before: string, after: string): Part {
-    // Saved before the user said no to an agent, or by a VM that was not told yet.
-    const summary = without(this.hub.out(native, vm.id) as Summary, this.denied());
-    const preferences = this.hub.settings.get("agentPreferences");
-    const requests = summary.accessRequests ?? [];
-    const answerTo = ({ instanceId }: AccessRequest) => preferences[instanceId]?.usageAccess;
+  private shown(vm: VmRow, native: Summary, unread: Part["unread"]): Part {
+    const summary = this.hub.out(native, vm.id) as Summary;
     return {
       vm,
       summary: {
@@ -321,11 +327,9 @@ export class TokenUsage {
           const { physicalSourceId: _, ...fingerprint } = source.fingerprint;
           return { ...source, fingerprint: { ...fingerprint, hostId: vm.id } };
         }),
-        accessRequests: requests.filter((request) => !answerTo(request)),
       },
-      notes: requests
-        .filter((request) => answerTo(request) === "allowed")
-        .map(({ driver, instanceId, provider }) => this.note(vm, "failed", `${before} ${agentName(driver)} ${after}`, instanceId, provider)),
+      notes: [],
+      unread,
     };
   }
 

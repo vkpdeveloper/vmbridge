@@ -209,11 +209,12 @@ export class GitHosts {
 
   private async gitlabProjects(host: string, token: string) {
     const names: string[] = [];
-    for (let page = "1"; page && Number(page) <= maxPages; ) {
+    // Counted here: a server that names the same next page again would be asked for ever.
+    for (let page = 1; page <= maxPages; page++) {
       const response = await this.request(host, `https://${host}/api/v4/projects?membership=true&archived=false&simple=true&order_by=last_activity_at&per_page=100&page=${page}`, gitlabHeaders(token));
       if (!response.ok) break;
       names.push(...((await response.json()) as { path_with_namespace: string }[]).map((project) => project.path_with_namespace));
-      page = response.headers.get("x-next-page") ?? "";
+      if (!response.headers.get("x-next-page")) break;
     }
     return names;
   }

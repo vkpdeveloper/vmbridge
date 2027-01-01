@@ -91,6 +91,16 @@ describe("accounts", () => {
     return { db, hosts: new GitHosts(new Secrets(db, testEncryption)) };
   };
 
+  test("list a GitLab's repositories even when it names the same next page for ever", async () => {
+    const { hosts: accounts } = setup();
+    await accounts.connect({ kind: "gitlab", host: "git.example.com", email: "", token: own });
+    let asked = 0;
+    // Ends by itself in the end, so that without a limit this fails rather than hangs.
+    globalThis.fetch = (async () => Response.json([{ path_with_namespace: "team/site" }], { headers: { "x-next-page": ++asked < 50 ? "1" : "" } })) as unknown as typeof fetch;
+    expect(await accounts.repositories()).toContain("git.example.com/team/site");
+    expect(asked).toBe(10);
+  });
+
   test("are checked with their host, saved encrypted, replaced in place and removed", async () => {
     const { db, hosts: accounts } = setup();
     const connected = await accounts.connect({ kind: "gitlab", host: "https://gitlab.com/", email: "", token: gitlab });
