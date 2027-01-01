@@ -15,6 +15,8 @@ const relayed = {
   commandOutputStreaming: "every",
   pullRequestChecks: "every",
   issues: "every",
+  gitHubIssueSummaries: "every",
+  gitLabIssueSummaries: "every",
   threadForceStop: "any",
   sideChats: "any",
   freshContext: "any",
@@ -32,6 +34,8 @@ const unsupported: Record<Relayed, string> = {
   commandOutputStreaming: "This thread's VM runs a T3 release that cannot stream command output.",
   pullRequestChecks: "This project's VM runs a T3 release that cannot read pull request checks.",
   issues: "This project's VM runs a T3 release without issues.",
+  gitHubIssueSummaries: "This project's VM runs a T3 release that cannot read linked GitHub issues together.",
+  gitLabIssueSummaries: "This project's VM runs a T3 release that cannot read linked GitLab issues together.",
   threadForceStop: "This thread's VM runs a T3 release without Force stop.",
   sideChats: "This thread's VM runs a T3 release without side chats.",
   freshContext: "This thread's VM runs a T3 release that cannot start a fresh context.",
@@ -67,6 +71,8 @@ function needed(tag: string, payload: Wire): Relayed | undefined {
   if (tag === "orchestration.forceStopThread") return "threadForceStop";
   if (tag === "orchestration.subscribeCommandOutput") return "commandOutputStreaming";
   if (tag === "pullRequests.checks") return "pullRequestChecks";
+  if (tag === "issues.summaries" && payload.tracker === "github") return "gitHubIssueSummaries";
+  if (tag === "issues.summaries" && payload.tracker === "gitlab") return "gitLabIssueSummaries";
   if (tag.startsWith("issues.")) return "issues";
   if (tag !== "orchestration.dispatchCommand") return undefined;
   if (payload.type === "thread.fork" && payload.sideChat === true) return "sideChats";

@@ -127,7 +127,7 @@ const rules = new Map<string, Rule>([
     pullRequests.detail pullRequests.activity pullRequests.reviewGuide pullRequests.changeBreakdown pullRequests.filesViewed
     pullRequests.checks pullRequests.threadComments pullRequests.diffFileContents pullRequests.summary pullRequests.stack
     pullRequests.preview pullRequests.listStats pullRequests.reviewerCandidates pullRequests.labelCandidates pullRequests.invalidate
-    issues.detail issues.comments issues.templates issues.candidates`,
+    issues.detail issues.summaries issues.comments issues.templates issues.candidates`,
   { read: true, names: true }),
   ...tags("mcpApps.toolInfo mcpApps.readResource", { read: true, names: ["threadId"] }),
 

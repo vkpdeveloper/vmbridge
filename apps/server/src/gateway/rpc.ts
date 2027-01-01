@@ -23,6 +23,7 @@ import { SleepingPullRequests, type PullRequestList } from "./sleeping-pull-requ
 import { draftKeyFolder } from "./draft-keys.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
+import { summariesElsewhere } from "./issue-summaries.ts";
 import { mergeReports, vmEntry } from "./storage-cleanup.ts";
 import type { Terminals } from "./terminals.ts";
 import { refusedGroupChange } from "./thread-groups.ts";
@@ -364,6 +365,7 @@ export class Rpc {
         );
       },
       "issues.list": (call) => this.issueList(call),
+      "issues.summaries": (call) => this.issueSummaries(call),
       "issues.linkedThreads": (call) =>
         this.linkedThreads(call, "issues", (link) => ["tracker", "host", "scope", "key"].every((part) => folded(link[part]) === folded(call.payload[part]))),
       // Trackers with a sign-in of their own, such as Linear, connect to one T3 server, which VM Bridge does not pass on.
@@ -1809,6 +1811,20 @@ export class Rpc {
     // Absent from a T3 before it, which clients then take as not known.
     if (answers.every(({ value }) => !value || value.scopes)) merged.scopes = [...scopes.values()];
     this.reply(call, merged);
+  }
+
+  /** T3 reads these by itself for every linked issue it shows, so they wake no VM. */
+  private async issueSummaries(call: Call) {
+    const { client } = call;
+    const id = String(call.id);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    client.cancels.set(id, cancel);
+    const found = await summariesElsewhere(this.hub, call.payload, controller.signal).finally(() => {
+      if (client.cancels.get(id) === cancel) client.cancels.delete(id);
+    });
+    if (controller.signal.aborted || !client.open()) return;
+    return found ? this.reply(call, found) : this.forward(call);
   }
 
   /**
