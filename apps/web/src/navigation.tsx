@@ -42,7 +42,7 @@ export const usageTabs = [
 
 const accounts = [
   { id: "provider", label: "Providers", icon: Plug01Icon, keywords: "vm cloud hosting default add connect api keys sign-in" },
-  { id: "github", label: "GitHub", icon: GithubIcon, keywords: "git hub token pat apps connect sign-in" },
+  { id: "github", label: "Git accounts", icon: GithubIcon, keywords: "github gitlab bitbucket git hub token pat apps connect sign-in" },
   {
     id: "agents",
     label: "Agent sign-in",

@@ -30,6 +30,7 @@ import { ago, api, elapsed, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { Capy } from "./Capy.tsx";
 import { CopyButton, CopyTextButton } from "./CopyButton.tsx";
+import { GitHosts } from "./GitHosts.tsx";
 import { GitHubApps } from "./GitHubApps.tsx";
 import { McpServers } from "./McpServers.tsx";
 import { Row, useList } from "./motion.tsx";
@@ -91,6 +92,7 @@ export function Accounts({ overview }: { overview: Overview }) {
               <p className="text-sm text-muted-foreground">Leave blank to use the GitHub profile name. A name set in a repository takes precedence.</p>
             </Section>
           )}
+          <GitHosts overview={overview} />
         </>
       )}
       {tab === "agents" && <Agents profiles={overview.agents} />}
@@ -826,7 +828,7 @@ function GitHub({ overview }: { overview: Overview }) {
   };
   return (
     <Section
-      title="Saved tokens"
+      title="GitHub tokens"
       actions={
         !open && (
           <Button

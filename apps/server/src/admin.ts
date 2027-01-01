@@ -8,6 +8,9 @@ import {
   vmNameMaxLength,
   notificationKinds,
   providerIds,
+  gitHostKinds,
+  gitHostNames,
+  repoId,
   type AddressKind,
   type LiveMessage,
   type BridgeNetworkInfo,
@@ -39,7 +42,8 @@ import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/pro
 import { accessEvents, browserName, recordAccess } from "./auth/access-log.ts";
 import { InvalidPassword, isLoopback, publicMinLength, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
-import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
+import { GitHostRejected } from "./git-hosts.ts";
+import { connectedGitHubRepos, fetchGitHubAccount, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import { type CapyControl, capyProviders, dockTokenSecret, isDockToken } from "./capy.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
@@ -52,7 +56,7 @@ import { restartUnlessRunning, sleepUnlessRunning, sleepWhenDone } from "./gatew
 import { projectHost } from "./gateway/opencode-auth.ts";
 import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
 import { newToken } from "./auth/tokens.ts";
-import { githubName } from "./gateway/repos.ts";
+import { githubName, repoKey } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { putAway, str, threadActivity, type Wire } from "./gateway/types.ts";
 import { SignInError, type SignIns } from "./providers/oauth-sign-in.ts";
@@ -143,6 +147,8 @@ export interface AdminDeps {
 }
 
 export class BadRequest extends Error {}
+
+const nameRepository = "Name a GitHub repository as owner/name, or any other by its public HTTPS address.";
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 /** The dashboard asks the user, and sends the request again with what they chose. */
@@ -271,7 +277,7 @@ export class Admin {
     } catch (error) {
       if (error instanceof TooManyAttempts) return json({ error: error.message }, 429);
       if (error instanceof MoveRefused) return json({ error: error.message }, 409);
-      if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof SkillError || error instanceof McpError || error instanceof InstructionsError || error instanceof FolderNotListed) return json({ error: error.message }, 400);
+      if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof GitHostRejected || error instanceof SkillError || error instanceof McpError || error instanceof InstructionsError || error instanceof FolderNotListed) return json({ error: error.message }, 400);
       return json({ error: message(error) }, 500);
     }
   }
@@ -643,15 +649,36 @@ export class Admin {
         return json({ ok: true });
       }
     }
+    if (path === "/git-hosts/repos" && method === "GET") return json(await fleet.gitHosts.repositories());
+    if ((path === "/git-hosts" && (method === "PUT" || method === "DELETE")) || (path === "/git-hosts/check" && method === "POST")) {
+      const input = await body(request);
+      const host = text(input.host ?? "", "The host");
+      const kind = gitHostKinds.find((entry) => entry === input.kind);
+      if (method === "PUT") {
+        if (!kind) throw new BadRequest("Choose GitLab or Bitbucket.");
+        const token = text(input.token, "The token");
+        if (!token) throw new BadRequest("Paste a token.");
+        const account = await fleet.gitHosts.connect({ kind, host, email: text(input.email ?? "", "The email address"), token });
+        note("secret-changed", `${gitHostNames[kind]} token for ${account.host}`);
+      } else if (method === "DELETE") {
+        fleet.gitHosts.remove(host);
+        note("secret-removed", `Token for ${host}`);
+      } else await fleet.gitHosts.check(host);
+      fleet.emit("changed");
+      void hub.credentialsChanged().catch(() => {});
+      hub.emit("config");
+      hub.hostsChanged();
+      return json(fleet.gitHosts.list());
+    }
     if (path === "/repo-rules" && method === "PUT") {
       const { rules } = await body(request);
       if (!Array.isArray(rules)) throw new BadRequest("Send the repository rules.");
       const seen = new Set<string>();
       const parsed = rules.map((rule): RepoRule => {
-        const repo = typeof rule?.repo === "string" ? githubName(rule.repo) : undefined;
-        if (!repo) throw new BadRequest("Name each repository as owner/name.");
-        if (seen.has(repo.toLowerCase())) throw new BadRequest(`${repo} is listed twice.`);
-        seen.add(repo.toLowerCase());
+        const repo = typeof rule?.repo === "string" ? repoKey(rule.repo, (host) => fleet.gitHosts.kind(host)) : undefined;
+        if (!repo) throw new BadRequest(nameRepository);
+        if (seen.has(repoId(repo))) throw new BadRequest(`${repo} is listed twice.`);
+        seen.add(repoId(repo));
         if (rule.provider !== null && !isProvider(rule.provider)) throw new BadRequest("Unknown provider.");
         // A rule that names no provider keeps its size when the default provider changes, as it applies again on one
         // that has it (see Fleet.placement).
@@ -690,9 +717,9 @@ export class Admin {
         if (names.length) rule.env = names;
       }
       // Their values cannot be read back, and a page open since before they were added sends a list without the rule.
-      const kept = before.find((rule) => rule.env && !seen.has(rule.repo.toLowerCase()));
+      const kept = before.find((rule) => rule.env && !seen.has(repoId(rule.repo)));
       if (kept) throw new BadRequest(`${kept.repo} has environment variables of its own. Remove them first.`);
-      const signIns = (list: RepoRule[]) => JSON.stringify(list.flatMap((rule) => (rule.separate || rule.env ? [[rule.repo.toLowerCase(), rule.separate, rule.env]] : [])).sort());
+      const signIns = (list: RepoRule[]) => JSON.stringify(list.flatMap((rule) => (rule.separate || rule.env ? [[repoId(rule.repo), rule.separate, rule.env]] : [])).sort());
       const changed = signIns(before) !== signIns(parsed);
       settings.set("repoRules", parsed);
       fleet.emit("changed");
@@ -703,13 +730,15 @@ export class Admin {
     }
     // What the repository itself holds, read now: the dashboard shows it, and it can be edited from there.
     if (path === "/repo-setup" && method === "GET") {
-      const repo = githubName(new URL(request.url).searchParams.get("repo") ?? "");
-      if (!repo) throw new BadRequest("Name the repository as owner/name.");
-      return json({ file: await fetchRepoFile(repo, initFileName, initMaxBytes, await fleet.githubToken(repo), true) });
+      const repo = repoKey(new URL(request.url).searchParams.get("repo") ?? "");
+      if (!repo) throw new BadRequest(nameRepository);
+      // On a host without an API VM Bridge knows, a script saved in the dashboard is the only one.
+      const readable = githubName(repo) !== undefined || fleet.gitHosts.readsFiles(repo);
+      return json({ file: await fleet.repoFile(repo, initFileName, initMaxBytes, true), readable });
     }
     if (path === "/repo-setup/retry" && method === "POST") {
-      const repo = githubName(text((await body(request)).repo, "The repository"));
-      if (!repo) throw new BadRequest("Name the repository as owner/name.");
+      const repo = repoKey(text((await body(request)).repo, "The repository"));
+      if (!repo) throw new BadRequest(nameRepository);
       fleet.retryRepo(repo);
       return json({ ok: true });
     }
@@ -758,8 +787,8 @@ export class Admin {
     if (section === "repo-env" && ((!id && method === "PUT") || (id && !action && method === "DELETE"))) {
       const input = id ? null : await body(request);
       const added = input ? checkedVars(input.vars) : {};
-      const repo = githubName(input ? text(input.repo, "The repository") : (new URL(request.url).searchParams.get("repo") ?? ""));
-      if (!repo) throw new BadRequest("Name the repository as owner/name.");
+      const repo = repoKey(input ? text(input.repo, "The repository") : (new URL(request.url).searchParams.get("repo") ?? ""));
+      if (!repo) throw new BadRequest(nameRepository);
       const { [id ? decodeURIComponent(id) : ""]: _removed, ...rest } = repoEnvVars(secrets, repo);
       saveRepoEnvVars(settings, secrets, repo, { ...rest, ...added });
       fleet.emit("changed");
@@ -1466,7 +1495,7 @@ export class Admin {
             problem: "Marked as not trusted. VM Bridge does not wake it or send it anything.",
             distrusted: {
               at: vm.distrustedAt,
-              held: heldBy(store.given(vm.id), { github: secrets.get("github.token"), githubOwners: Object.fromEntries(githubOwners(secrets).map(({ owner, token }) => [owner, token])), env: { ...envVars(secrets), ...(vm.own && repoEnvVars(secrets, vm.own.repo)) }, agents: this.deps.agents.values() }, store.encryption),
+              held: heldBy(store.given(vm.id), { github: secrets.get("github.token"), githubOwners: Object.fromEntries(githubOwners(secrets).map(({ owner, token }) => [owner, token])), gitHosts: Object.fromEntries(fleet.gitHosts.logins().map(({ host, token }) => [host, token])), env: { ...envVars(secrets), ...(vm.own && repoEnvVars(secrets, vm.own.repo)) }, agents: this.deps.agents.values() }, store.encryption),
             },
           }),
         };
@@ -1475,7 +1504,7 @@ export class Admin {
       bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.deps.updates.status(), temporaryAddress: this.deps.updates.temporaryAddress, menubar: this.deps.menubar && { installed: this.deps.menubar.installed(), ...this.menubarInstall } },
       setup: {
         provider: Boolean(defaultProvider),
-        github: secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active,
+        github: secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active || fleet.gitHosts.list().length > 0,
         agents: agents.some((profile) => profile.inUse),
       },
       providers: settings.get("providers").map((id) => this.providerInfo(id, problems)),
@@ -1489,6 +1518,7 @@ export class Admin {
       githubAccess: fleet.githubApps.active
         ? fleet.githubRepositories().map((repo) => ({ repo, access: fleet.githubApps.reaches(repo) ? "app" : githubTokenFor(secrets, repo) ? "token" : "none" }))
         : [],
+      gitHosts: fleet.gitHosts.list(),
       agents,
       env: Object.keys(envVars(secrets)),
       settings: {

@@ -111,7 +111,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `server.removeKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.refreshProviders` | Compatible | Refreshes the agents across the fleet. With `limitsOnly`, asks one awake VM for each Codex and Claude account in use, and wakes none. |
 | `server.updateProvider` | Compatible | Updates the agent on every VM with an older version, waking those VMs. |
-| `server.discoverSourceControl` | Partial | Answered by VM Bridge: Git and GitHub only. |
+| `server.discoverSourceControl` | Partial | Answered by VM Bridge: Git, GitHub, GitLab and Bitbucket, with the accounts connected in the dashboard. |
 | `server.getProviderRuntimeModeLimits` | Partial | Awake only. |
 | `server.reportClientActivity` | Unsupported | Acknowledged and dropped. VMs never hear that the user is active, which T3 uses to decide when background work runs. |
 | `server.acceptAcpRegistryUrlAuth` | Unsupported | Refused. |
@@ -210,7 +210,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `filesystem.browse` | Partial | `/` and `/projects` are listed by VM Bridge; inside a project only while its VM is awake. |
 | `filesystem.getMetadata` | Partial | Paths on a sleeping VM come back `null`; at most 64 paths. |
-| `sourceControl.lookupRepository` | Partial | GitHub is answered by VM Bridge; other providers are unroutable. |
+| `sourceControl.lookupRepository` | Partial | GitHub, GitLab (subgroups and connected self-managed hosts too) and Bitbucket are answered by VM Bridge; other providers are unroutable. |
 | `sourceControl.publishRepository` | Compatible | Wakes the VM at `cwd`. |
 | `sourceControl.appAccess` | Unsupported | GitHub always answers `signed-out`; other providers are unroutable. |
 | `sourceControl.cloneRepository` | Unsupported | Unroutable: a destination under `/projects` matches no project. Clones go through `projectClone.start`. |

@@ -1,14 +1,12 @@
+import { hostRepository } from "../git-hosts.ts";
 import { primaryVm, type ProjectRow } from "../store.ts";
 import { message } from "../fleet.ts";
 import type { Hub } from "./hub.ts";
 import { projectRoot, repoName } from "./paths.ts";
-import { githubName, githubRepository, normalizeRemote } from "./repos.ts";
+import { githubName, githubRepository, normalizeRemote, repoIdOf } from "./repos.ts";
 import { str, type Wire } from "./types.ts";
 
-const canonical = (url: string) => {
-  const github = githubName(url);
-  return github ? `github.com/${github.toLowerCase()}` : url.replace(/\/+$/, "").replace(/\.git$/, "");
-};
+const canonical = (url: string) => repoIdOf(url) ?? url;
 
 /** How long a finished clone stays in the list, as in T3's own server. T3 announces it to each window that finds it there. */
 const doneShownMs = 30_000;
@@ -70,13 +68,13 @@ export class Clones {
 
   /** The project for a remote, if there is one. */
   find(reference: string): ProjectRow | null {
-    const url = canonical(normalizeRemote(reference));
+    const url = canonical(normalizeRemote(reference, this.hub.hostKind));
     return this.hub.store.projects().find((project) => canonical(project.url) === url) ?? null;
   }
 
   /** Adds a project for a remote, or returns the existing one. */
   add(reference: string, options: { branch?: string | null; title?: string; id?: string } = {}): ProjectRow {
-    const url = normalizeRemote(reference);
+    const url = normalizeRemote(reference, this.hub.hostKind);
     const existing = this.find(url);
     if (existing) return existing;
     if (options.branch && (!/^[\w./-]+$/.test(options.branch) || options.branch.startsWith("-") || options.branch.includes(".."))) {
@@ -101,7 +99,7 @@ export class Clones {
     return {
       projectId: project.id,
       remoteUrl: project.url,
-      repository: name ? githubRepository(name) : null,
+      repository: name ? githubRepository(name) : hostRepository(project.url, this.hub.hostKind(new URL(project.url).host)),
       destinationPath: projectRoot(project),
     };
   }

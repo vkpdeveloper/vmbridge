@@ -105,7 +105,7 @@ export class Bases {
     private readonly traffic: Traffic,
     private readonly labels: () => Record<string, string>,
     private readonly added: (provider: ProviderId) => boolean,
-    private readonly githubToken: (repository: string) => Promise<string | undefined>,
+    private readonly repoToken: (repository: string) => Promise<string | undefined>,
     /** Called when a build starts, ends, or is given up. */
     private readonly changed: () => void,
   ) {}
@@ -423,7 +423,7 @@ export class Bases {
           if (!init) return;
           await runInitScript(box, init, undefined, signal);
           // Without it the snapshot still has the tools, and new VMs clone the repository themselves.
-          const problem = await saveCheckout(box, init, init.tokenless ? undefined : await this.githubToken(init.name), signal);
+          const problem = await saveCheckout(box, init, init.tokenless ? undefined : await this.repoToken(init.name), signal);
           if (problem) this.record(provider, `clone ${init.name} into its snapshot`, "error", undefined, problem);
         });
         signal.throwIfAborted();

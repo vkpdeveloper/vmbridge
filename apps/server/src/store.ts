@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Sql, SqlValue } from "./sql.ts";
-import type { AgentKind, LaunchKind, MoveStep, PastProviderId, ProviderId, SeparateRepo, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
+import type { AgentKind, GitHostKind, LaunchKind, MoveStep, PastProviderId, ProviderId, SeparateRepo, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { UsageCopy } from "./gateway/token-usage.ts";
 import type { ScheduledTasks } from "./gateway/types.ts";
@@ -85,8 +85,8 @@ export interface MoveRow {
 
 /** Something a VM was given that works outside it too. Only a keyed fingerprint of the value is kept. */
 export interface GivenCredential {
-  kind: "github" | "github-owner" | "env" | AgentKind;
-  /** The GitHub login, the owner a GitHub token is for or the variable's name. Empty for an agent's sign-in, which its fingerprint finds. */
+  kind: "github" | "github-owner" | GitHostKind | "env" | AgentKind;
+  /** The GitHub login, the owner a GitHub token is for, the host of a GitLab or Bitbucket one or the variable's name. Empty for an agent's sign-in, which its fingerprint finds. */
   name: string;
   method: string | null;
   fingerprint: string;

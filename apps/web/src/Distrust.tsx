@@ -3,7 +3,7 @@ import { parseAsString, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { LinkSquare02Icon, SecurityWarningIcon, Tick02Icon } from "@hugeicons/core-free-icons";
-import type { AgentProfile, HeldCredential, Overview, VmInfo } from "@vmbridge/contracts";
+import { gitHostNames, type AgentProfile, type HeldCredential, type Overview, type VmInfo } from "@vmbridge/contracts";
 import { Button } from "@/components/ui/button";
 import { ContextMenuItem } from "@/components/ui/context-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -14,6 +14,7 @@ import { useAction } from "@/hooks/use-action";
 import { interrupts, moving } from "@/lib/vm-status";
 import { agentNames, ClaudeForm, CodexForm } from "./Accounts.tsx";
 import { api } from "./api.ts";
+import { tokensPage } from "./GitHosts.tsx";
 
 /** The VM the dialog is open for, in the URL, so the VM's menu can close before it opens. */
 const useDistrustVm = () => useQueryState("distrust", parseAsString);
@@ -147,10 +148,11 @@ function Held({ vm, held, overview, onClose }: { vm: VmInfo; held: HeldCredentia
 }
 
 /** Looked up as it is shown: Accounts imports the VMs page, which imports this, so its names are not there yet as this loads. */
-const kindName = (kind: HeldCredential["kind"]) => (kind === "github" || kind === "github-owner" ? "GitHub token" : kind === "env" ? "Variable" : agentNames[kind]);
+const kindName = (kind: HeldCredential["kind"]) => (kind === "github" || kind === "github-owner" ? "GitHub token" : kind === "gitlab" || kind === "bitbucket" ? `${gitHostNames[kind]} token` : kind === "env" ? "Variable" : agentNames[kind]);
 
 /** The page that revokes it. Null when only the person knows where it came from. */
-function revokeLink({ kind, method }: HeldCredential, profile?: AgentProfile): { url: string; label: string } | null {
+function revokeLink({ kind, method, name }: HeldCredential, profile?: AgentProfile): { url: string; label: string } | null {
+  if (kind === "gitlab" || kind === "bitbucket") return { url: tokensPage(kind, name), label: `Revoke on ${gitHostNames[kind]}` };
   if (method === "classic") return { url: "https://github.com/settings/tokens", label: "Revoke on GitHub" };
   if (method === "fine-grained") return { url: "https://github.com/settings/personal-access-tokens", label: "Revoke on GitHub" };
   // OpenAI has no page for one sign-in: "Log out all" under Active sessions ends them together.
@@ -207,6 +209,8 @@ function Replace({ entry, profile, onDone }: { entry: HeldCredential; profile?: 
   if (entry.kind === "github") return <NewValue label="New GitHub token" placeholder="github_pat_..." onSave={(token) => api("/github", { method: "PUT", body: { token } })} onDone={onDone} />;
   if (entry.kind === "github-owner")
     return <NewValue label={`New GitHub token for ${entry.name}`} placeholder="github_pat_..." onSave={(token) => api(`/github/owner?owner=${encodeURIComponent(entry.name)}`, { method: "PUT", body: { token } })} onDone={onDone} />;
+  if (entry.kind === "gitlab" || entry.kind === "bitbucket")
+    return <NewValue label={`New ${gitHostNames[entry.kind]} token`} placeholder="New token" onSave={(token) => api("/git-hosts", { method: "PUT", body: { kind: entry.kind, host: entry.name, token } })} onDone={onDone} />;
   if (entry.kind === "env") return <NewValue label={`New value of ${entry.name}`} multiline onSave={(value) => api(`/env/${encodeURIComponent(entry.name)}`, { method: "PUT", body: { value } })} onDone={onDone} />;
   if (!profile) return null;
   if (profile.method === "chatgpt") return <CodexForm replaces={profile.id} onDone={onDone} />;

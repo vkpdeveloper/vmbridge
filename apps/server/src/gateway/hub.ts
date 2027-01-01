@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
-import { agentFeedbackModes, type AgentFeedbackMode, type VmStats } from "@vmbridge/contracts";
+import { agentFeedbackModes, hostKind, type AgentFeedbackMode, type VmStats } from "@vmbridge/contracts";
 import { median } from "../analytics.ts";
 import type { Budget } from "../budget.ts";
 import { providers, sizeOf } from "../providers/index.ts";
@@ -201,6 +201,8 @@ function launchBranch(strategy: unknown): string | undefined {
 export class Hub extends EventEmitter<HubEvents> {
   /** Whether an awake VM waits for a task on a linked machine that only it can follow (see `LinkedTasks`). */
   awaitsLinked: (vmId: string, threads: Row[]) => boolean = () => false;
+  /** The service a git host runs, such as GitLab. The bridge sets the one that knows the connected self-managed hosts. */
+  hostKind: (host: string) => ReturnType<typeof hostKind> = hostKind;
   /** Agents' access to the other VMs. Absent where VM Bridge cannot link VMs. */
   fleetLinks?: FleetLinks;
   accountLimits?: AccountLimits;
@@ -1335,7 +1337,7 @@ export class Hub extends EventEmitter<HubEvents> {
       defaultModelSelection: null,
       defaultThreadEnvMode: "worktree",
       scripts: [],
-      repositoryIdentity: repositoryIdentity(project, root),
+      repositoryIdentity: repositoryIdentity(project, root, this.hostKind(new URL(project.url).host)),
       createdAt: at,
       updatedAt: at,
       ...this.marks.of(project.id),
@@ -2189,6 +2191,12 @@ export class Hub extends EventEmitter<HubEvents> {
     this.bump();
     this.emit("shell");
     return true;
+  }
+
+  /** An account was connected or removed, and with it what VM Bridge knows of its host, which projects' rows say. */
+  hostsChanged() {
+    this.bump();
+    this.emit("shell");
   }
 
   /** The native root, including T3's own scratch and local projects outside the catalog. */

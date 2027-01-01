@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Add01Icon, Delete02Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, hostPattern, type AgentKind, type Overview, type RepoRule } from "@vmbridge/contracts";
+import { agentKinds, gitHostNames, hostKind, hostPattern, repoParts, type AgentKind, type Overview, type RepoRule } from "@vmbridge/contracts";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldContent, FieldDescription, FieldError, FieldLabel, FieldTitle } from "@/components/ui/field";
@@ -105,6 +105,8 @@ export function RepoOptionsDialog({
   onClose: () => void;
 }) {
   const { separate, limitInternet } = rule;
+  const { host } = repoParts(rule.repo);
+  const kind = hostKind(host, overview.gitHosts);
   const provider = overview.providers.find((entry) => entry.id === (rule.provider ?? overview.defaultProvider));
   // Their disks can hold what other repositories left there.
   const reused = provider?.existingMachines === true;
@@ -144,7 +146,9 @@ export function RepoOptionsDialog({
           />
           {separate && (
             <div className="flex flex-col gap-4 border-l pl-4">
-              <Option label="Allow the GitHub token" checked={separate.github} disabled={busy} onChange={(github) => onChange({ separate: { ...separate, github } })} />
+              {kind && (
+                <Option label={`Allow the ${gitHostNames[kind]} token`} checked={separate.github} disabled={busy} onChange={(github) => onChange({ separate: { ...separate, github } })} />
+              )}
               <Field orientation="horizontal">
                 <FieldLabel htmlFor="separate-agent">Agent sign-in</FieldLabel>
                 <Select
@@ -170,7 +174,7 @@ export function RepoOptionsDialog({
             label="Limit internet access"
             description={
               limits
-                ? "New threads reach only GitHub, npm, PyPI, system packages and the agents' own services, and no MCP servers."
+                ? `New threads reach only ${kind === "github" ? "" : `${host}, `}GitHub, npm, PyPI, system packages and the agents' own services, and no MCP servers.`
                 : limitInternet
                   ? `New threads cannot start: ${provider?.label ?? "the provider"} cannot limit it.`
                   : `Not available on ${provider?.label ?? "this provider"}.`

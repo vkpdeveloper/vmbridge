@@ -1,3 +1,5 @@
+import { gitHostNames, hostKind, repoId, repoParts } from "@vmbridge/contracts";
+import type { GitHosts } from "../git-hosts.ts";
 import { githubHeaders, type GitHubToken } from "../github.ts";
 import type { ProjectRow } from "../store.ts";
 import type { Wire } from "./types.ts";
@@ -5,7 +7,8 @@ import type { Wire } from "./types.ts";
 /** `owner/name` for a github.com URL or shorthand (`owner/name`, `git@github.com:owner/name`). */
 export function githubName(reference: string): string | undefined {
   const trimmed = reference.trim().replace(/^(?:git@github\.com:|ssh:\/\/git@github\.com\/)/i, "");
-  if (/^[\w.-]+\/[\w.-]+$/.test(trimmed)) return trimmed.replace(/\.git$/, "");
+  // No GitHub owner has a dot: `git.example.com/app` is a repository on another host.
+  if (/^[\w-]+\/[\w.-]+$/.test(trimmed)) return trimmed.replace(/\.git$/, "");
   const url = URL.parse(trimmed);
   const name = url?.pathname.replace(/^\/|\/+$/g, "").replace(/\.git$/, "");
   if (url?.hostname === "github.com" && name && /^[\w.-]+\/[\w.-]+$/.test(name)) return name;
@@ -18,32 +21,80 @@ export const githubRepository = (name: string) => ({
   sshUrl: `git@github.com:${name}.git`,
 });
 
-export function repositoryIdentity(project: Pick<ProjectRow, "url">, workspaceRoot: string) {
+export function repositoryIdentity(project: Pick<ProjectRow, "url">, workspaceRoot: string, kind = hostKind(new URL(project.url).host)) {
   const url = new URL(project.url);
   const path = url.pathname.replace(/\/+$/, "").replace(/\.git$/, "");
-  const [owner, name] = path.slice(1).split("/");
-  const github = url.hostname === "github.com" && owner && name;
+  const segments = path.slice(1).split("/");
+  // GitLab nests projects in groups. T3 takes the first one as the owner.
+  const [owner, name] = [segments[0], segments.at(-1)];
+  const known = kind && segments.length > 1 && owner && name;
   return {
-    canonicalKey: url.host + (github ? path.toLowerCase() : path),
+    canonicalKey: known && kind !== "github" ? url.hostname + path.toLowerCase() : url.host + (known ? path.toLowerCase() : path),
     locator: { source: "git-remote", remoteName: "origin", remoteUrl: project.url },
     rootPath: workspaceRoot,
     webUrl: url.origin + path,
     displayName: path.slice(1),
-    ...(github ? { provider: "github", owner, name } : {}),
+    ...(known ? { provider: kind, owner, name } : {}),
   };
 }
 
-/** Accepts only plain HTTPS remotes on public hosts, so nothing odd reaches `git clone` on a VM. */
-export function normalizeRemote(reference: string): string {
+/** The HTTPS address of an SSH remote, as VMs have no SSH key. GitLab and Bitbucket also serve SSH under other names. */
+function overHttps(reference: string) {
+  const [, host, path] = /^ssh:\/\/git@([\w.-]+)(?::\d+)?\/(.+)$/i.exec(reference) ?? /^git@([\w.-]+):\/?(.+)$/i.exec(reference) ?? [];
+  return host ? `https://${host.replace(/^(?:alt)?ssh\.(?=(?:gitlab\.com|bitbucket\.org)$)/i, "")}/${path}` : reference;
+}
+
+/**
+ * Accepts only plain HTTPS remotes on public hosts, so nothing odd reaches `git clone` on a VM. `kindOf` can know more of
+ * hosts than their name says, such as a connected GitLab.
+ */
+export function normalizeRemote(reference: string, kindOf: (host: string) => ReturnType<typeof hostKind> = hostKind): string {
   const github = githubName(reference);
   if (github) return `https://github.com/${github}.git`;
-  const url = URL.parse(reference.trim());
+  const url = URL.parse(overHttps(reference.trim()));
   if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash || !/^\/[\w./-]+$/.test(url.pathname)) {
     throw new Error("Use an HTTPS repository URL, such as https://github.com/owner/repo.");
   }
   if (!publicHost(url.hostname)) throw notPublic();
-  return url.href;
+  const kind = kindOf(url.host);
+  if (kind !== "gitlab" && kind !== "bitbucket") return url.href;
+  // One address for each repository, from that of any of its pages too. Without the suffix GitLab answers git with a redirect.
+  const path = url.pathname.replace(/\/-\/.*$/, "").split("/").filter(Boolean);
+  if (path.length < 2) throw new Error(`Use the repository's address, such as https://${url.host}/${kind === "gitlab" ? "group/project" : "workspace/repository"}.`);
+  return `https://${url.host}/${(kind === "gitlab" ? path : path.slice(0, 2)).join("/").replace(/\.git$/, "")}.git`;
 }
+
+/**
+ * What a repository is called in rules and in what VM Bridge saves about it: `owner/name` on GitHub, else `host/path`.
+ * Takes an address, or that name itself. Undefined for anything VMs would not clone.
+ */
+export function repoKey(reference: string, kindOf?: Parameters<typeof normalizeRemote>[1]): string | undefined {
+  const typed = reference.trim();
+  const address = /^(?:[\w-]+(?:\.[\w-]+)+\.?|\[[\da-f:]+\])(?::\d+)?\//i.test(typed) ? `https://${typed}` : typed;
+  const github = githubName(address);
+  if (github) return github;
+  try {
+    const { host, pathname } = new URL(normalizeRemote(address, kindOf));
+    return host + pathname.replace(/\/{2,}/g, "/").replace(/\/$/, "").replace(/\.git$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+/** The `repoId` of a repository, by its address or name. */
+export function repoIdOf(reference: string) {
+  const key = repoKey(reference);
+  return key && repoId(key);
+}
+
+/** Where a repository named by `repoKey` is cloned from. */
+export function repoUrl(key: string) {
+  const { host, path } = repoParts(key);
+  return `https://${host}/${path}.git`;
+}
+
+/** The user name git gives beside a token. GitHub documents this one for an app's, and it and GitLab take any for a saved one. */
+export const gitUser = (host: string) => (host === "bitbucket.org" ? "x-bitbucket-api-token-auth" : "x-access-token");
 
 const notPublic = () => new Error("VM Bridge reads repositories on public HTTPS hosts only.");
 
@@ -132,6 +183,7 @@ export class RemoteBranches {
   constructor(
     private readonly githubToken: GitHubToken,
     private readonly resolve?: Resolve,
+    private readonly gitHosts?: Pick<GitHosts, "token" | "kind">,
   ) {}
 
   async check(url: string) {
@@ -153,7 +205,13 @@ export class RemoteBranches {
 
   private async lookup(url: string): Promise<Branches> {
     const github = githubName(url);
-    if (!github) return lsRemote(url, { resolve: this.resolve });
+    if (!github) {
+      const { host } = new URL(url);
+      const token = this.gitHosts?.token(host);
+      // GitLab answers git with a redirect without the suffix, which a request with a token does not follow.
+      const address = token ? `${url.replace(/\/+$/, "").replace(/\.git$/, "")}.git` : url;
+      return lsRemote(address, { token, host, resolve: this.resolve });
+    }
     // Git's own protocol lists every branch in one request and has no API rate limit. The REST API is the fallback,
     // and explains a private or missing repository better.
     const token = await this.githubToken(github);
@@ -238,6 +296,8 @@ export class RemoteBranches {
   async status(project: ProjectRow, cwd: string, branch = project.branch) {
     const branches = await this.branches(project.url).catch(() => null);
     const refName = branch ?? branches?.defaultBranch ?? null;
+    const { host } = new URL(project.url);
+    const kind = this.gitHosts ? this.gitHosts.kind(host) : hostKind(host);
     return {
       isRepo: true,
       hasPrimaryRemote: true,
@@ -245,7 +305,7 @@ export class RemoteBranches {
       refName,
       hasWorkingTreeChanges: false,
       workingTree: { rootPath: cwd, files: [], insertions: 0, deletions: 0 },
-      ...(githubName(project.url) ? { sourceControlProvider: { kind: "github", name: "GitHub", baseUrl: "https://github.com" } } : {}),
+      ...(kind ? { sourceControlProvider: { kind, name: kind === "gitlab" && host !== "gitlab.com" ? "GitLab Self-Hosted" : gitHostNames[kind], baseUrl: `https://${host}` } } : {}),
     };
   }
 }
@@ -330,12 +390,12 @@ async function readCapped(response: Response): Promise<Uint8Array> {
 }
 
 /** Refuses a URL that is not HTTPS to a public host, or whose name resolves to any address that is not public. */
-async function checkPublic(target: string, resolve: Resolve | undefined) {
+export async function checkPublic(target: string, resolve: Resolve | undefined) {
   const url = URL.parse(target);
   if (url?.protocol !== "https:" || url.username || url.password || !publicHost(url.hostname)) throw notPublic();
   if (!resolve || url.hostname.startsWith("[") || /^[\d.]+$/.test(url.hostname)) return;
   const addresses = await resolve(url.hostname).catch(() => []);
-  if (addresses.length === 0) throw new Error("Could not read the repository's branches.");
+  if (addresses.length === 0) throw new Error(`Could not find ${url.hostname}.`);
   if (!addresses.every(publicAddress)) throw notPublic();
 }
 
@@ -343,15 +403,15 @@ async function checkPublic(target: string, resolve: Resolve | undefined) {
  * What `git ls-remote --symref <url> HEAD refs/heads/*` prints, read over git's HTTP protocol with fetch, so it runs
  * wherever VM Bridge does. HTTPS only and never prompts. Like git, it asks for protocol version 2, which lists only
  * branches, reads version 0's full list from servers without it, and reads a static ("dumb") server's refs file when
- * the answer is not the smart protocol's. `token` goes to github.com only. Every host it talks to must be public, and
- * with `resolve`, so must every address the host's name resolves to.
+ * the answer is not the smart protocol's. `token` goes to `host` only, github.com unless it says another. Every host it
+ * talks to must be public, and with `resolve`, so must every address the host's name resolves to.
  */
-export async function lsRemote(url: string, options: { token?: string; resolve?: Resolve } = {}): Promise<Branches> {
+export async function lsRemote(url: string, options: { token?: string; host?: string; resolve?: Resolve } = {}): Promise<Branches> {
   const parsed = URL.parse(url);
   if (parsed?.protocol !== "https:" || parsed.username || parsed.password) throw new Error("Only HTTPS repositories can be read.");
   let base = parsed.href.replace(/\/+$/, "");
   const headers: Record<string, string> = { "git-protocol": "version=2", "user-agent": "git/vmbridge" };
-  if (options.token && parsed.hostname === "github.com") headers.authorization = `Basic ${btoa(`x-access-token:${options.token}`)}`;
+  if (options.token && parsed.host === (options.host ?? "github.com")) headers.authorization = `Basic ${btoa(`${gitUser(parsed.host)}:${options.token}`)}`;
   const request = async (path: string, init: RequestInit = {}, initial = false) => {
     let target = `${base}${path}`;
     for (let hop = 0; ; hop++) {
@@ -365,7 +425,7 @@ export async function lsRemote(url: string, options: { token?: string; resolve?:
       }).catch(() => null);
       const location = response && response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
       // Like git, only the first request follows redirects, and later ones go where it ended up. A request carrying
-      // the token follows none, so the token cannot leave github.com.
+      // the token follows none, so the token cannot leave its host.
       if (location && initial && hop < maxRedirects && !headers.authorization) {
         await response?.body?.cancel();
         // An unparsable location fails the public check on the next hop.

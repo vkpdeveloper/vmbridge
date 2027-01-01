@@ -39,6 +39,7 @@ import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { PreviewTabs, type Visit } from "./preview-tabs.ts";
 import { tunnelScope } from "./preview.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
+import { hostProviders, lookupHostRepository } from "./source-control.ts";
 import { settled, str, threadsOf, type Projection, type Row, type Shell, type Wire } from "./types.ts";
 import { workflowHandlers } from "./workflows.ts";
 
@@ -770,19 +771,22 @@ export class Rpc {
             detail: none,
           },
         },
+        ...hostProviders(this.hub.fleet.gitHosts),
       ],
     };
   }
 
   private async lookupRepository(call: Call) {
-    if (call.payload.provider !== "github") return this.forward(call);
+    const { provider } = call.payload;
+    if (provider !== "github" && provider !== "gitlab" && provider !== "bitbucket") return this.forward(call);
     try {
+      if (provider !== "github") return this.reply(call, await lookupHostRepository(this.hub.fleet.gitHosts, this.branches, provider, String(call.payload.repository ?? "")));
       const name = githubName(String(call.payload.repository ?? ""));
       if (!name) throw new Error("Enter the GitHub owner and repository name.");
       await this.branches.check(`https://github.com/${name}.git`);
       this.reply(call, githubRepository(name));
     } catch (error) {
-      call.client.send(tagged(call.id, { _tag: "SourceControlRepositoryError", provider: "github", operation: "lookupRepository", detail: message(error) }));
+      call.client.send(tagged(call.id, { _tag: "SourceControlRepositoryError", provider, operation: "lookupRepository", detail: message(error) }));
     }
   }
 

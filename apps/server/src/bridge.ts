@@ -79,7 +79,8 @@ export function openBridge(runtime: BridgeRuntime) {
   const fleet = new Fleet(store, settings, secrets, traffic, agents, skills, runtime.openSocket);
   const signIns: SignIns = { boat: new OAuthSignIn(boatApp, secrets), house: new OAuthSignIn(houseApp, secrets) };
   fleet.signIns = signIns;
-  fleet.readInitFile = async (repo, hadOne) => fetchRepoFile(repo, initFileName, initMaxBytes, await fleet.githubToken(repo), hadOne);
+  fleet.gitHosts.resolve = runtime.resolve;
+  fleet.readInitFile = (repo, hadOne) => fleet.repoFile(repo, initFileName, initMaxBytes, hadOne);
   fleet.readWorkflow = async (repo, path) => fetchRepoFile(repo, path, workflowMaxBytes, await fleet.githubToken(repo));
   skills.on("changed", () => {
     fleet.emit("changed");
@@ -102,13 +103,14 @@ export function openBridge(runtime: BridgeRuntime) {
   const pullRequests = new PullRequests(githubToken, () => fleet.emit("changed"));
   const usage = new Usage(store, () => fleet.connected(), (vmId) => fleet.waitingForMachine(vmId));
   for (const event of ["changed", "awake", "offline"] as const) fleet.on(event, () => usage.sync());
-  const branches = new RemoteBranches(githubToken, runtime.resolve);
+  const branches = new RemoteBranches(githubToken, runtime.resolve, fleet.gitHosts);
   const files = new FileTrees(db, githubToken, branches);
   fleet.paths = (project) => files.paths(project);
   const budget = new Budget(settings, usage);
   fleet.refusal = (provider) => (isFree(provider) ? null : budget.refusal());
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);
   hub.accountLimits = new AccountLimits(hub, agents);
+  hub.hostKind = (host) => fleet.gitHosts.kind(host);
   const facts = new VmFacts(store, budget, fleet, (vmId) => hub.fleetLinks?.reach(vmId));
   agents.onChange = () => {
     fleet.emit("changed");

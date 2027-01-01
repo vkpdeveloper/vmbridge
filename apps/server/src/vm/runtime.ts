@@ -2,13 +2,15 @@ import { createHash } from "node:crypto";
 import type { AgentSecrets } from "../agent-auth/profiles.ts";
 import type { Encryption } from "../encryption.ts";
 import { refusedRuleOff } from "../gateway/storage-cleanup.ts";
+import type { GitHostLogin } from "../git-hosts.ts";
 import type { OwnerToken } from "../github-app.ts";
 import type { Box } from "../providers/index.ts";
 import { isNewer } from "../release.ts";
 import agents from "./agents/package.json" with { type: "json" };
+import { gitValue, hostGitConfig, hostSignIns } from "./git-hosts.ts";
+import { quote, root } from "./paths.ts";
 
-/** Everything VM Bridge installs or keeps lives here, on the disk that survives sleep. */
-export const root = "/workspace/.vmbridge";
+export { quote, root };
 export const t3Port = 3773;
 /** Where T3 describes itself to anyone, so an answer there means it is up. */
 export const descriptorPath = "/.well-known/t3/environment";
@@ -28,9 +30,6 @@ export const listenHost = `"$([ -e ${root}/${claimFile} ] && echo 127.0.0.1 || e
  * shells' own files, which T3 and its agents never read. Last, so nothing there hides a tool the VM has.
  */
 export const vmPath = `${root}/node/bin:${root}/npm/bin:${root}/gh/bin:${root}/antigravity/bin:$PATH:$HOME/.local/bin`;
-
-/** `value` as one word for any POSIX shell, whatever it holds. A shell word cannot hold a NUL byte. */
-export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 /** In a checkout that still lacks its repository's other branches and tags (see `fetchRestProgram`). */
 export const partialClone = ".git/vmbridge-partial";
@@ -155,6 +154,8 @@ export interface VmCredentials extends AgentSecrets {
    * hour, so nothing keeps them in its environment. The owner `*`, which comes last, stands for every other one.
    */
   githubTokens?: OwnerToken[];
+  /** The GitLab and Bitbucket accounts of the hosts whose repositories are on this VM. */
+  gitHosts?: GitHostLogin[];
   /** Environment variables set in the dashboard. Absent rather than empty, so having none leaves the fingerprint as it was. */
   env?: Record<string, string>;
 }
@@ -174,6 +175,9 @@ const providerVars = [
   "OPENCODE_API_KEY",
 ];
 
+/** T3's names for Bitbucket's account. Not among those above: the setup script holds these, and a change to it runs setup again on every VM. */
+const bitbucketVars = ["T3CODE_BITBUCKET_EMAIL", "T3CODE_BITBUCKET_API_TOKEN"];
+
 /** The variables VM Bridge sets itself. Every name in here is reserved: the dashboard cannot set it. */
 function managedVars(credentials: VmCredentials): Record<string, string | undefined> {
   return {
@@ -192,8 +196,13 @@ function managedVars(credentials: VmCredentials): Record<string, string | undefi
     ANTHROPIC_AUTH_TOKEN: credentials.anthropicAuthToken,
     ANTHROPIC_BASE_URL: credentials.anthropicBaseUrl,
     OPENCODE_API_KEY: credentials.opencodeApiKey,
+    // T3 speaks to Bitbucket itself, which has no CLI, and reads its account only as it starts.
+    T3CODE_BITBUCKET_EMAIL: bitbucketLogin(credentials)?.email,
+    T3CODE_BITBUCKET_API_TOKEN: bitbucketLogin(credentials)?.token,
   };
 }
+
+const bitbucketLogin = ({ gitHosts }: VmCredentials) => gitHosts?.find(({ kind }) => kind === "bitbucket");
 
 /**
  * Names the dashboard cannot set: those VM Bridge sets or clears, and those that would break shells, T3 or the
@@ -266,18 +275,15 @@ function envFile(credentials: VmCredentials, fingerprint: string) {
   return `${lines.join("\n")}\n`;
 }
 
-/** A git config value, quoted so names with spaces, quotes or `#` survive. */
-const gitValue = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-
 /**
  * Git setup every VM includes from its global config. The empty helper drops any credential helper
  * the provider set for github.com, so git only ever uses VM Bridge's token.
  */
-function gitConfig({ github, githubOwners, githubTokens }: VmCredentials) {
+function gitConfig({ github, githubOwners, githubTokens, gitHosts = [] }: VmCredentials) {
   const hasGitHub = Boolean(github || githubOwners?.length || githubTokens);
   const lines = ['[credential "https://github.com"]', "\thelper ="];
   if (hasGitHub) lines.push("\tuseHttpPath = true", `\thelper = !bash ${root}/github-owners`);
-  const author = github ?? githubOwners?.find((entry) => entry.email);
+  const author = github ?? githubOwners?.find((entry) => entry.email) ?? gitHosts[0];
   if (author?.email) {
     lines.push(
       "[user]",
@@ -293,6 +299,7 @@ function gitConfig({ github, githubOwners, githubTokens }: VmCredentials) {
       "\tinsteadOf = ssh://git@github.com/",
     );
   }
+  lines.push(...hostGitConfig(gitHosts));
   return `${lines.join("\n")}\n`;
 }
 
@@ -932,10 +939,13 @@ export async function check(box: Box, command: string, what: string, timeoutMs =
 /**
  * Identifies the sign-ins and variables a T3 server starts with, to tell when a running one has older ones. Codex counts by
  * sign-in rather than by auth.json, which changes every time its tokens refresh and needs no restart. A GitHub App's
- * tokens do not count either: git and gh read them on each run.
+ * tokens and those of other git hosts do not count either: git, gh and glab read them on each run. Bitbucket's does, as
+ * T3 has it in its environment.
  */
 export function credentialsFingerprint(credentials: VmCredentials, encryption: Encryption) {
-  const { codexAuthJson: _refreshes, githubTokens: _renews, ...rest } = credentials;
+  const { codexAuthJson: _refreshes, githubTokens: _renews, gitHosts: _read, ...others } = credentials;
+  const bitbucket = bitbucketLogin(credentials);
+  const rest = { ...others, ...(bitbucket && { bitbucket: [bitbucket.email, bitbucket.token] }) };
   // Older agents need one idle restart to inherit the permanent gh wrapper and Antigravity CLI on PATH.
   return encryption.fingerprint(JSON.stringify({ ghWrapper: 1, antigravityBin: 1, ...rest }));
 }
@@ -1007,7 +1017,7 @@ export async function runProgram(box: Box, body: string, what: string, timeoutMs
 
 /** The sign-in files to write, Codex's aside, and those to delete because their sign-in is gone. */
 function signIns(credentials: VmCredentials, fingerprint: string) {
-  const { github, githubOwners, githubTokens, codexAuthJson } = credentials;
+  const { github, githubOwners, githubTokens, gitHosts = [], codexAuthJson } = credentials;
   const hasGitHub = Boolean(github || githubOwners?.length || githubTokens);
   const files: Record<string, string> = {
     [`${root}/env`]: envFile(credentials, fingerprint),
@@ -1018,12 +1028,15 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
     files[`${root}/github-owners`] = githubHelper;
     files[gitCredentialsPath] = ownerCredentials(credentials);
   }
+  const hosts = hostSignIns(gitHosts);
+  // Before gitconfig too, which names their helper.
+  Object.assign(files, hosts.files);
   files[gitConfigPath] = gitConfig(credentials);
   // Older versions kept the GitHub token in `github` too.
   const removed = [`${root}/github`];
   if (!hasGitHub) removed.push(gitCredentialsPath, `${root}/github-owners`);
   if (!codexAuthJson) removed.push(codexAuthPath);
-  return { files, cleanup: `rm -f ${removed.join(" ")}` };
+  return { files, cleanup: `rm -f ${removed.join(" ")}\n${hosts.cleanup}`, start: hosts.start };
 }
 
 /**
@@ -1031,14 +1044,17 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
  * agents get them from T3's environment, so only once T3 restarts.
  */
 export async function writeCredentials(box: Box, credentials: VmCredentials, fingerprint: string) {
-  const { files, cleanup } = signIns(credentials, fingerprint);
+  const { files, cleanup, start } = signIns(credentials, fingerprint);
   if (credentials.codexAuthJson) files[codexAuthPath] = credentials.codexAuthJson;
-  await runProgram(box, ["umask 077", put, ...withCodexAddress(credentials.codexBaseUrl, [writes(files), cleanup])].join("\n"), "Writing sign-ins");
+  await runProgram(box, ["umask 077", put, ...withCodexAddress(credentials.codexBaseUrl, [writes(files), cleanup]), start].join("\n"), "Writing sign-ins");
 }
 
-/** Replaces the GitHub App tokens on a VM. Git and gh read them on their next command. */
-export async function writeGitHubTokens(box: Box, tokens: OwnerToken[]) {
-  await runProgram(box, ["umask 077", put, writes({ [gitCredentialsPath]: ownerCredentials({ githubTokens: tokens }) })].join("\n"), "Writing GitHub tokens");
+/** Replaces the tokens git and the hosts' CLIs read on each run: a GitHub App's, and those for GitLab and Bitbucket. */
+export async function writeGitTokens(box: Box, credentials: VmCredentials) {
+  const { files, cleanup, start } = hostSignIns(credentials.gitHosts ?? []);
+  if (credentials.githubTokens) files[gitCredentialsPath] = ownerCredentials(credentials);
+  files[gitConfigPath] = gitConfig(credentials);
+  await runProgram(box, ["umask 077", put, writes(files), cleanup, start].join("\n"), "Writing git tokens");
 }
 
 /** What `startT3` needs to know about a T3 server, as found in the VM. */
@@ -1086,7 +1102,7 @@ const t3Status = (report: Map<string, string>): T3Status => ({
  * `fingerprint` is the credentials' `credentialsFingerprint`, which T3 records when it starts with them.
  */
 export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string, signal?: AbortSignal): Promise<PreparedVm> {
-  const { files, cleanup } = signIns(credentials, fingerprint);
+  const { files, cleanup, start } = signIns(credentials, fingerprint);
   const stamp = setupStamp(t3Version);
   // A new name each time, as for `put`.
   const incoming = `${codexAuthPath}.incoming-${crypto.randomUUID()}`;
@@ -1098,7 +1114,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     writes({ [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
     // Packages run scripts of their own as they install, so every install comes before the sign-ins and the dashboard's
     // variables are written and read. The shell may hold an earlier set already, when it is a login shell.
-    `unset ${[...providerVars, ...Object.keys(credentials.env ?? {}).filter((name) => !envNameProblem(name))].join(" ")}`,
+    `unset ${[...providerVars, ...bitbucketVars, ...Object.keys(credentials.env ?? {}).filter((name) => !envNameProblem(name))].join(" ")}`,
     toolPath,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
     `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
@@ -1106,6 +1122,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     // installed, and T3 would list OpenCode as broken.
     ...(credentials.opencodeApiKey ? [installOpenCode] : []),
     writes(files),
+    start,
     `. ${root}/env`,
     `if command -v agy >/dev/null 2>&1 || command -v antigravity >/dev/null 2>&1; then node -e ${quote(enableAntigravityScript)} ${t3SettingsPath}; fi`,
     ...(credentials.opencodeApiKey ? [`node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`] : []),

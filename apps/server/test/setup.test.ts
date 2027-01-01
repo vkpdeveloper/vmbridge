@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
 import agents from "../src/vm/agents/package.json" with { type: "json" };
-import { clearCaches, partialClone, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, writeCredentials, writeGitHubTokens, type VmCredentials } from "../src/vm/runtime.ts";
+import { clearCaches, partialClone, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, writeCredentials, writeGitTokens, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set, nodejs.org from the folder NODE_DIST, and Google's from AGY_DIST. Everything else fails, as GitHub's API
@@ -237,7 +237,7 @@ describe("VM setup", () => {
       env: { DATABASE_URL: "s3cr3t-dashboard" },
     };
     // The shell that starts setup can hold an earlier set, as login shells read the env file.
-    Object.assign(env, { GH_TOKEN: "s3cr3t-shell", DATABASE_URL: "s3cr3t-shell", IMAGE_NODE_HOME: "/opt/node" });
+    Object.assign(env, { GH_TOKEN: "s3cr3t-shell", T3CODE_BITBUCKET_EMAIL: "s3cr3t-shell", T3CODE_BITBUCKET_API_TOKEN: "s3cr3t-shell", DATABASE_URL: "s3cr3t-shell", IMAGE_NODE_HOME: "/opt/node" });
     // OpenCode's CLI installs in the background, past the point where the sign-ins are written.
     writeFileSync(join(dir, "bin", "setsid"), "#!/bin/sh\n", { mode: 0o755 });
     await prepareVm(box, "1.0.0", credentials, "fingerprint");
@@ -595,7 +595,7 @@ exec /bin/mv "$@"
     expect(run("gh pr list")).toBe("own-1");
 
     // An hour later: nothing restarts, and the next command has the new token.
-    await writeGitHubTokens(box, [{ owner: "octo", token: "own-2" }, { owner: "acme", token: "work-2" }]);
+    await writeGitTokens(box, { githubTokens: [{ owner: "octo", token: "own-2" }, { owner: "acme", token: "work-2" }] });
     expect([password("https://github.com/acme/app"), run("gh pr list -R acme/app")]).toEqual(["work-2", "work-2"]);
     for (const file of ["env", "gitconfig", "github-owners", "github-bin/gh"]) expect(readFileSync(vmFile(file), "utf8")).not.toMatch(/own-|work-/);
     expect([statSync(vmFile("git-credentials")).mode & 0o777, statSync(vmFile("github-bin/gh")).mode & 0o777]).toEqual([0o600, 0o700]);
