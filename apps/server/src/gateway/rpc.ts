@@ -17,6 +17,7 @@ import { DeviceFence, isLimited, NotAllowed, refusedProject } from "./device-acc
 import { Diagnostics } from "./diagnostics.ts";
 import type { FileTrees } from "./files.ts";
 import { onlyFields, threadStamp } from "./saved.ts";
+import { withoutFiles } from "./saved-changes.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
 import { shellChanges } from "./shell-changes.ts";
 import { SleepingPullRequests, type PullRequestList } from "./sleeping-pull-requests.ts";
@@ -66,7 +67,7 @@ interface Call {
 }
 
 const success = (requestId: RequestId, value: unknown) => ({ _tag: "Exit", requestId, exit: { _tag: "Success", value } });
-const defect = (requestId: RequestId, text: string) => ({
+const defect = (requestId: RequestId, text: string | { message: string }) => ({
   _tag: "Exit",
   requestId,
   exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: text }] },
@@ -386,11 +387,7 @@ export class Rpc {
         await this.awakeAnswers(call.tag, () => call.payload);
         this.reply(call, null);
       },
-      // A project with no awake checkout has no changes to show, as its VCS status already says.
-      "review.getDiffPreview": (call) => {
-        const target = this.unreachableProject(call);
-        return target ? this.reply(call, { cwd: target.cwd, generatedAt: new Date().toISOString(), sources: [] }) : this.forward(call);
-      },
+      "review.getDiffPreview": (call) => this.diffPreview(call),
       // Servers listening on awake VMs, which T3 Code offers to open, on ports that tell them apart (see `LocalServers`).
       subscribeDiscoveredLocalServers: (call) => {
         const stop = this.localServers.follow(call.payload.configuredUrls, (list) => this.chunk(call, list));
@@ -837,7 +834,7 @@ export class Rpc {
 
   /**
    * The checkout a request's `cwd` points into, when no VM can answer for it right now: a project root whose primary
-   * VM is not awake, or a thread's worktree on a VM that is not.
+   * VM is not awake, or a thread's worktree on a VM that is not. `vmId` is the VM that has it, if any does yet.
    */
   private unreachableProject(call: Call) {
     const cwd = str(call.payload.cwd);
@@ -848,12 +845,34 @@ export class Rpc {
       // While its other branches are still being fetched, only the remote can list them.
       const listing = call.tag === "vcs.listRefs" && primary?.checkoutPath && this.hub.fleet.partialClone(primary.vmId, primary.checkoutPath);
       if (primary?.checkoutPath && this.hub.fleet.backend(primary.vmId) && !listing) return undefined;
-      return { project, cwd, branch: project.branch };
+      return { project, cwd, branch: project.branch, vmId: primary?.checkoutPath ? primary.vmId : undefined };
     }
     const vmId = vmForPath(cwd);
     if (!vmId || this.hub.fleet.backend(vmId)) return undefined;
     const checkout = this.hub.checkoutAt(cwd, vmId);
-    return checkout && { project: checkout.project, cwd, branch: checkout.branch };
+    return checkout && { project: checkout.project, cwd, branch: checkout.branch, vmId };
+  }
+
+  /** The status a checkout had as its VM went to sleep, as clients see it. */
+  private savedStatus(cwd: string, vmId: string | undefined) {
+    const checkout = vmId && this.hub.savedCheckout(cwd, vmId);
+    if (!vmId || !checkout) return undefined;
+    const saved = this.hub.changes.status(vmId, checkout);
+    return saved && (this.hub.out(saved, vmId) as typeof saved);
+  }
+
+  /** The diff of a checkout on a sleeping VM is the one it had as it went to sleep. */
+  private diffPreview(call: Call) {
+    const target = this.unreachableProject(call);
+    if (!target) return this.forward(call);
+    const { cwd, vmId } = target;
+    // On no VM yet, so nothing in it can have changed.
+    if (!vmId) return this.reply(call, { cwd, generatedAt: new Date().toISOString(), sources: [] });
+    const checkout = this.hub.savedCheckout(cwd, vmId);
+    const saved = checkout && this.hub.changes.preview(vmId, checkout, call.payload);
+    if (saved) return this.reply(call, this.hub.out(saved, vmId));
+    // No sources would read as no changes. T3's clients show the message of a defect only when it is an error's.
+    call.client.send(defect(call.id, { message: "This VM is asleep, so its changes cannot be shown now. Sending a message wakes it." }));
   }
 
   /**
@@ -906,6 +925,8 @@ export class Rpc {
     if (!target) return this.forward(call);
     if (call.tag === "vcs.refreshBranch") return this.reply(call, null);
     if (call.tag === "vcs.refreshStatus") {
+      const saved = this.savedStatus(target.cwd, target.vmId);
+      if (saved) return this.reply(call, { ...saved.local, ...saved.remote });
       const local = await this.branches.status(target.project, target.cwd, target.branch);
       return this.reply(call, { ...local, hasUpstream: false, aheadCount: 0, behindCount: 0, pr: null });
     }
@@ -946,9 +967,12 @@ export class Rpc {
         // A thread's worktree reads as its thread's branch.
         const checkout = current ? { project: current, branch: current.branch } : routed ? this.hub.checkoutAt(cwd, routed) : undefined;
         if (!checkout) return;
-        const local = await this.branches.status(checkout.project, cwd, checkout.branch);
+        const saved = this.savedStatus(cwd, vmId);
+        const status = saved?.local ?? (await this.branches.status(checkout.project, cwd, checkout.branch));
         if (closed || serial !== generation) return;
-        this.chunk(call, call.tag === "subscribeVcsBranch" ? { isRepo: local.isRepo, refName: local.refName } : { _tag: "snapshot", local, remote: null });
+        if (call.tag === "subscribeVcsBranch") return this.chunk(call, { isRepo: status.isRepo, refName: status.refName });
+        const local = saved && call.payload.omitWorkingTreeFiles === true ? withoutFiles(saved.local) : status;
+        this.chunk(call, { _tag: "snapshot", local, remote: saved?.remote ?? null });
       }
     };
     const onLifecycle = (vmId: string) => {

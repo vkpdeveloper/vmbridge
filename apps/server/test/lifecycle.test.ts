@@ -5365,6 +5365,35 @@ describe("idle sleep", () => {
     expect((await search("/workspace/app"))?.entries).toEqual([{ path: "untracked.md", kind: "file" }]);
   });
 
+  test("saves what is uncommitted as it goes to sleep, and a T3 that does not answer cannot hold the sleep up", async () => {
+    const { fleet, hub, store, t3, events } = idleFleet();
+    hub.sleepSaveMs = 100;
+    const vm = await fleet.create();
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    const checkout = { projectId: "p1", path: "/workspace/app" };
+    let answers = true;
+    t3.state.answer = (tag, { cwd }) => {
+      if (tag === "vcs.refreshStatus") return answers ? { isRepo: true, refName: "main", hasWorkingTreeChanges: true, workingTree: { rootPath: cwd, files: [{ path: "a.ts" }] } } : open;
+      if (tag === "review.getDiffPreview") return { cwd, sources: [{ kind: "working-tree", diff: "diff" }] };
+      return /subscribe/i.test(tag) ? open : null;
+    };
+    await fleet.ensure(vm.id);
+    await hub.sweep(later());
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    expect(hub.changes.status(vm.id, checkout)?.local).toMatchObject({ hasWorkingTreeChanges: true });
+    expect(hub.changes.preview(vm.id, checkout, {})?.sources).toHaveLength(1);
+
+    answers = false;
+    await fleet.ensure(vm.id);
+    const started = Date.now();
+    await hub.sweep(later());
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(events).toEqual(["create", "wake", "sleep", "wake", "sleep"]);
+    expect(hub.changes.status(vm.id, checkout)).toBeUndefined();
+  });
+
   test("a request arriving once the VM is going to sleep waits for it, then wakes the VM", async () => {
     const { fleet, hub, driver, events } = idleFleet();
     const vm = await fleet.create();

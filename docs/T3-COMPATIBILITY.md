@@ -155,7 +155,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `subscribeWorktreeSetup` | Compatible | Also reports VM Bridge's own steps: finding a VM and starting it. |
 | `subscribePreviewEvents` | Compatible | Merged from the VMs. |
 | `subscribeVcsBranch` | Compatible | |
-| `subscribeVcsStatus` | Partial | Asleep: a stand-in with no working tree changes and no remote. |
+| `subscribeVcsStatus` | Partial | Asleep: the status saved as the VM went to sleep, without `headSha`. Where none was saved, a stand-in with no working tree changes and no remote. |
 | `subscribeProjectClones` | Compatible | VM Bridge's clone flow. |
 | `subscribeDiscoveredLocalServers` | Partial | Merges connected VMs and routes configured URLs using stable port mappings. |
 | `subscribeAuthAccess` | Unsupported | Refused. |
@@ -193,14 +193,14 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `vcs.createWorktree` | Compatible | Wakes. |
 | `vcs.removeWorktree` | Compatible | Wakes. |
 | `vcs.refreshBranch` | Compatible | Asleep: `null`. |
-| `vcs.refreshStatus` | Partial | Asleep: the same stand-in as `subscribeVcsStatus`. |
+| `vcs.refreshStatus` | Partial | Asleep: the same answer as `subscribeVcsStatus`. |
 | `vcs.listRefs` | Partial | Merges branches from every VM with the project. Asleep: branches come from the remote, so local-only branches are missing. |
 | `vcs.init` | Compatible | Wakes the VM for the target path. |
 | `worktreeSetup.cancel` | Compatible | Cancels a pending launch during placement, VM startup or file transfer. Shared wakes continue. After handoff the VM decides whether setup can still be cancelled. |
 | `git.preparePullRequestThread` | Compatible | Wakes. |
 | `git.runStackedAction` | Compatible | Wakes. |
 | `git.resolvePullRequest` | Partial | Awake only. |
-| `review.getDiffPreview` | Partial | A project with no awake checkout answers with no sources. |
+| `review.getDiffPreview` | Partial | Asleep: the uncommitted and branch changes saved as the VM went to sleep, cut at T3's 120 KB each and with whitespace changes. Single commits, other base branches and diffs that were not saved fail and say that the VM is asleep. |
 | `review.getBranchCommits` | Partial | Awake only. |
 | `review.getDiffFileContents` | Partial | Awake only. |
 
