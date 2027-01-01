@@ -243,8 +243,6 @@ export class AntigravityAuthManager {
   private readonly missing = new WeakMap<Backend, Set<string>>();
   /** In-flight post-sign-in finalization promises per `(vmId, instanceId)`. */
   private readonly finalizing = new Map<string, Promise<boolean>>();
-  /** Subscribers notified when a thread's synthetic sign-in overlay is added or removed. */
-  private readonly overlayListeners = new Set<(threadId: string) => void>();
 
   constructor(private readonly hub: Hub) {
     for (const [vmId, saved] of hub.store.snapshots<PendingThreadSignIn[]>(PENDING_SNAPSHOT_KEY)) {
@@ -289,16 +287,6 @@ export class AntigravityAuthManager {
     for (const [threadId, pending] of [...this.pendingThreads]) {
       if (pending.vmId === vmId) this.pendingThreads.delete(threadId);
     }
-  }
-
-  onOverlay(listener: (threadId: string) => void): () => void {
-    this.overlayListeners.add(listener);
-    return () => this.overlayListeners.delete(listener);
-  }
-
-  private emitOverlay(threadId: string) {
-    this.hub.invalidateLiveThread(threadId);
-    for (const listener of this.overlayListeners) listener(threadId);
   }
 
   private persistPending(vmId: string) {
@@ -471,7 +459,7 @@ export class AntigravityAuthManager {
     };
     this.pendingThreads.set(threadId, pending);
     this.persistPending(vmId);
-    this.emitOverlay(threadId);
+    this.hub.overlayChanged(threadId);
     return pending;
   }
 
@@ -487,7 +475,7 @@ export class AntigravityAuthManager {
     if (isAntigravitySignedIn(antigravityProviderOnVm(this.hub, vmId, existing.instanceId))) {
       this.pendingThreads.delete(threadId);
       this.persistPending(vmId);
-      this.emitOverlay(threadId);
+      this.hub.overlayChanged(threadId);
       return undefined;
     }
     return existing;
@@ -499,7 +487,7 @@ export class AntigravityAuthManager {
     if (!existing) return;
     this.pendingThreads.delete(threadId);
     this.persistPending(existing.vmId);
-    this.emitOverlay(threadId);
+    this.hub.overlayChanged(threadId);
   }
 
   /** Clears all pending sign-in cards for `(vmId, instanceId)` and notifies live thread streams. */
@@ -513,7 +501,7 @@ export class AntigravityAuthManager {
     }
     if (cleared.length) {
       this.persistPending(vmId);
-      for (const threadId of cleared) this.emitOverlay(threadId);
+      for (const threadId of cleared) this.hub.overlayChanged(threadId);
     }
   }
 

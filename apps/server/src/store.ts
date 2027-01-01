@@ -1102,10 +1102,13 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     return new Map(rows.flatMap(({ provider, count }) => (provider ? [[provider, count]] : [])));
   }
 
-  /** Thread commands applied while their VM was away, waiting to be replayed on it. Oldest first. */
+  /**
+   * Thread commands applied while their VM was away, waiting to be replayed on it, in the order they were held. That is
+   * not always the order of `createdAt`, when each was sent: a message can wait for others before it is held.
+   */
   heldCommands(vmId: string) {
     return this.db.all<{ id: string; payload: string; createdAt: number }>(
-      "SELECT id, payload, created_at AS createdAt FROM held_commands WHERE vm_id = ? ORDER BY created_at, rowid",
+      "SELECT id, payload, created_at AS createdAt FROM held_commands WHERE vm_id = ? ORDER BY rowid",
       vmId,
     )
       .map((row) => ({ id: row.id, payload: JSON.parse(row.payload) as Record<string, unknown>, createdAt: row.createdAt }));
@@ -1120,6 +1123,35 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
 
   dropHeldCommand(id: string) {
     this.db.run("DELETE FROM held_commands WHERE id = ?", id);
+  }
+
+  /**
+   * Turns a held message into one its VM refused. Does nothing when it is no longer held, as its thread was deleted. It
+   * can stay for as long as its thread, so it is sealed as saved threads are.
+   */
+  refuseHeldMessage(id: string, threadId: string, payload: unknown, reason: string | undefined, refusedAt: number) {
+    this.db.transaction(() => {
+      this.db.run(
+        "INSERT OR REPLACE INTO refused_messages (id, thread_id, payload, created_at, reason, refused_at) SELECT id, ?, ?, created_at, ?, ? FROM held_commands WHERE id = ?",
+        threadId, this.encryption.seal(JSON.stringify(payload), `refused:${id}`), reason ?? null, refusedAt, id,
+      );
+      this.dropHeldCommand(id);
+    });
+  }
+
+  /** The messages to a thread its VM refused, oldest first. */
+  refusedMessages(threadId: string) {
+    return this.db
+      .all<{ id: string; payload: string; createdAt: number; reason: string | null; refusedAt: number }>(
+        "SELECT id, payload, created_at AS createdAt, reason, refused_at AS refusedAt FROM refused_messages WHERE thread_id = ? ORDER BY refused_at, rowid",
+        threadId,
+      )
+      .map((row) => ({ ...row, payload: JSON.parse(this.encryption.open(row.payload, `refused:${row.id}`)) as Record<string, unknown> }));
+  }
+
+  /** Forgets the messages to a thread that were refused, or only those refused before a time. Returns whether there were any. */
+  dropRefusedMessages(threadId: string, before = Number.MAX_SAFE_INTEGER) {
+    return this.db.run("DELETE FROM refused_messages WHERE thread_id = ? AND refused_at < ?", threadId, before) > 0;
   }
 
   /** Raises a VM's highest readings of the day. Writes only when this one is higher, which is soon rare. */
