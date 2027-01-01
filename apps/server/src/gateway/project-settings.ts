@@ -88,21 +88,26 @@ export class ProjectSettings {
     return { projects: parts(true), rest: parts(false) };
   }
 
-  /** What clients see: what is saved, over what each project's primary VM reports. */
+  /** What clients see: what is saved, over what each project's primary VM reports, and MCP servers only another has. */
   shown(): Entries {
     const entries: Entries = {};
+    /** Servers by project. One an agent set up is only on its own VM, which need not be the primary. */
+    const servers: Record<string, Entries> = {};
     for (const vm of this.hub.store.vms()) {
       if (vm.state === "gone" || vm.distrustedAt !== null) continue;
       for (const [id, entry] of Object.entries((this.hub.nativeConfig(vm.id)?.settings?.projectSettingsOverrides ?? {}) as Entries)) {
         const project = this.hub.store.project(id);
         if (!entries[id] || (project && primaryVm(project)?.vmId === vm.id)) entries[id] = entry;
+        if (!project?.vms.some((on) => on.vmId === vm.id)) continue;
+        const added = Object.entries((entry.mcpServers ?? {}) as Entries).filter(([, server]) => server.transport);
+        servers[id] = { ...Object.fromEntries(added), ...servers[id] };
       }
     }
     const saved = this.hub.settings.get("projectOverrides");
     for (const id of new Set([...Object.keys(entries), ...Object.keys(saved), ...Object.keys(this.own)])) {
       const entry = safeCleanup(withoutServers(id in saved ? saved[id] : entries[id]));
-      const servers = present({ ...(entries[id]?.mcpServers as Entries | undefined), ...this.own[id]?.servers });
-      if (Object.keys(servers).length) entry.mcpServers = Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, redacted(server)]));
+      const all = present({ ...servers[id], ...(entries[id]?.mcpServers as Entries | undefined), ...this.own[id]?.servers });
+      if (Object.keys(all).length) entry.mcpServers = Object.fromEntries(Object.entries(all).map(([name, server]) => [name, redacted(server)]));
       if (Object.keys(entry).length) entries[id] = entry;
       else delete entries[id];
     }

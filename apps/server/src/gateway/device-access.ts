@@ -78,7 +78,14 @@ const rules = new Map<string, Rule>([
     scopes: ((payload.scopes ?? []) as Wire[]).filter((scope) => (scope.cwd === undefined || view.path(scope.cwd)) && (scope.threadId === undefined || view.thread(scope.threadId))),
   }) }),
   ...tags("server.probe server.discoverSourceControl pullRequests.subscribeRefreshes pullRequests.subscribeLinkedThreadRefreshes pullRequests.routingIdentity issueTrackers.list", { read: true }),
-  ...tags("sourceControl.lookupRepository mcpGateway.servers mcpGateway.serverIcons", { read: true, allProjects: true }),
+  ...tags("sourceControl.lookupRepository mcpGateway.serverIcons", { read: true, allProjects: true }),
+  // Without a project it lists the environment's. Signing in is not here: T3 shares a sign-in with other projects' servers
+  // of the same name and address.
+  ...tags("mcpGateway.servers", { read: true, ask: (payload, view) => {
+    if (view.access.projects && payload.projectId === undefined) throw new NotAllowed(refusedRequest);
+    if (!view.project(payload.projectId)) throw new NotAllowed(refusedProject);
+    return payload;
+  } }),
   ...tags("git.resolvePullRequest", { read: true, allProjects: true, names: true }),
   // Naming a folder here would start waking its VM.
   ...tags("server.refreshProviders", { read: true, ask: ({ cwd: _, ...payload }) => payload }),

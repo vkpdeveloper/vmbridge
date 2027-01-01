@@ -345,11 +345,11 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `mcpApps.updateModelContext` | Compatible | Wakes the thread owner. The conversation must be on the same VM. |
 | `tools.list` | Partial | Wakes the owner of the thread or project. Session-specific tools still require a live session. |
 | `tools.agentMcpServers` | Partial | Combines live and cached discovery. Sleeping results require a prior report in this bridge process. |
-| `mcpGateway.servers` | Partial | Includes saved server configurations while asleep. Duplicate names are qualified by VM. Runtime status can be stale. |
-| `mcpGateway.serverIcons` | Partial | Uses live icons or the last cached icon for a sleeping owner. |
-| `mcpGateway.signIn.start` | Partial | Wakes the owner of the selected server. Ambiguous unqualified names are refused. |
+| `mcpGateway.servers` | Partial | Includes saved server configurations while asleep. Duplicate names are qualified by VM. Runtime status can be stale. With `projectId`, lists that project's own servers, each from the project's primary VM, or from one that has it while the primary does not. A device paired for some projects can ask only about those. |
+| `mcpGateway.serverIcons` | Partial | Uses live icons or the last cached icon for a sleeping owner. Only the environment's servers, as in T3, which takes no `projectId` here. |
+| `mcpGateway.signIn.start` | Partial | Wakes the owner of the selected server. Ambiguous unqualified names are refused. With `projectId`, signs in on the VM whose status `mcpGateway.servers` shows. The project's other VMs keep their own sign-ins. Refused on T3 before v0.1.18, and while the VM does not have the saved server yet. |
 | `mcpGateway.signIn.complete` | Partial | Requires the original device and VM connection. Restart sign-in after a reconnect. |
-| `mcpGateway.signOut` | Partial | Wakes the selected owner. Removal from a project uses that project’s owner. |
+| `mcpGateway.signOut` | Partial | Wakes the selected owner. Removal from a project uses the VM whose status `mcpGateway.servers` shows for it, and is refused on T3 before v0.1.18. With `projectId`, signs out on the same VM as sign-in, not on the project's other VMs. |
 | `provider.mcpSignIn.start` | Partial | Uses the thread owner and requires provider thread context. Also handles bridge-owned per-VM Antigravity sign-in cards with `providers:manage`. |
 | `provider.mcpSignIn.complete` | Partial | Only the initiating device and original connection can complete the sign-in. Also completes bridge-owned per-VM Antigravity sign-in cards. |
 

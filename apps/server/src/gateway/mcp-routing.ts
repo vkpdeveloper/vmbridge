@@ -1,27 +1,37 @@
+import { isDeepStrictEqual } from "node:util";
 import { hashToken } from "../auth/tokens.ts";
 import type { ToolCall } from "./agent-tools.ts";
 import type { Hub } from "./hub.ts";
 import { str, type Wire } from "./types.ts";
 
-/** Discovery never wakes a VM. Drop stale replies even if another VM took longer to answer. */
-export async function discoverMcp<T>(hub: Hub, { id, client, tag }: ToolCall) {
+/**
+ * Discovery never wakes a VM. Drop stale replies even if another VM took longer to answer. With `projectId`, it asks
+ * only the VMs that answer for that project's own servers.
+ */
+export async function discoverMcp<T>(hub: Hub, { id, client, tag }: ToolCall, projectId?: string) {
   const key = String(id);
   const controller = new AbortController();
   const interrupt = () => controller.abort();
   client.cancels.set(key, interrupt);
   try {
+    // A client reads a server's status once as it is added, when that server may still be on its way to the VM.
+    if (projectId) await hub.settingsSent();
+    const owners = projectId && new Set([...projectRoutes(hub, projectId).values()].map((route) => route.vmId));
     const replies = await Promise.all(
-      hub.fleet.connected().map(async (vmId) => {
+      hub.fleet.connected().filter((vmId) => !owners || owners.has(vmId)).map(async (vmId) => {
         const backend = hub.fleet.backend(vmId);
         const settings = hub.nativeConfig(vmId)?.settings;
-        const result = await backend?.call<T>(tag, {}, 60_000, controller.signal).catch(() => undefined);
+        const result = await backend?.call<T>(tag, projectId ? { projectId } : {}, 60_000, controller.signal).catch(() => undefined);
         return { vmId, backend, settings, result };
       }),
     );
     if (controller.signal.aborted || !client.open()) return;
     const answers = new Map<string, T>();
     for (const { vmId, backend, settings, result } of replies) {
-      if (result && hub.fleet.backend(vmId) === backend && settings === hub.nativeConfig(vmId)?.settings) answers.set(vmId, result);
+      const current = hub.nativeConfig(vmId)?.settings;
+      // T3 reports settings it was just sent a second time, on its config stream.
+      const unchanged = settings === current || (projectId && isDeepStrictEqual(settings, current));
+      if (result && hub.fleet.backend(vmId) === backend && unchanged) answers.set(vmId, result);
     }
     return answers;
   } finally {
@@ -31,10 +41,10 @@ export async function discoverMcp<T>(hub: Hub, { id, client, tag }: ToolCall) {
 
 export interface McpConfig {
   enabled?: boolean;
-  transport: { type: "http"; url: string } | { type: "stdio"; command: string; args?: string[] };
+  transport: { type: "http"; url: string; oauth?: { clientId: string } } | { type: "stdio"; command: string; args?: string[] };
 }
 
-interface McpSettings {
+export interface McpSettings {
   mcpServers?: Record<string, McpConfig>;
   /** Command servers that start with every session. Absent before T3 v0.1.18, where all of them do. */
   eagerMcpServers?: string[];
@@ -45,6 +55,8 @@ interface Route {
   vmId: string;
   name: string;
   config: McpConfig;
+  /** The VM lacks this server, or has another definition of it, so nothing its T3 says of that name is about this one. */
+  behind?: boolean;
 }
 
 /** Settings and the gateway address servers by name alone. Qualify *both* copies so an
@@ -80,6 +92,41 @@ export function mcpRoutes(hub: Hub, includeProjects = false) {
       alias = name.slice(0, 34) + "--" + hashToken(JSON.stringify([vmId, name, i])).slice(0, 12);
     }
     routes.set(alias, route);
+  }
+  return routes;
+}
+
+/** What a sign-in or status belongs to. T3 and VM Bridge can write the rest of the same server differently. */
+const identity = ({ enabled, transport }: McpConfig) =>
+  JSON.stringify([enabled !== false, transport.type === "http" ? [transport.url, transport.oauth?.clientId] : [transport.command, transport.args ?? []]]);
+
+/**
+ * A project's own servers, by the one name each has on every VM of the project. Every VM's T3 keeps its own sign-ins, so
+ * one VM answers for a server: the project's primary VM, as for its other requests, or while only another has it, such
+ * as one an agent set up there, that VM.
+ */
+export function projectRoutes(hub: Hub, projectId: string) {
+  const routes = new Map<string, Route>();
+  const primary = hub.routeOrNull({ projectId });
+  const project = hub.store.project(projectId);
+  const reported = new Map(
+    hub.store.vms().flatMap((vm) => {
+      if (vm.state === "gone" || vm.distrustedAt !== null || (project && !project.vms.some((entry) => entry.vmId === vm.id))) return [];
+      const settings = hub.nativeConfig(vm.id)?.settings as McpSettings | undefined;
+      return [[vm.id, settings?.projectSettingsOverrides?.[projectId]?.mcpServers ?? {}] as const];
+    }),
+  );
+  const shown = (hub.projectSettings.shown()[projectId]?.mcpServers ?? {}) as Record<string, Partial<McpConfig>>;
+  for (const [name, { transport, enabled }] of Object.entries(shown)) {
+    // Without one it only switches the environment's server on or off for the project.
+    if (!transport) continue;
+    const vmId = [primary, ...reported.keys()].find((id) => id && reported.get(id)?.[name]?.transport) ?? primary;
+    if (!vmId) continue;
+    const config = { enabled, transport };
+    const native = reported.get(vmId)?.[name] as McpConfig | undefined;
+    // The VM's own, which its last status is kept by.
+    const same = native?.transport && identity(native) === identity(config);
+    routes.set(name, same ? { vmId, name, config: native } : { vmId, name, config, behind: true });
   }
   return routes;
 }
