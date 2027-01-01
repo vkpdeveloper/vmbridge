@@ -267,7 +267,7 @@ scheduled OpenCode automations when the budget allows. Active event triggers kee
 
 ## Sponsors and supporters
 
-[![Greptile: The War on Bugs](https://www.greptile.com/badge.svg)](https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source)
+[CodeRabbit](https://www.coderabbit.ai) supports VM Bridge with code reviews.
 
 ## License
 

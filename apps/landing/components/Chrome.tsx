@@ -138,10 +138,10 @@ export function Footer() {
             </p>
             <div className="mt-6 text-sm font-medium text-foreground">{copy.footer.supporters}</div>
             <a
-              href="https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source"
+              href="https://www.coderabbit.ai"
               className="mt-3 inline-block opacity-80 transition-opacity duration-150 hover:opacity-100"
             >
-              <img src="https://www.greptile.com/badge.svg" alt="Greptile: The War on Bugs" width={150} height={20} />
+              <img src="/coderabbit.svg" alt="CodeRabbit" width={134} height={20} />
             </a>
           </Reveal>
           <div className="flex gap-16 sm:gap-20">
