@@ -1248,6 +1248,8 @@ export class Hub extends EventEmitter<HubEvents> {
         agentMcpServerUpdates: true,
         // Renames VM Bridge. See `updateFleetSettings`.
         environmentName: true,
+        // Phones start a lock screen activity unless this is false, and VM Bridge has no T3 Connect link to update it through.
+        agentActivityPublishing: false,
         ...(configs.some((config) => supportsInbound(config.environment)) ? {
           mcpModeLimitHeader: true, linkFence: true, linkThreadStream: true, peerLinkPairingCodes: true,
           runScopedThreadWait: configs.every((config) => (config.environment?.capabilities as Wire)?.runScopedThreadWait === true),
