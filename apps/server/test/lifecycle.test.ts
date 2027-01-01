@@ -5684,6 +5684,31 @@ describe("sign-in changes", () => {
     expect(server.env).toContain("export OPENCODE_API_KEY='oc-new'");
   });
 
+  test("says which sign-ins a VM's T3 runs with, and none while it still runs with earlier ones", async () => {
+    const { fleet, newFleet, hub, t3, server, signIns } = idleFleet();
+    const claude: (string | undefined)[] = [];
+    const note = (_: string, given: { kind: string; fingerprint: string }[], since: number) => {
+      expect(Math.abs(Date.now() - since)).toBeLessThan(10_000);
+      claude.push(given.find(({ kind }) => kind === "claude")?.fingerprint);
+    };
+    fleet.on("signedIn", note);
+    signIns.claudeOAuthToken = "first";
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    signIns.claudeOAuthToken = "second";
+    await hub.credentialsChanged();
+    expect(claude).toEqual([testEncryption.fingerprint("first"), testEncryption.fingerprint("second")]);
+
+    // VM Bridge restarts while an agent works, so T3 there has yet to get the newest.
+    t3.state.shell = working;
+    signIns.claudeOAuthToken = "third";
+    const restarted = newFleet();
+    restarted.on("signedIn", note);
+    await restarted.ensure(vm.id);
+    expect(server.restarts).toBe(1);
+    expect(claude.slice(2)).toEqual([undefined]);
+  });
+
   test("a VM with an agent running in OpenCode restarts only once it stops, and then stops OpenCode too", async () => {
     const { fleet, hub, store, files, server, signIns, opencode } = idleFleet();
     const vm = await fleet.create();

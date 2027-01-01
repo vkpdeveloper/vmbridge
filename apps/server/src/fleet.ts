@@ -28,7 +28,7 @@ import { envVars, repoEnvVars, type Settings, type Secrets } from "./settings.ts
 import { autoNeed, fit, machineRequest, mixReason, mostGb, projectNeed, rank, type Offer } from "./picker.ts";
 import { hourlyUsd, isFree } from "./pricing.ts";
 import { busyNotice, choose, maxThreadVms, maxVmsPerProject, mayHold, minDiskFree, overflowRetryMs, ownVm, roomiest, ruleFor, type Choice, type VmLoad } from "./placement.ts";
-import { primaryVm, type MoveRow, type OwnVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
+import { primaryVm, type GivenCredential, type MoveRow, type OwnVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { isNewer } from "./release.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import { shortReason, type Traffic } from "./traffic.ts";
@@ -78,6 +78,8 @@ type FleetEvents = {
   prepared: [vmId: string];
   /** A VM's T3 server is connected and subscribed. */
   awake: [vmId: string];
+  /** VM Bridge is about to read a VM's T3, which has run with these sign-ins since. None when they are earlier ones it cannot tell. */
+  signedIn: [vmId: string, given: GivenCredential[], since: number];
   /** A VM went to sleep, disconnected, or was removed. */
   offline: [vmId: string];
   /** The user does not trust a VM. What is open to it past its T3 has to end too. */
@@ -508,6 +510,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     readonly openSocket: OpenSocket,
   ) {
     super();
+    // Every part of VM Bridge that follows the VMs listens, and Node warns from the eleventh on.
+    this.setMaxListeners(0);
     this.githubApps = new GitHubApps(secrets);
     this.on("offline", (vmId) => this.opencodes.delete(vmId));
     this.bases = new Bases(
@@ -1743,6 +1747,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.step(vm.id, "t3", "Starting T3");
     });
     // Both finish before a failure of either puts the VM back to sleep.
+    const startedAt = Date.now();
     const [started, synced] = await Promise.allSettled([startT3(box, vm.t3Token, restart || restartT3, setup.t3), prepared]);
     if (synced.status === "rejected") throw synced.reason;
     if (started.status === "rejected") throw started.reason;
@@ -1770,6 +1775,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.refuseDistrusted(vm.id);
       // The version the server runs, which stays the older one while a busy VM waits to restart.
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: server.version ?? version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
+      this.emit("signedIn", vm.id, server.credentials === fingerprint ? givenBy(credentials, this.store.encryption) : [], startedAt);
       // Agents look for their MCP servers as a turn starts, so the way there is open before the VM counts as awake.
       await Promise.all([this.onConnect(vm.id, backend), this.mcp.connect(vm.id, backend, box)]);
       this.refuseDistrusted(vm.id);

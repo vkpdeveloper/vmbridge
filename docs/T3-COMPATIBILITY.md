@@ -21,10 +21,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 96 | 93 | 86 | 275 |
+| RPC methods | 96 | 94 | 85 | 275 |
 | HTTP and media routes | 13 | 21 | 66 | 100 |
 
-- RPC methods: 96 of 275 compatible (35%), 189 of 275 at least partly (69%).
+- RPC methods: 96 of 275 compatible (35%), 190 of 275 at least partly (69%).
 - HTTP and media routes: 13 of 100 compatible (13%), 34 of 100 at least partly (34%).
 <!-- t3-compat:totals:end -->
 
@@ -109,7 +109,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `server.updateSettings` | Partial | Applies supported fleet settings. Whether T3 may read an agent's usage goes to every VM. An MCP patch must target one owner. New definitions go to the home VM. |
 | `server.upsertKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.removeKeybinding` | Compatible | Kept by VM Bridge. |
-| `server.refreshProviders` | Compatible | Refreshes the agents across the fleet. |
+| `server.refreshProviders` | Compatible | Refreshes the agents across the fleet. With `limitsOnly`, asks one awake VM for each Codex and Claude account in use, and wakes none. |
 | `server.updateProvider` | Compatible | Updates the agent on every VM with an older version, waking those VMs. |
 | `server.discoverSourceControl` | Partial | Answered by VM Bridge: Git and GitHub only. |
 | `server.getProviderRuntimeModeLimits` | Partial | Awake only. |
@@ -395,7 +395,7 @@ The gateway refuses the methods below, including device management and workflow 
 | `guestShare.create` | Unsupported | Refused. |
 | `issueTrackers.connect` | Compatible | VM Bridge keeps the key encrypted and gives it to each VM as it connects. A new key is checked by an awake VM's T3, or by waking one. A VM kept separate, or on a T3 without `issueTrackerAccounts`, gets none. |
 | `issueTrackers.bindProject` | Compatible | Saved by VM Bridge and given to each VM as it connects. Never wakes. |
-| `provider.consumeResetCredit` | Unsupported | Refused. |
+| `provider.consumeResetCredit` | Partial | Goes to one VM signed in to the account, waking one if all sleep, and is never sent again by itself. T3 offers no resets for the Claude token VMs get. Resets from a `usageLimitSources` hub are not passed on. |
 | `provider.auth.start` | Unsupported | Refused. |
 | `provider.auth.complete` | Unsupported | Refused. |
 | `provider.auth.respond` | Unsupported | Refused. |

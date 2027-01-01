@@ -8,6 +8,7 @@ import type { Passwords } from "./auth/password.ts";
 import { type Encryption, openEncryption, type KeySource } from "./encryption.ts";
 import { Fleet } from "./fleet.ts";
 import { PullRequests, fetchPullRequestNews, fetchPullRequestStatus, fetchRepoFile } from "./github.ts";
+import { AccountLimits } from "./gateway/account-limits.ts";
 import { Clones } from "./gateway/clones.ts";
 import { CodexGateway } from "./gateway/codex.ts";
 import { Commands } from "./gateway/exec.ts";
@@ -107,9 +108,12 @@ export function openBridge(runtime: BridgeRuntime) {
   const budget = new Budget(settings, usage);
   fleet.refusal = (provider) => (isFree(provider) ? null : budget.refusal());
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);
+  hub.accountLimits = new AccountLimits(hub, agents);
   const facts = new VmFacts(store, budget, fleet, (vmId) => hub.fleetLinks?.reach(vmId));
   agents.onChange = () => {
     fleet.emit("changed");
+    // The limits T3 shows are those of the sign-in in use now, also while no VM is awake to report anything.
+    hub.emit("config");
     void hub.credentialsChanged().catch(() => {});
   };
   const notifications = new Notifications(secrets, settings, store, traffic);
