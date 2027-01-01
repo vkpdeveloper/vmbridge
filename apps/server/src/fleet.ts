@@ -6,6 +6,7 @@ import {
   type LaunchKind,
   type ProviderId,
   type ProviderSetup,
+  type RepoRule,
   type RepoSetup,
   type SeparateRepo,
   type StartPart,
@@ -27,8 +28,9 @@ import { BudgetReached } from "./budget.ts";
 import { envVars, repoEnvVars, type Settings, type Secrets } from "./settings.ts";
 import { autoNeed, fit, machineRequest, mixReason, mostGb, projectNeed, rank, type Offer } from "./picker.ts";
 import { hourlyUsd, isFree } from "./pricing.ts";
-import { busyNotice, choose, maxThreadVms, maxVmsPerProject, mayHold, minDiskFree, overflowRetryMs, ownVm, roomiest, ruleFor, type Choice, type VmLoad } from "./placement.ts";
 import { primaryVm, type GivenCredential, type MoveRow, type OwnVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
+import { ProjectRules } from "./project-rules.ts";
+import { busyNotice, choose, hasRoom, maxThreadVms, maxVmsPerProject, mayHold, minDiskFree, overflowRetryMs, ownVm, roomiest, ruleFor, type Choice, type VmLoad } from "./placement.ts";
 import { isNewer } from "./release.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import { shortReason, type Traffic } from "./traffic.ts";
@@ -96,6 +98,8 @@ type FleetEvents = {
   reclaiming: [vmId: string];
   /** An agent on the VM asked for more memory (see vm/memory-skill.ts), or with `ranOut`, the VM ran out of it (see vm/stats.ts). */
   wantsMemory: [vmId: string, ranOut?: boolean];
+  /** A project's folder, terminals and new automations go to another of its VMs from now on, instead of `from`. */
+  primary: [projectId: string, vmId: string, from: string];
   /** Something the user should hear about even when they are not looking, shown as a notification. */
   notice: [notice: Notice];
   /** Anything the dashboard shows about the fleet changed. */
@@ -438,6 +442,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly initRetries = new Map<string, number>();
   private closed = false;
   readonly bases: Bases;
+  readonly projectRules: ProjectRules;
   readonly githubApps: GitHubApps;
   /** The GitHub App tokens written to each machine, so they are written again only when they change. */
   private readonly githubWritten = new WeakMap<Box, string>();
@@ -513,6 +518,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // Every part of VM Bridge that follows the VMs listens, and Node warns from the eleventh on.
     this.setMaxListeners(0);
     this.githubApps = new GitHubApps(secrets);
+    this.projectRules = new ProjectRules(store, settings, this);
     this.on("offline", (vmId) => this.opencodes.delete(vmId));
     this.bases = new Bases(
       store,
@@ -723,7 +729,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** Why this provider's VMs cannot be kept to what a repository's rule asks. Null when they can. */
-  private cannotKeep(provider: ProviderId, kept: OwnVm | null) {
+  cannotKeep(provider: ProviderId, kept: OwnVm | null) {
     const { label, existingMachines, features } = providers[provider];
     if (kept?.separate && existingMachines) return `${kept.repo} is kept separate, and ${label} machines can hold files of other repositories. Pick another provider for it.`;
     if (kept?.internet && !features.limitsInternet) return `${kept.repo} has limited internet access, which ${label} cannot do. Pick another provider for it.`;
@@ -811,8 +817,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return this.armProjects.get(project.id)?.runs === true && !this.initScript(project.url);
   }
 
+  /** Whether a project may not go on ARM machines, or nothing could show that it runs there. False while that was not read. */
+  cannotRunOnArm(project: ProjectRow) {
+    return this.armProjects.get(project.id)?.runs === false || !githubName(project.url) || this.initScript(project.url) !== null;
+  }
+
   /** Reads whether a project runs on ARM machines (see arm.ts), unless that was read lately. Not known in time, it does not. */
-  private async readArm(project: ProjectRow) {
+  async readArm(project: ProjectRow) {
     const { readWorkflow } = this;
     const repo = githubName(project.url)?.toLowerCase();
     if (!repo || !readWorkflow || Date.now() - (this.armProjects.get(project.id)?.at ?? -Infinity) < armFreshMs) return;
@@ -2842,8 +2853,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
   }
 
-  private ruleFor(url: string) {
-    return ruleFor(this.settings.get("repoRules"), url);
+  /** The rule for a repository, with its project's own provider and size over those of the repository. */
+  private ruleFor(url: string): Partial<RepoRule> | undefined {
+    const rule = ruleFor(this.settings.get("repoRules"), url);
+    const own = this.projectRules.machine(url);
+    return own ? { ...rule, ...own } : rule;
   }
 
   private mayHold(url: string, vm: VmRow) {
@@ -2851,10 +2865,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * The VM a project's root folder and new automations go to: its first one, or once its rule keeps it separate, the first
-   * made for it since. Never one made for a single thread. Undefined until it has one.
+   * The VM a project's root folder and new automations go to: the one picked for it, else its first one, or once its rule
+   * keeps it separate, the first made for it since. Never one made for a single thread. Undefined until it has one.
    */
   home(project: ProjectRow) {
+    const picked = this.projectRules.vm(project);
+    if (picked) return project.vms.find(({ vmId }) => vmId === picked.id);
     return project.vms.find(({ vmId }) => {
       const vm = this.store.vm(vmId);
       return vm && vm.distrustedAt === null && !vm.own?.thread && this.mayHold(project.url, vm);
@@ -3206,7 +3222,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * room, waking it if it sleeps, else another VM of the provider and size new ones get (one with room, or a new one; see
    * `addVm`), else the least loaded one with a notice.
    * With a rule for a VM per thread, it is always a new one, until none can be added. OpenCode, which never says when its
-   * work is done, shares VMs all the same.
+   * work is done, shares VMs all the same. A VM picked for the project comes before all of that, whatever the message asks.
    * Threads already running never move. `placed` runs before the next placement for this project starts,
    * so it can count the thread toward that VM's load before T3 reports it.
    */
@@ -3228,7 +3244,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let moved: string | null = null;
       const onMoved = (notice: string) => void (moved = notice);
       // A thread that starts from a branch only some VMs have goes there, whatever it asks for.
-      let wish = only ? null : await this.wish(text, this.project(projectId).url);
+      let wish = only || this.projectRules.vm(this.project(projectId)) ? null : await this.wish(text, this.project(projectId).url);
       let unmet: string | null = null;
       const primary = await this.placePrimary(projectId, progress, { ...options, onMoved, discardOnError: wish !== null }, wish).catch((error: unknown) => {
         signal?.throwIfAborted();
@@ -3323,6 +3339,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (only && project.vms.some(({ vmId }) => only.has(vmId)) && !all.some((vm) => only.has(vm.id))) {
       throw new Error("This branch is only on a VM this repository no longer uses for new threads. Push it there first.");
     }
+    const picked = this.projectRules.vm(project);
+    if (picked && !failed.has(picked.id)) {
+      const load = this.load(picked);
+      return chosen({ kind: "use", load, room: hasRoom(load) }, false);
+    }
     const rule = this.ruleFor(project.url);
     const target = wished ? wished.targets[0]! : this.newVmTarget(project.url);
     const retryAt = wished ? -Infinity : (this.overflowFailedAt.get(project.id) ?? -Infinity) + overflowRetryMs;
@@ -3366,11 +3387,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * The VM a new thread of this project would go to now, for waking it early: the primary while it still needs the
-   * project set up, else the one `placeThread` would choose. Null when placement would create a VM, or there is no project.
+   * The VM a new thread of this project would go to now, for waking it early: the one picked for it, the primary while it
+   * still needs the project set up, else the one `placeThread` would choose. Null when placement would create a VM, or
+   * there is no project.
    */
   nextThreadVm(projectId: string): string | null {
     const project = this.store.project(projectId);
+    const picked = project && this.projectRules.vm(project);
+    if (picked) return picked.id;
     const primary = project && this.home(project);
     if (!project || !primary) return null;
     if (!primary.checkoutPath) return primary.vmId;
@@ -3429,13 +3453,19 @@ export class Fleet extends EventEmitter<FleetEvents> {
     signal?.throwIfAborted();
     leaving?.throwIfAborted();
     const project = this.project(projectId);
+    // Its vb-init.sh can be new, which keeps it off a VM another project is on.
+    if (this.projectRules.vm(project) && !this.home(project)) await this.refreshInitFile(project.url);
     const primary = this.home(project);
-    const vmId = primary?.vmId ?? (await this.addVm(project, progress, await this.plan(project, wish ?? {}), options));
+    const picked = this.projectRules.vm(project);
+    if (picked && !primary) progress(`Using ${picked.name}`);
+    const vmId = primary?.vmId ?? (picked ? this.giveVm(project, picked.id, signal) : await this.addVm(project, progress, await this.plan(project, wish ?? {}), options));
     if (primary?.checkoutPath) options.onCommit?.();
     else await this.setUp(vmId, projectId, progress, options).finally(() => this.settingUpFor.delete(vmId));
     // Its folder, terminals and new automations follow to the VM its rule keeps it on now.
-    if (primaryVm(this.project(projectId))?.vmId !== vmId) {
+    const before = primaryVm(this.project(projectId))?.vmId;
+    if (before !== vmId) {
       this.store.setPrimaryVm(projectId, vmId);
+      if (before) this.emit("primary", projectId, vmId, before);
       this.emit("changed");
     }
     return vmId;
@@ -3486,6 +3516,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
     }
     if (candidates.some((vm) => vm.id === vmId)) progress(`Using ${this.store.vm(vmId)?.name}`);
+    return this.giveVm(project, vmId, signal);
+  }
+
+  /** Gives a project a VM that was chosen for it. The caller sets it up there. */
+  private giveVm(project: ProjectRow, vmId: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     // Under the project lock, a cancellable placement can wait to publish its new link until
     // the checkout is ready. A cancelled attempt must not leave an empty primary behind.
@@ -3494,7 +3529,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.emit("changed");
     }
     // Until the caller has set it up. One shared for lack of room stays open to others.
-    if (init && this.mayShare(project, vmId)) this.settingUpFor.set(vmId, project.id);
+    if (this.initScript(project.url) && this.mayShare(project, vmId)) this.settingUpFor.set(vmId, project.id);
     return vmId;
   }
 
@@ -3552,10 +3587,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** Whether a project may join a VM by choice: neither it nor a project there has a setup script, or the VM is empty. */
-  private mayShare(project: ProjectRow, vmId: string) {
+  mayShare(project: ProjectRow, vmId: string, scripted = ({ url }: ProjectRow) => this.initScript(url) !== null) {
     const reservedFor = this.settingUpFor.get(vmId);
     const others = this.store.projects().filter((other) => other.id !== project.id && (other.id === reservedFor || other.vms.some((entry) => entry.vmId === vmId)));
-    return !others.length || ![project, ...others].some((entry) => this.initScript(entry.url));
+    return !others.length || ![project, ...others].some(scripted);
   }
 
   async prepareLinkedProject(vmId: string, projectId: string) {

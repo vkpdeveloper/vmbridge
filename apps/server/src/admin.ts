@@ -63,6 +63,7 @@ import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
 import { McpError, type McpServers } from "./mcp/servers.ts";
 import { MoveRefused, type Moves } from "./moves.ts";
+import { projectRoutes } from "./project-rules.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
 import type { Updates } from "./updates.ts";
@@ -398,6 +399,16 @@ export class Admin {
       const file = icon && hub.icons.file(icon.revision);
       if (!file) return json({ error: "This project has no logo." }, 404);
       return new Response(file, { headers: keptIconHeaders(file.type) });
+    }
+    // Where new threads of one project go. Null: where its repository's rule or the defaults say.
+    if (section === "projects" && id && action === "rule" && method === "PUT") {
+      const project = store.project(id);
+      if (!project) throw new BadRequest(hub.shell().projects?.some((row) => row.id === id) ? "This project is only on the VM it was made on." : "This project no longer exists.");
+      const refused = await fleet.projectRules.save(project, (await body(request)).rule);
+      if (refused) throw new BadRequest(refused);
+      // Its setup script's snapshot has to be where its new VMs are made.
+      void fleet.prepareRepos().catch(() => {});
+      return json({ ok: true });
     }
     // A project's OpenCode address and password, made the first time, and a new pairing code for a QR code. `renew`
     // makes a new password and ends the connections and pairing codes that used the old one.
@@ -1502,6 +1513,7 @@ export class Admin {
         vmIds: project.vms.map((entry) => entry.vmId),
         createdAt: project.createdAt,
       })),
+      projectRoutes: projectRoutes(hub),
       skills: this.deps.skills.list(),
       syncLocalSkills: this.deps.skills.syncAll,
       instructions: this.deps.skills.instructions.list(),

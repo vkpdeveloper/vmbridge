@@ -1,6 +1,6 @@
 import { legacySizes, type LegacySize } from "./db.ts";
 import type { Sql } from "./sql.ts";
-import { machineNameMaxLength, providerIds, type AgentFeedbackMode, type AgentKind, type FleetAccess, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
+import { machineNameMaxLength, providerIds, type AgentFeedbackMode, type AgentKind, type FleetAccess, type GitHubAccount, type ProjectRule, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
 import type { FleetLink } from "./gateway/fleet-links.ts";
 import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
@@ -29,6 +29,8 @@ export interface SettingValues {
   /** One of `providers`. New VMs go here unless a repository rule picks another. */
   defaultProvider: ProviderId | null;
   repoRules: RepoRule[];
+  /** Where new threads of single T3 projects go, by project ID (see project-rules.ts). */
+  projectRules: Record<string, ProjectRule>;
   /** Non-secret provider fields, such as a Boat environment name. Secrets live in the secrets table. */
   providerOptions: Partial<Record<ProviderId, Record<string, string>>>;
   /** The size new VMs on each provider get unless a repository rule picks one. Missing: `ProviderDefinition.defaultSize`. */
@@ -143,6 +145,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   providers: () => [],
   defaultProvider: () => null,
   repoRules: () => [],
+  projectRules: () => ({}),
   providerOptions: () => ({}),
   vmSizes: () => ({}),
   providerIdleMinutes: () => ({}),

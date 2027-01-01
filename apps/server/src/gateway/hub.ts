@@ -9,6 +9,7 @@ import { mayBeAwake, message, NotTrusted, type Fleet } from "../fleet.ts";
 import { modelName } from "../model-name.ts";
 import { mayHold, type VmLoad } from "../placement.ts";
 import { isFree } from "../pricing.ts";
+import { forgetProjectRule } from "../project-rules.ts";
 import { unsavedWork } from "../vm/unsaved.ts";
 import { machineName, type ProviderPreference, type Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
@@ -175,6 +176,16 @@ const homeMethods = new Set(["projects.ensureScratch", "projects.createNew"]);
 /** Project settings T3 acts on in each VM, which every VM holding a repository takes from its primary VM. */
 const sharedProjectSettings = ["title", "defaultModelSelection", "defaultThreadEnvMode", "autoPull", "scripts", "trackedFolders"];
 
+const projectSettingsOf = (row: Row): Wire => Object.fromEntries(sharedProjectSettings.flatMap((key) => (key in row ? [[key, row[key]]] : [])));
+
+/** A project's settings on their way from its former primary VM to the new one. */
+interface Handover {
+  wanted: Wire;
+  /** What the new one last reported, to tell what changes there meanwhile. */
+  had?: { vmId: string; settings: Wire };
+  sending: boolean;
+}
+
 /** The local branch a launch starts its worktree from. One taken from origin is on every VM. */
 function launchBranch(strategy: unknown): string | undefined {
   const value = (strategy ?? {}) as Wire;
@@ -295,6 +306,8 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Visible rows by owner and thread ID, including archived threads and pending edits. */
   private readonly threadIndex = new Map<string, Map<string, Row>>();
   private sequence: number;
+  /** Each project's settings for its new primary VM, until that has them (see `handOver`). */
+  private readonly handedOver = new Map<string, Handover>();
   /** Uploads waiting for the message that sends them. */
   readonly attachments: Attachments;
   readonly previewProfiles = new PreviewProfiles(this);
@@ -347,6 +360,14 @@ export class Hub extends EventEmitter<HubEvents> {
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
     fleet.load = (vm) => this.load(vm);
+    fleet.on("primary", (projectId, vmId, from) => {
+      const row = this.reported.get(from)?.projects?.find((project) => project.id === projectId);
+      const pending = this.handedOver.get(projectId);
+      // Those `from` did not get yet are newer than its own.
+      const wanted = pending?.wanted ?? (row && projectSettingsOf(this.out(row, from) as Row));
+      if (wanted) this.handedOver.set(projectId, { wanted, sending: false });
+      this.followPrimaries(vmId, projectId);
+    });
     fleet.on("waking", (vmId, fromSleep) => this.showWake(vmId, fromSleep));
     fleet.on("wakeFailed", (vmId, reason) => this.showWakeFailed(vmId, reason));
     fleet.on("distrusted", (vmId) => this.showWakeFailed(vmId, new NotTrusted(store.vm(vmId)?.name ?? "This VM").message));
@@ -358,6 +379,8 @@ export class Hub extends EventEmitter<HubEvents> {
       const backend = fleet.backend(vmId);
       if (backend) void this.previewProfiles.send(backend).catch(() => {});
       if (this.listedEarly.delete(vmId)) this.marks.listed(vmId, this.reported.get(vmId)?.projects ?? []);
+      // Its T3 can have listed its projects before it counted as awake.
+      if (backend) this.followPrimaries(vmId);
       if (backend && this.feedbackModes.get(vmId) !== settings.get("agentFeedback")) void this.applyAgentFeedback(vmId, backend);
       if (backend) void this.applyFleetSettings(vmId, backend);
       void this.issueTrackers.sync(vmId);
@@ -605,7 +628,8 @@ export class Hub extends EventEmitter<HubEvents> {
   /**
    * Keeps each repository's settings one across its VMs: its primary VM's, where project changes go (see `route`).
    * When the primary reports them, VM Bridge's title follows and the other awake VMs holding it get what changed. A
-   * VM that was asleep gets it as it connects and reports its own.
+   * VM that was asleep gets it as it connects and reports its own. One that just became the primary gets those of the VM
+   * before it first, as its own can be old, or T3's defaults: until then, no other VM gets any.
    */
   private followPrimaries(vmId: string, only?: string) {
     for (const project of this.projects()) {
@@ -614,6 +638,8 @@ export class Hub extends EventEmitter<HubEvents> {
       if (!primary) continue;
       const source = this.reported.get(primary)?.projects?.find((row) => row.id === project.id);
       if (!source) continue;
+      const pending = this.handedOver.get(project.id);
+      if (pending && (vmId !== primary || !this.handOver(project.id, primary, pending, source))) continue;
       if (vmId !== primary) {
         this.sendSettings(project.id, vmId, this.out(source, primary) as Row);
         continue;
@@ -627,18 +653,52 @@ export class Hub extends EventEmitter<HubEvents> {
     }
   }
 
-  /** Sends an awake VM holding a project the settings it does not have yet from `wanted`, the primary VM's row. */
-  private sendSettings(projectId: string, vmId: string, wanted: Row) {
+  /**
+   * Gives a project's new primary VM the settings of the one before it. Answers whether it has them. Asleep, it gets them
+   * as it wakes, and when it did not take them, again as it next reports the project. What changed there meanwhile stays.
+   */
+  private handOver(projectId: string, vmId: string, pending: Handover, row: Row) {
+    const now = projectSettingsOf(this.out(row, vmId) as Row);
+    const { had } = pending;
+    if (had?.vmId === vmId) for (const key of sharedProjectSettings) if (JSON.stringify(now[key]) !== JSON.stringify(had.settings[key])) pending.wanted[key] = now[key];
+    pending.had = { vmId, settings: now };
+    if (pending.sending || !this.fleet.backend(vmId)) return false;
+    const taken = this.sendSettings(projectId, vmId, pending.wanted);
+    if (!taken) {
+      this.handedOver.delete(projectId);
+      return true;
+    }
+    pending.sending = true;
+    void taken.then((ok) => {
+      pending.sending = false;
+      if (!ok || this.handedOver.get(projectId) !== pending) return;
+      this.handedOver.delete(projectId);
+      const current = this.reported.get(vmId)?.projects?.find((project) => project.id === projectId);
+      // Now, as T3 will report it: until then, its old ones would go to the other VMs.
+      if (current) this.applyShell(vmId, { kind: "project.updated", project: { ...current, ...this.into(pending.wanted, vmId) } });
+    });
+    return false;
+  }
+
+  /**
+   * Sends an awake VM holding a project the settings it does not have yet from `wanted`, the primary VM's. Null when it
+   * lacks none, and otherwise whether it took them.
+   */
+  private sendSettings(projectId: string, vmId: string, wanted: Wire): Promise<boolean> | null {
     const backend = this.fleet.backend(vmId);
     const current = this.reported.get(vmId)?.projects?.find((row) => row.id === projectId);
-    if (!backend || !current) return;
+    if (!backend || !current) return null;
     const have = this.out(current, vmId) as Row;
     const changed = sharedProjectSettings.filter((key) => key in wanted && JSON.stringify(wanted[key]) !== JSON.stringify(have[key]));
-    if (!changed.length) return;
+    if (!changed.length) return null;
     const update = { type: "project.update", commandId: crypto.randomUUID(), projectId, ...Object.fromEntries(changed.map((key) => [key, wanted[key]])) };
-    backend.call("projects.mutate", this.into(update, vmId)).catch((error: unknown) => {
-      console.warn(`[hub] could not give VM ${vmId} the settings of project ${projectId}: ${message(error)}`);
-    });
+    return backend.call("projects.mutate", this.into(update, vmId)).then(
+      () => true,
+      (error: unknown) => {
+        console.warn(`[hub] could not give VM ${vmId} the settings of project ${projectId}: ${message(error)}`);
+        return false;
+      },
+    );
   }
 
   /**
@@ -671,6 +731,8 @@ export class Hub extends EventEmitter<HubEvents> {
     this.projectSettings.forget(project.id);
     this.issueTrackers.forgetProject(project.id);
     this.marks.forget(project.id);
+    forgetProjectRule(this.settings, project.id);
+    this.handedOver.delete(project.id);
     this.fleet.emit("changed");
     this.bump();
     this.emit("shell");

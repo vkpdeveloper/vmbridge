@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
 import { Add01Icon, Cancel01Icon, CommandLineIcon, Delete02Icon, GithubIcon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
+import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent, type VmInfo } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -12,7 +12,7 @@ import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLab
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Switch } from "@/components/ui/switch";
 import { useAction } from "@/hooks/use-action";
@@ -27,6 +27,7 @@ import { defaultTabs, settingsTabs as tabs } from "./navigation.tsx";
 import { Page, Section } from "./Page.tsx";
 import { PeakUse } from "./PeakUse.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
+import { ProjectRules } from "./ProjectRules.tsx";
 import { optionNotes, RepoOptionsDialog } from "./RepoOptions.tsx";
 import { SetupScriptDialog, SetupStatus } from "./RepoSetup.tsx";
 import { Updates } from "./Updates.tsx";
@@ -38,6 +39,7 @@ export function Settings({ overview, traffic, onLoggedOut }: { overview: Overvie
     <Page title="Settings" tabs={tabs.map((entry) => ({ ...entry, attention: attention[entry.id] }))} tab={tab} onTab={setTab}>
       {tab === "vms" && <VmSettings overview={overview} />}
       {tab === "repos" && <RepoRules overview={overview} />}
+      {tab === "repos" && <ProjectRules overview={overview} />}
       {tab === "env" && <Environment overview={overview} />}
       {tab === "devices" && <Devices overview={overview} traffic={traffic} />}
       {tab === "notifications" && <Notifications address={overview.notifications} />}
@@ -192,6 +194,8 @@ function VmSettings({ overview }: { overview: Overview }) {
 }
 
 const fallback = "default";
+/** Before a VM's ID among the choices, to tell it from a provider's. */
+const vmPrefix = "vm:";
 
 /** A provider's name, size and idle minutes, with the name on its own line on phones. */
 const providerRow = "grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-x-3 gap-y-1.5 sm:grid-cols-[8rem_minmax(0,1fr)_9rem]";
@@ -230,34 +234,59 @@ const fleetAccessDescriptions: Record<FleetAccess, string> = {
  * Provider and size pickers for one repository rule. "Default" leaves the choice to the VM settings. A provider
  * without sizes to pick from (see `hasSizes`) gets no size picker. A size the provider does not have, as after the
  * default provider changed, shows as the default, which is what new VMs get.
+ * With `vms`, as for a project, one of those can be picked instead, and a size only once a provider is.
  */
-function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: RepoRule; onChange: (change: Partial<RepoRule>) => void }) {
-  const provider = overview.providers.find((entry) => entry.id === (rule.provider ?? overview.defaultProvider));
+export function RuleChoices({
+  overview,
+  rule,
+  vms,
+  onChange,
+}: {
+  overview: Overview;
+  rule: Pick<RepoRule, "provider" | "size">;
+  vms?: { offered: VmInfo[]; picked: string | null; onPick: (vmId: string) => void };
+  onChange: (change: Partial<Pick<RepoRule, "provider" | "size">>) => void;
+}) {
+  const provider = overview.providers.find((entry) => entry.id === (rule.provider ?? (vms ? null : overview.defaultProvider)));
   const sized = provider && hasSizes(provider);
   const size = provider?.sizes.some((entry) => entry.id === rule.size) ? rule.size : null;
   return (
     <>
       <Select
-        value={rule.provider ?? fallback}
+        value={vms?.picked ? vmPrefix + vms.picked : (rule.provider ?? fallback)}
         // Sizes are each provider's own, so a new provider starts at its default.
-        onValueChange={(value) => onChange({ provider: value === fallback ? null : (value as ProviderId), size: null })}
+        onValueChange={(value) => (value.startsWith(vmPrefix) ? vms?.onPick(value.slice(vmPrefix.length)) : onChange({ provider: value === fallback ? null : (value as ProviderId), size: null }))}
       >
-        <SelectTrigger aria-label="Provider" size="sm" className={cn("w-full sm:w-40", !sized && "col-span-2")}>
+        <SelectTrigger aria-label={vms ? "Provider or VM" : "Provider"} size="sm" className={cn("w-full", !vms && "sm:w-40", !sized && "col-span-2")}>
           <SelectValue />
         </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={fallback}>Default provider</SelectItem>
+        <SelectContent className="max-w-[calc(100vw-20px)]">
+          <SelectItem value={fallback}>{vms ? "Default" : "Default provider"}</SelectItem>
           {overview.providers.map((entry) => (
             <SelectItem key={entry.id} value={entry.id}>
               <ProviderLogo id={entry.id} className="size-4 rounded" />
               {entry.label}
             </SelectItem>
           ))}
+          {vms && vms.offered.length > 0 && (
+            <>
+              <SelectSeparator />
+              <SelectGroup className="p-0">
+                <SelectLabel>VMs</SelectLabel>
+                {vms.offered.map((vm) => (
+                  <SelectItem key={vm.id} value={vmPrefix + vm.id}>
+                    <ProviderLogo id={vm.provider} className="size-4 rounded" />
+                    <span className="[[data-slot=select-value]_&]:truncate">{vm.name}</span>
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </>
+          )}
         </SelectContent>
       </Select>
       {sized && (
         <Select value={size ?? fallback} onValueChange={(value) => onChange({ size: value === fallback ? null : value })}>
-          <SelectTrigger aria-label="Size" size="sm" className="w-full sm:w-40">
+          <SelectTrigger aria-label="Size" size="sm" className={cn("w-full", !vms && "sm:w-40")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>

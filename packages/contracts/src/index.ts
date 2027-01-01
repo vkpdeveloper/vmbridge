@@ -232,6 +232,9 @@ export interface RepoRule {
   limitInternet?: { hosts: string[] };
 }
 
+/** Where new threads of one T3 project go, over its repository's rule: one VM, or new and shared VMs of a provider. */
+export type ProjectRule = { vmId: string } | { provider: ProviderId; size: VmSize | null };
+
 /**
  * What a VM with limited internet access always reaches: what VM Bridge's setup and T3 download, GitHub, npm, PyPI and
  * system packages, and the agents' own services. `*.` stands for any subdomain.
@@ -907,6 +910,19 @@ export interface ProjectInfo {
   createdAt: number;
 }
 
+/** A project as T3 lists it, with where its new threads go. */
+export interface ProjectRoute {
+  id: string;
+  title: string;
+  icon: ProjectIcon;
+  /** Made in T3 on a VM, with no repository VM Bridge could clone on another. */
+  local: boolean;
+  /** Null: where its repository's rule or the defaults say, also while the VM picked for it cannot take it. */
+  rule: ProjectRule | null;
+  /** The VMs that can be picked for it. For a local one, those that have it. */
+  vmIds: string[];
+}
+
 export interface Setup {
   provider: boolean;
   github: boolean;
@@ -1065,6 +1081,8 @@ export interface Overview {
   connectTrouble: { since: number; reads: number } | null;
   vms: VmInfo[];
   projects: ProjectInfo[];
+  /** Every project T3 lists, with those that have no repository, which `projects` leaves out. */
+  projectRoutes: ProjectRoute[];
   skills: SkillInfo[];
   /** Every skill on this machine is installed and kept in sync, not only the ones picked. */
   syncLocalSkills: boolean;
