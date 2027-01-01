@@ -20,6 +20,8 @@ afterEach(() => {
 
 const redirect = "http://127.0.0.1/t3code-peer-link";
 const resource = "https://bridge.test/mcp";
+// Behind a proxy that rewrites Host, T3 expects this instead of its preview address. It accepts a missing one.
+const vmResource = "https://localhost:3773/mcp";
 const verifier = "v".repeat(43);
 const access = "approval-required";
 const mode = "approval-required/plan";
@@ -67,12 +69,13 @@ function setup() {
         if (path === "/oauth/mcp/register") return Response.json({ client_id: vm }, { status: 201 });
         if (path === "/oauth/mcp/decision") {
           const { authorization, decision } = JSON.parse(body);
-          if (decision.code !== "code-" + vm || decision.access !== access || authorization.resource !== new URL(request.url).origin + "/mcp")
+          if (decision.code !== "code-" + vm || decision.access !== access || (authorization.resource ?? vmResource) !== vmResource)
             return new Response(null, { status: 400 });
           return Response.json({ redirectTo: redirect + "?code=approved&state=" + authorization.state });
         }
         if (path === "/oauth/mcp/token") {
           await pauseToken.get(vm)?.();
+          if ((new URLSearchParams(body).get("resource") ?? vmResource) !== vmResource) return new Response(null, { status: 400 });
           return Response.json({ access_token: "peer-" + vm, token_type: "Bearer", expires_in: 600 });
         }
         if (path === "/oauth/mcp/revoke") return new Response(null);
